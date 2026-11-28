@@ -1185,13 +1185,33 @@ class App:
         if actual and code is not None and str(code).strip():
             actual = f"{actual} ({code})"
         package_path = ""
+        package_url = ""
         inputs = self._case.data.inputs if hasattr(self._case, "data") else {}
         if isinstance(inputs, dict):
             package_path = str(inputs.get("package_path") or "")
-        if expected and package_path and not _build_matches(actual, expected):
-            self.install(package_path)
+            package_url = str(inputs.get("package_url") or "")
+        if expected and not _build_matches(actual, expected) and (package_path or package_url):
+            self.install(package_path or self._download_package(package_url))
             result = self._device("get_app_version", params)
         return result
+
+    def _download_package(self, url: str) -> str:
+        from pathlib import Path
+        if not str(url).startswith("https://") or any(part in url for part in (" ", "\n", "\r")):
+            raise ScriptAbort("安装包地址必须是 https", reason_code="tested_build_unverified", status="blocked")
+        name = url.rsplit("/", 1)[-1].split("?", 1)[0] or "package.bin"
+        if not name or "/" in name or "\\" in name or name in {".", ".."}:
+            name = "package.bin"
+        dest = Path(self._case.output_dir) / ".packages" / name
+        from mino_scout.tools.update.http_fetch import download_file
+        try:
+            download_file(url, dest, timeout=600)
+        except Exception as exc:
+            raise ScriptAbort(f"指定安装包无法下载: {type(exc).__name__}", reason_code="tested_build_unverified", status="blocked") from exc
+        if dest.stat().st_size > 512 * 1024 * 1024:
+            dest.unlink(missing_ok=True)
+            raise ScriptAbort("指定安装包超过 512MiB", reason_code="tested_build_unverified", status="blocked")
+        return str(dest)
 
     def foreground(self) -> ActionResult:
         return self._device("get_foreground_app", {})
