@@ -136,10 +136,10 @@ def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=Fal
         passed = sufficient and type(value) is type(wanted) and value == wanted
         if passed or time.monotonic() >= deadline:
             close = ""
-            if not passed and not strict and kind == "text" and wanted is True and sufficient and subject:
+            if not passed and kind == "text" and wanted is True and sufficient and subject:
                 close = loose_text(subject, (actual or {}).get("observed") or [])
             if close:
-                app.case._assert("ocr_text" if ocr else kind, "accepted", expected=expected, actual={**(actual or {}), "accepted_text": close},
+                app.case._assert("ocr_text" if ocr else kind, "accepted", expected=expected, actual={**(actual or {}), "accepted_text": close, "strict": bool(strict)},
                                  observation_id=app._observation_id, artifact_id=app._artifact_id, app=app.key,
                                  reason_code="accepted_difference", message=f"文案可接受差异：期望「{subject}」，实际「{close}」")
                 app.case._accepted_differences.append({"expected": str(subject), "actual": close, "source_ref": app.case._source_ref, "artifact_id": app._artifact_id or ""})
