@@ -71,6 +71,9 @@ def run() -> int:
             time.sleep(1.05)
             progress=callbacks.otp_status(c,request=token)
             check('live existing progress', progress['state']=='waiting' and progress['phase']=='fetch' and progress['polls']==2)
+            hb_deadline=time.monotonic()+3
+            while time.monotonic()<hb_deadline and not any(x['otp_wait'].get('polls')==2 for x in c._recorder.store.events):
+                time.sleep(.05)
             check('heartbeat persisted', any(x['otp_wait'].get('polls')==2 for x in c._recorder.store.events))
             rejected('otp_request_invalid', lambda: callbacks.otp(c,account,request=token))
             rejected('otp_request_in_progress', lambda: callbacks.otp_request(c,account))

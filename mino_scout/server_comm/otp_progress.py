@@ -113,7 +113,13 @@ class Progress:
     def start(self):
         self.publish(True)
         def heartbeat():
-            while not self._stop.wait(1.0):
+            # 心跳按上一次发布时刻计时；固定 1.0s 等待会在边界上被 publish 的
+            # 最小间隔丢弃，把首条进度推到 2s 之后。
+            while True:
+                with self._lock:
+                    wait = max(0.0, 1.0 - (time.monotonic() - self._last))
+                if self._stop.wait(wait + 0.01):
+                    return
                 self.publish()
         self._thread = threading.Thread(target=heartbeat, name='otp-progress', daemon=True)
         self._thread.start()
