@@ -1,6 +1,6 @@
-"""写完用例后的自检：只读源码，给 agent 提示，不参与执行。
+"""写完用例后的自检：只读源码，给 agent 提示，并为正式执行的 Scout 准入提供结果。
 
-执行时不做任何预检，脚本写成什么样都会跑。这里列出的问题是：绕开 Scout 的写法、
+正式执行对固定提交的当前用例及可达依赖检查，非 info 结果阻止设备动作。这里列出的问题是：绕开 Scout 的写法、
 自己再造 Scout / Nexus 已有的能力、旧的或写错的 case 用法。每条带文件、行号和改法。
 """
 from __future__ import annotations
@@ -97,7 +97,12 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [str(node.module or "")]
             for name in names:
                 top = name.split(".", 1)[0]
-                if top in _BANNED:
+                public_observation = (isinstance(node, ast.ImportFrom)
+                                      and node.module == "mino_scout.runtime.business_state"
+                                      and all(a.name in {"Signal", "Phase", "PhaseObservation", "WaitResult", "ObjectField",
+                                                         "observe_phase", "wait_phase", "validate_wait", "read_object", "expect_object"}
+                                              for a in node.names))
+                if top in _BANNED or top == "mino_scout" and not public_observation:
                     out.append((line, "forbidden", f"Do not import {top}: use app.* for device actions and app.exec() for device commands"))
                 elif top in _NO_CONCURRENCY:
                     out.append((line, "forbidden", f"Do not import {top}: blocked threads/processes can stall the entire node; run steps sequentially"))
@@ -105,6 +110,14 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
                     out.append((line, "reuse", f"Do not reimplement this: {_REUSE[top]}"))
         elif isinstance(node, ast.Call):
             func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "assert_equal" and _is_nexus(func.value) and len(node.args) >= 2:
+                try:
+                    left, right = (ast.literal_eval(value) for value in node.args[:2])
+                except (ValueError, TypeError, SyntaxError):
+                    pass
+                else:
+                    if left == right:
+                        out.append((line, "assertion_constant", "Equal literals do not verify application behavior; compare an observed value with the source expectation"))
             if isinstance(func, ast.Name) and func.id in {"exec", "eval", "__import__"}:
                 out.append((line, "forbidden", f"Do not call {func.id}(): use app.exec() for device commands"))
             elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -114,7 +127,7 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
                 elif owner == "time" and attr == "sleep":
                     out.append((line, "reuse", "Do not use time.sleep: use case.scout.wait(ms) so cancellation and timeouts are respected"))
                 elif owner == "case" and attr == "init":
-                    keywords_ok = all(k.arg == "web_resolution" for k in node.keywords)
+                    keywords_ok = all(k.arg in {"web_resolution", "actor", "context_id", "page_id", "web_options"} for k in node.keywords)
                     if len(node.args) != 1 or not _is_config_ref(node.args[0]) or not keywords_ok:
                         out.append((line, "case_init",
                                     'case.init accepts case.config.<KEY> and optional web_resolution="720P|1080P|2K|3K/4K" only'))
@@ -123,6 +136,8 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
                     out.append((line, "step_title", f"case.nexus.{func.attr}() needs a concrete step title; it becomes the report step name"))
                 elif func.attr == "prep" and _blank_prep(node):
                     out.append((line, "prep_reason", "Preparation title cannot be empty filler such as 'none'. State what was done, or why no preparation is needed"))
+        elif isinstance(node, ast.Attribute) and node.attr.startswith('_'):
+            out.append((line, 'private_runtime_access', 'Use public Scout APIs; private fields cannot be assertions or observation receipts'))
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "case":
             if node.attr not in _CASE_ATTRS:
                 out.append((line, "case_attr", f"case.{node.attr} does not exist: use app = case.init(case.config.<KEY>) for device actions, case.scout for node capabilities, and case.nexus for Nexus events"))

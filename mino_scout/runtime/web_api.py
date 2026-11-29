@@ -31,6 +31,7 @@ def _assert(app, checker: str, status: str, *, expected: Any, actual: Any,
         app=app.key,
         reason_code=reason_code,
         message=message,
+        observation_id=extra.pop("observation_id", app._observation_id),
         **extra,
     )
     if status != "pass":
@@ -95,7 +96,8 @@ class _NetworkResponseExpectation:
         if type(expected) is not int or not 100 <= expected <= 599:
             raise _abort("HTTP 状态码必须是 100..599 的整数", "network_assertion_invalid",
                          status="blocked", app=self._response.app)
-        actual = self._response.status
+        response = self._response._frozen()
+        actual = response.status
         passed = actual == expected
         return _assert(
             self._response.app,
@@ -103,13 +105,15 @@ class _NetworkResponseExpectation:
             "pass" if passed else "fail",
             expected={"http_status": expected},
             actual={"http_status": actual, "request_id": self._response.request_id},
+            observation_id=response.observation_id,
             reason_code="" if passed else "network_status_mismatch",
             message="" if passed else "HTTP 响应状态与预期不一致",
         )
 
     def json_field(self, path: str, expected: Any):
         app = self._response.app
-        body = self._response.body if isinstance(self._response.body, dict) else {}
+        response = self._response._frozen()
+        body = response.body if isinstance(response.body, dict) else {}
         available = body.get("available") is True
         is_json = body.get("format") == "json"
         truncated = body.get("truncated") is True
@@ -152,6 +156,7 @@ class _NetworkResponseExpectation:
             expected={"path": str(path), "value": expected},
             actual={"found": found, "value": actual_value if found else None,
                     "request_id": self._response.request_id},
+            observation_id=response.observation_id,
             reason_code="" if passed else "network_json_field_missing" if not found else "network_json_field_mismatch",
             message="" if passed else "响应 JSON 字段缺失" if not found else "响应 JSON 字段与预期不一致",
         )
@@ -160,6 +165,8 @@ class _NetworkResponseExpectation:
 class _NetworkResponse:
     def __init__(self, app, data: dict[str, Any]):
         self.app = app
+        self.observation_id = ""
+        self._receipt = None
         self.expect = _NetworkResponseExpectation(self)
         self.update(data)
 
@@ -174,6 +181,19 @@ class _NetworkResponse:
         self.body = dict(data.get("body") or {}) if isinstance(data.get("body"), dict) else {}
         self.correlation = dict(data.get("correlation") or {}) if isinstance(data.get("correlation"), dict) else {}
         return self
+
+    def _frozen(self):
+        case = self.app._case
+        record = case._result_observations.get(id(self._receipt))
+        if not record or record['result'] is not self._receipt:
+            raise _abort('响应尚未实际读取', 'observation_required', status='blocked', app=self.app)
+        observation = case._observations.get(record['observation_id'])
+        if not observation or not observation['valid']:
+            raise _abort('响应观察无效', 'observation_stale', status='blocked', app=self.app)
+        from copy import deepcopy
+        frozen = _NetworkResponse(self.app, deepcopy(record['data']))
+        frozen.observation_id = record['observation_id']
+        return frozen
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +289,8 @@ class _NetworkExpectationContext:
                 {"expectation_id": self.expectation_id, "timeout_ms": self.timeout_ms},
             )
             self.response.update(result.data if isinstance(result.data, dict) else {})
+            self.response.observation_id = self.app._observation_id
+            self.response._receipt = result
             return False
         except Exception as error:
             if exc_type is not None:
@@ -359,14 +381,14 @@ class _Expectation:
         params = self.app._locate(str(control or ""), "check_focused")
         result = self.app._device("check_focused", params, allow_failed=True)
         actual = dict(result.data or {})
-        explicit_match = actual.get("focused") if "focused" in actual else True
+        explicit_match = actual.get("focused")
         matched = bool(result.ok and explicit_match is True)
         if not actual:
             actual = {"focused": matched, "summary": result.summary}
         return _assert(
             self.app,
             "focused",
-            "pass" if matched else "fail",
+            "pass" if matched else "fail" if type(explicit_match) is bool else "unknown",
             expected={"control": str(control or "")},
             actual=actual or {"control": str(control or ""), "focused": False},
             reason_code="" if matched else "focus_mismatch",

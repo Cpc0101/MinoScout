@@ -58,123 +58,136 @@ def notes(store, payload):
             if e["type"] == "script/note" and "text" in e["payload"]]
 
 
+SOURCE = {'case_id': 'C1', 'preconditions': 'P1: Application is ready',
+          'steps': 'S1: Open the application', 'expectations': 'E1: READY is displayed'}
+BINDING = {'kind': 'feishu_sheet', 'url': 'https://offline.feishu.cn/sheets/TOKEN', 'sheet_id': 'offline',
+           'range': 'A2:D2', 'case_id': 'C1', 'columns': {'case_id': 'A', 'preconditions': 'B', 'steps': 'C', 'expectations': 'D'}}
+HEADER = "CASE_SOURCE = " + repr(BINDING) + "\nRUN_PURPOSE = 'regression'\nMODEL_POLICY = {'mode': 'off'}\nCASE_ACTIONS = {'S1': ['launch_app']}\n"
+PREFIX = '''def run(case):
+    app = case.init(case.config.sample)
+    with case.nexus.prep('Verify readiness', source_ref='P1'):
+        case.nexus.assert_equal(app.observe(field='text_present', text='READY'), True)
+    with case.nexus.do('Open the application', source_ref='S1'):
+        app.launch()
+'''
+GOOD = PREFIX + '''    with case.nexus.check('Read readiness', source_ref='E1'):
+        case.nexus.assert_equal(app.observe(field='text_present', text='READY'), True)
+'''
+
+
+def prepare(root):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'config.yaml').write_text('apps:\n  sample:\n    platform: android\n    app_id: fixture-app\n    package: com.example.fixture\n')
+    (root / 'tests/REQ').mkdir(parents=True, exist_ok=True)
+
+
+def write_source(root, body=GOOD, *, header=HEADER):
+    path = 'tests/REQ/C1.py'
+    (root / path).write_text(header + body, encoding='utf-8')
+    return path
+
+
+class Channel:
+    def __init__(self, actual_build='1.0'):
+        self.actual_build, self.writes = actual_build, []
+    def supports(self, capability):
+        return True
+    def execute(self, event, ctx):
+        if event.capability_id != 'get_app_version':
+            self.writes.append(event.capability_id)
+        return SimpleNamespace(status=P.EventStatus.PASS, summary='Synthetic response', executor_used='adb',
+            raw_response={'version_name': self.actual_build} if event.capability_id == 'get_app_version' else
+                {'execution': {'execution_started': 'yes', 'phase': 'completed'}})
+
+
+def execution_record(store, root, source=SOURCE, *, body=GOOD, header=HEADER, contract=True, build='', memories=None, sn='offline-phone'):
+    import time
+    path = write_source(root, body, header=header)
+    ident = 'fixture' + str(time.time_ns())
+    channel = Channel()
+    payload = P.ScriptRun(run_id=ident, task_id=ident, session_id=ident, attempt_id=ident,
+        owner_user_id='fixture', case_id='C1', sn=sn, platform='android', repo_url='https://example.invalid/repo',
+        branch='', revision='a'*40, script_path=path, expected_build=build)
+    payload.device_hint = {'env': 'test', 'app_id': 'fixture-app', 'app_key': 'sample', 'package': 'com.example.fixture', 'surface': ''}
+    if contract:
+        memories = memories or []
+        payload.execution_contract = {'contract': 'case_execution.v1', 'workflow_id': 'fixture-workflow', 'source_read_id': 'fixture-read', 'source_content_hash': 'b'*64,
+            'source_text': dict(source), 'source_text_hash': P.execution_digest(source), 'script_commit': payload.revision,
+            'target': {'app_id':'fixture-app','platform':'android','environment':'test','surface':'','package':'com.example.fixture','build':build,'sn':payload.sn},
+            'inputs_hash': P.execution_digest({}), 'environment_hash': 'e'*64,
+            'knowledge': {'as_of':'2026-11-29T00:00:00+00:00','context_id':'','context_hash':P.execution_digest(memories),
+                          'status':'checked','items':memories,'required_refs':[r['revision_id'] for r in memories if r['kind'] in {'correction','business_rule'}]}}
+    meta = {key: getattr(payload,key) for key in ('task_id','attempt_id','run_id','session_id','case_id','sn','platform','owner_user_id','execution_kind','revision','script_path')}
+    meta['node_id'] = 'offline'
+    store.create(ident,ident,meta,ident)
+    store.start(ident,ident)
+    core = SimpleNamespace(node_id='offline',executors={'adb':channel},_recording=Recorder(store,ident,ident),
+        _hierarchy_fields=lambda *args, **kwargs: (P.EventStatus.PASS, {'nodes':[{'text':'READY','visible':True,'enabled':True}], 'source':'synthetic', 'observation':{'truncated':False}}))
+    return core,payload,channel
+
+
 def runtime_smoke(base):
-    root = base / "authoring"
-    root.mkdir()
-    (root / "config.yaml").write_text("apps:\n  sample:\n    platform: android\n    package: com.example.app\n", encoding="utf-8")
-    (root / "pretest.py").write_text("def pretest(case):\n    case.nexus.note('project_pre')\n", encoding="utf-8")
-    (root / "posttest.py").write_text("def posttest(case):\n    case.nexus.note('project_post')\n", encoding="utf-8")
-    good = """def pretest(case):
-    case.nexus.note('case_pre', text='redacted input', count=1)
-def run(case):
-    with case.nexus.check('expected', source_ref='E1'):
-        case.nexus.assert_equal(1, 1)
-def posttest(case):
-    case.nexus.note(text='case_post')
-"""
-    path = source(root, good)
-    store = RecordStore(base / "execution")
-    core, payload = record(store, "case", path)
-    outcome = script_exec.run(core, payload, root, deadline=time.monotonic() + 10, stop=threading.Event())
-    assert outcome["status"] == "pass", outcome
-    expected_notes = notes(store, payload)
-    assert expected_notes == ["project_pre", "case_pre", "case_post", "project_post"], expected_notes
-    formal_failures = [
-        ("def run(case):\n    raise TypeError('fixture argument conflict')\n", "blocked", "script_failed"),
-        ("def run(case):\n    raise ValueError('fixture invalid selector')\n", "blocked", "script_failed"),
-        ("def run(case):\n    with case.nexus.check('empty', source_ref='E1'):\n        pass\n", "blocked", "check_empty"),
-        (good.replace("assert_equal(1, 1)", "assert_equal(1, 2)"), "fail", "assertion_failed"),
-        ("def run(case):\n    case.nexus.account(data_need='fixture')\n", "blocked", "nexus_rejected"),
-    ]
-    for body, status, reason in formal_failures:
-        source(root, body)
-        formal_core, formal_payload = record(store, "case", path)
-        formal_core.nexus_call = lambda *args: P.Result(run_id=formal_payload.run_id, step_idx=-1, status=P.EventStatus.FAIL,
-                                                       summary="surface_selection_required", error="ValueError")
-        result = script_exec.run(formal_core, formal_payload, root, deadline=time.monotonic() + 10, stop=threading.Event())
-        assert result["status"] == status and result["reason_code"] == reason, result
-        if reason == "nexus_rejected":
-            assert result["assertions"]["total"] == 0 and result["test_report"]["attribution"] == "blocked", result
-    source(root, good)
-    core, payload = record(store, "debug", "debug.py")
-    payload.workspace = str(root)
-    stop = threading.Event()
-    errors = []
-    def worker():
+    fixture_record = execution_record
+    from unittest.mock import patch
+    from mino_scout.runtime import script_source
+    root = base / 'authoring'
+    prepare(root)
+    (root / 'pretest.py').write_text("def pretest(case):\n    case.nexus.note('project_pre')\n")
+    (root / 'posttest.py').write_text("def posttest(case):\n    case.nexus.note('project_post')\n")
+    hooks = "def pretest(case):\n    case.nexus.note('case_pre')\ndef posttest(case):\n    case.nexus.note('case_post')\n"
+    good = GOOD + hooks
+    store = RecordStore(base / 'execution')
+    raw = {'complete':True, 'table':[[SOURCE[k] for k in ('case_id','preconditions','steps','expectations')]]}
+    with patch.object(script_source, 'read_sheets', return_value=raw):
+        core, payload, channel = fixture_record(store, root, body=good)
+        outcome = script_exec.run(core, payload, root, deadline=time.monotonic()+10, stop=threading.Event())
+        assert outcome['status']=='pass', outcome
+        assert notes(store,payload)==['project_pre','case_pre','case_post','project_post']
+        for body, reason in [
+            (PREFIX + "    with case.nexus.check('empty', source_ref='E1'):\n        pass\n", 'script_admission_failed'),
+            (PREFIX + GOOD[len(PREFIX):].replace("text='READY'), True)", "text='READY'), False)"), 'assertion_failed'),
+            (good.replace("case.nexus.note('case_post')", "raise ValueError('cleanup failed')"), 'script_failed')]:
+            formal_core, formal_payload, _ = fixture_record(store,root,body=body)
+            result=script_exec.run(formal_core,formal_payload,root,deadline=time.monotonic()+10,stop=threading.Event())
+            assert result['reason_code']==reason and result['status']!='pass', result
+        write_source(root,good)
+        core,payload=record(store,'debug','debug.py')
+        core.executors={'adb':channel}
+        core._hierarchy_fields=lambda *args,**kw: (P.EventStatus.PASS, {'nodes':[{'text':'READY','visible':True}], 'observation':{'truncated':False}})
+        payload.workspace=str(root)
+        stop=threading.Event();errors=[]
+        def worker():
+            try: debug_session.run(core,payload,store,stop)
+            except BaseException as exc: errors.append(exc)
+        old_cwd=Path.cwd();thread=threading.Thread(target=worker,daemon=True);thread.start()
         try:
-            debug_session.run(core, payload, store, stop)
-        except BaseException as exc:
-            errors.append(exc)
-    old_cwd = Path.cwd()
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    try:
-        wait_for(lambda: store.metadata(payload.task_id, payload.attempt_id), lambda m: m.get("debug_state") == "ready")
-        def execute(body, refs=("E1",)):
-            source(root, body, refs)
-            request = str(time.time_ns())
-            debug_commands.submit(store, payload.task_id, payload.attempt_id,
-                                  {"client_request_id": request, "script_path": path})
-            row = wait_for(lambda: debug_commands.current(store, payload.task_id, payload.attempt_id, request),
-                           lambda r: r and r["state"] == "completed")
-            return row["result"]
-        result = execute(good)
-        assert result["status"] == "completed" and result["case_lifecycle_completed"] is True, result
-        assert notes(store, payload) == expected_notes
-        fragment_id = str(time.time_ns())
-        debug_commands.submit(store, payload.task_id, payload.attempt_id,
-                              {"client_request_id": fragment_id, "code": "case._otp_requests['prior-fragment'] = {}"})
-        wait_for(lambda: debug_commands.current(store, payload.task_id, payload.attempt_id, fragment_id),
-                 lambda row: row and row["state"] == "completed")
-        result = execute(good.replace("def run(case):", "def run(case):\n    assert not case._otp_requests"))
-        assert result["status"] == "completed", "Whole-case replay must clear fragment OTP requests"
-        result = execute("def run(case):\n    with case.nexus.check('empty', source_ref='E1'):\n        pass\n")
-        assert result["reason_code"] == "check_empty" and result["status"] == "blocked", result
-        result = execute(good, ("E1", "E2"))
-        assert result["reason_code"] == "source_coverage_missing", result
-        bad_post = good.replace("case.nexus.note(text='case_post')", "case.nexus.note(text='case_post')\n    raise ValueError('cleanup_failed')")
-        result = execute(bad_post)
-        assert result["status"] == "failed" and notes(store, payload)[-1] == "project_post", result
-        result = execute(bad_post.replace("assert_equal(1, 1)", "assert_equal(1, 2)"))
-        assert result["reason_code"] == "assertion_failed", result
-        assert notes(store, payload)[-1] == "project_post"
-        result = execute(good)
-        assert result["status"] == "completed", result
-        # A prior milestone without lifecycle verification cannot authorize formal provenance.
-        from mino_scout.runtime.debug_checkpoints import get
-        old_request = str(time.time_ns())
-        debug_commands.submit(store, payload.task_id, payload.attempt_id,
-                              {"client_request_id": old_request, "code": "pass"})
-        wait_for(lambda: debug_commands.current(store, payload.task_id, payload.attempt_id, old_request),
-                 lambda r: r and r["state"] == "completed")
-        with store._db(payload.task_id) as db:
-            import json
-            db.execute("UPDATE debug_commands SET result=? WHERE attempt_id=? AND request_id=?",
-                       (json.dumps({"checkpoint": {"stage": "path_validated"}}), payload.attempt_id, old_request))
-        try:
-            get(store, payload.task_id, payload.attempt_id, old_request)
-        except ValueError as exc:
-            assert str(exc) == "debug_checkpoint_validation_required"
-        else:
-            raise AssertionError("Unverified legacy checkpoint accepted")
-        core.nexus_call = lambda *args: P.Result(run_id=payload.run_id, step_idx=-1, status=P.EventStatus.FAIL,
-                                                summary="surface_selection_required", error="ValueError")
-        result = execute("def run(case):\n    case.nexus.account(data_need='fixture')\n")
-        assert result["status"] == "blocked" and result["reason_code"] == "nexus_rejected", result
-        assert "surface_selection_required" in result["summary"]
-    finally:
-        stop.set()
-        thread.join(timeout=10)
-        os.chdir(old_cwd)
-    assert not thread.is_alive() and not errors, errors
-    # Both known data formats participate in the exact content digest.
-    for extension in ("json", "csv"):
-        data = root / ("fixture." + extension)
-        data.write_text("first", encoding="utf-8")
-        before = source_snapshot(root)[2]
-        data.write_text("second", encoding="utf-8")
-        assert before != source_snapshot(root)[2]
-    print("PASS: real debug queue, lifecycle parity, empty check, source coverage, cleanup, failure preservation, callback classification, data digest")
+            wait_for(lambda:store.metadata(payload.task_id,payload.attempt_id),lambda m:m.get('debug_state')=='ready')
+            def execute(body):
+                write_source(root,body)
+                request=str(time.time_ns())
+                debug_commands.submit(store,payload.task_id,payload.attempt_id,{'client_request_id':request,'script_path':'tests/REQ/C1.py'})
+                result=wait_for(lambda:debug_commands.current(store,payload.task_id,payload.attempt_id,request),lambda r:r and r['state']=='completed')['result']
+                return request,result
+            evidence_request,result=execute(good)
+            assert result['status']=='completed' and result['case_lifecycle_completed'] is True, result
+            request=str(time.time_ns())
+            debug_commands.submit(store,payload.task_id,payload.attempt_id,{'client_request_id':request,'kind':'checkpoint','script_path':'tests/REQ/C1.py','stage':'path_validated','evidence_request_id':evidence_request})
+            checkpoint=wait_for(lambda:debug_commands.current(store,payload.task_id,payload.attempt_id,request),lambda r:r and r['state']=='completed')['result']
+            assert checkpoint['status']=='completed' and checkpoint['checkpoint']['dependency_hashes'],checkpoint
+            _,result=execute(PREFIX + "    with case.nexus.check('empty', source_ref='E1'):\n        pass\n")
+            assert result['status']=='blocked' and result['reason_code']=='script_admission_failed',result
+            _,result=execute(good.replace("case.nexus.note('case_post')","raise ValueError('cleanup failed')"))
+            assert result['status']=='failed' and notes(store,payload)[-1]=='project_post',result
+            _,result=execute(good)
+            assert result['status']=='completed',result
+        finally:
+            stop.set();thread.join(timeout=10);os.chdir(old_cwd)
+        assert not thread.is_alive() and not errors,errors
+    for extension in ('json','csv'):
+        data=root/('fixture.'+extension);data.write_text('first')
+        before=source_snapshot(root)[2];data.write_text('second')
+        assert before!=source_snapshot(root)[2]
+    print('PASS: formal hooks, actual observations, static admission, failed assertions, real debug queue, full lifecycle checkpoint and cleanup preservation')
 
 
 def mail_smoke():

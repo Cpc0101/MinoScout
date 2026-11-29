@@ -212,6 +212,9 @@ class RecordStore:
                 "data_outputs": meta.get("data_outputs", {}), "data_missing": meta.get("data_missing", []),
                 "tested_build": meta.get("tested_build", ""),
                 "accepted_differences": meta.get("accepted_differences", []),
+                "case_body_started": meta.get("case_body_started", False),
+                "execution_evidence": meta.get('execution_evidence', {}),
+                "contract_hash": meta.get('contract_hash', ''), "source_text_hash": meta.get('source_text_hash', ''),
                 "source_hash": meta.get("source_hash", ""), "source_coverage": meta.get("source_coverage", {}),
                 **({"test_report": meta["test_report"]} if "test_report" in meta else {}),
                 "cancel_requested": bool(row["cancel_requested"]),
@@ -291,7 +294,7 @@ class RecordStore:
             metadata = json.loads(row["metadata"])
             from mino_scout.server_comm.protocol import validate_data_summary
             outcome = {**outcome, **validate_data_summary({**metadata, **outcome})}
-            metadata.update({key: outcome[key] for key in ("failure_stage", "execution_started", "source_coverage", "execution_stopped", "browser_closed", "data_outputs", "data_missing", "accepted_differences") if key in outcome})
+            metadata.update({key: outcome[key] for key in ("case_body_started", "execution_evidence", "contract_hash", "source_text_hash", "failure_stage", "execution_started", "source_coverage", "execution_stopped", "browser_closed", "data_outputs", "data_missing", "accepted_differences") if key in outcome})
             from mino_scout.runtime.business_report import build_report
             events = [(seq, kind, json.loads(data)) for seq, kind, data in db.execute(
                 "SELECT seq,type,data FROM events WHERE attempt_id=? ORDER BY seq", (attempt_id,))]

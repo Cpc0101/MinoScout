@@ -22,7 +22,7 @@ def admission():
     connected = threading.Event()
     case = SimpleNamespace(core=SimpleNamespace(_record_connection=connected), _seq=0,
         _debug_write_error=None, _latched_error=None, _recorder=SimpleNamespace(append=lambda *v: events.append(v)),
-        _source_ref='', _source_hash='', _step_id='', _role='do')
+        _source_ref='', _source_hash='', _step_id='', _role='do', _platform='android', _expected_build='', _observations={})
     app = object.__new__(runtime.App)
     app._case, app.key = case, 'offline'
     app._web_identity = lambda: {}

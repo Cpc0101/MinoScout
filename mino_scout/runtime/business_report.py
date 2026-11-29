@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 _AUTOMATION = {"locator_missing", "control_unknown", "locator_not_found", "locator_ambiguous", "method_unknown",
-               "script_failed", "check_empty", "assertion_missing", "model_policy_denied", "model_policy_invalid",
+               "script_failed", "action_mapping_missing", "action_mapping_invalid", "action_coverage_missing", "step_empty", "obligation_required", "obligation_invalid", "observation_required", "observation_stale",
+               "observation_value_mismatch", "knowledge_mapping_missing", "knowledge_mapping_invalid", "knowledge_coverage_missing",
+               "execution_contract_required", "execution_contract_invalid", "execution_contract_mismatch", "script_admission_failed", "check_empty", "check_page_only", "assertion_missing", "model_policy_denied", "model_policy_invalid",
                "model_budget_exceeded", "ocr_low_confidence", "ocr_config_invalid"}
 
 
@@ -82,6 +84,21 @@ def build_report(meta, outcome, events):
         descriptions = [_describe(value) for _, value in failed + unknown + [pair for pair in observed if pair[1].get("status") == "pass"]]
         expected_text = "\n".join(value[0] for value in descriptions) if descriptions else _short(clause.get("text"))
         actual_text = "\n".join(value[1] for value in descriptions) if descriptions else "尚未执行到该预期"
+        if status == "pass" and observed and all(value.get("assertion_kind") == "page_identity" or value.get("checker") == "on_page"
+                                                for _, value in observed):
+            status, reason = "unknown", "check_page_only"
+            expected_text = _short(clause.get("text"))
+            actual_text = "仅验证页面到达，未核验该原文业务预期；" + actual_text
+        obligations = clause.get('obligations') or [{'id': ref, 'text': clause.get('text', '')}]
+        obligation_items = []
+        for part in obligations:
+            rows = [r for _, r in observed if r.get('assertion_kind') != 'page_identity'
+                    and (r.get('obligation') == part['id'] or len(obligations) == 1 and not r.get('obligation'))]
+            states = {r.get('status') for r in rows}
+            part_status = 'fail' if 'fail' in states else 'unknown' if states - {'pass', 'fail'} else 'pass' if rows else 'not_run'
+            obligation_items.append({'id': part['id'], 'status': part_status})
+        if status == 'pass' and any(p['status'] != 'pass' for p in obligation_items):
+            status, reason = 'unknown', 'obligation_coverage_missing'
         stopped = [(s, value) for s, kind, value in events if kind in {"node/leave", "model/result"}
                    and value.get("source_ref") == ref and (value.get("failed") or value.get("status") in {"blocked", "fail", "unknown"})]
         if not observed and stopped:
@@ -93,7 +110,8 @@ def build_report(meta, outcome, events):
         entries.append({"source_ref": ref, "title": str(clause.get("text") or "")[:300], "status": status,
                         "expected": expected_text[:800], "actual": actual_text[:800],
                         "checker": str(row.get("checker") or ""), "event_seq": seq,
-                        "artifact_id": str(row.get("artifact_id") or ""), "reason_code": reason,
+                        "artifact_id": str(row.get("artifact_id") or ""), "observation_id": str(row.get("observation_id") or ""), "reason_code": reason,
+                        "obligations": obligation_items,
                         "attribution": attribution(status, reason) if status != "pass" and status != "not_run" else ""})
     counts = {"total": len(entries), "pass": 0, "fail": 0, "unknown": 0, "not_run": 0}
     for entry in entries:
@@ -115,7 +133,7 @@ def build_report(meta, outcome, events):
     purpose = "preparation" if (meta.get("source_context") or {}).get("purpose") == "prepare" else meta.get("run_purpose", "unclassified")
     return {"version": 1, "run_purpose": purpose, "counts": counts,
             "auxiliary_assertions": auxiliary_counts,
-            "context": {key: str(meta.get(key) or "") for key in ("task_id", "session_id", "attempt_id", "case_id", "node_id", "revision", "script_path", "source_hash")},
+            "context": {key: str(meta.get(key) or "") for key in ("task_id", "session_id", "attempt_id", "case_id", "node_id", "revision", "script_path", "source_hash", "contract_hash", "source_text_hash")},
             "items": entries[:50], "items_truncated": len(entries) > 50,
             "attribution": attribution(outcome.get("status", ""), reason) if outcome.get("status") != "pass" else "",
             "reason_code": reason, "model_usage": {"calls": len(model_calls),

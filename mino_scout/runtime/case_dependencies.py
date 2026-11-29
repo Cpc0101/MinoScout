@@ -1,0 +1,79 @@
+"""Reachable Python imports plus conservative data dependencies, without imports."""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+from pathlib import PurePosixPath
+
+
+def dependency_snapshot(files, script_path):
+    selected = {name for name in files if not name.endswith('.py') and not name.startswith('tests/')}
+    pending = [script_path, 'pretest.py', 'posttest.py']
+    parent = PurePosixPath(script_path).parent
+    while str(parent) not in {'.', 'tests'}:
+        pending.extend([str(parent / 'pretest.py'), str(parent / 'posttest.py')])
+        parent = parent.parent
+    sidecar = str(PurePosixPath(script_path).with_suffix('.yaml'))
+    if sidecar in files:
+        selected.add(sidecar)
+    dynamic = False
+    def add_module(module):
+        parts = module.split('/')
+        for n in range(1, len(parts) + 1):
+            pending.append('/'.join(parts[:n]) + '/__init__.py')
+        pending.extend([module + '.py', module + '/__init__.py'])
+    while pending:
+        name = pending.pop()
+        if name not in files or name in selected:
+            continue
+        selected.add(name)
+        try:
+            tree = ast.parse(files[name], filename=name)
+        except (SyntaxError, UnicodeError):
+            dynamic = True
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    add_module(alias.name.replace('.', '/'))
+            elif isinstance(node, ast.ImportFrom):
+                base = PurePosixPath(name).parent if node.level else PurePosixPath('.')
+                for _ in range(max(0, node.level - 1)):
+                    base = base.parent
+                module = str(base / (node.module or '').replace('.', '/')).removeprefix('./')
+                add_module(module)
+                for alias in node.names:
+                    if alias.name == '*':
+                        dynamic = True
+                    else:
+                        add_module(module + '/' + alias.name)
+            elif isinstance(node, ast.Call):
+                attr = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', '')
+                if attr in {'exec', 'eval', '__import__', 'import_module', 'spec_from_file_location', 'open', 'read_bytes', 'read_text'}:
+                    dynamic = True
+    if dynamic:
+        selected = set(files)
+    hashes = {name: hashlib.sha256(files[name]).hexdigest() for name in sorted(selected)}
+    digest = hashlib.sha256(json.dumps(hashes, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    return {name: files[name] for name in sorted(selected)}, hashes, digest
+
+
+def admission_check(root, script_path, *, files=None):
+    import tempfile
+    from dataclasses import asdict
+    from pathlib import Path
+    from mino_scout.runtime.workspaces import source_snapshot
+    from mino_scout.runtime.script_check import check_repo
+    if files is None:
+        files, _, _ = source_snapshot(root)
+    selected, hashes, digest = dependency_snapshot(files, script_path)
+    with tempfile.TemporaryDirectory(prefix='mino-admission-') as folder:
+        snapshot = Path(folder)
+        for name, data in selected.items():
+            target = snapshot / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        findings = [asdict(h) for h in check_repo(snapshot, require_cases=True)]
+    return {'checker': 'scout_static.v1', 'scope_hash': digest, 'file_hashes': hashes,
+            'passed': not any(h['severity'] != 'info' for h in findings), 'findings': findings[:100]}

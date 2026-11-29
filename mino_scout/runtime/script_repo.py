@@ -55,6 +55,16 @@ def checkout(repo_url: str, branch: str = "", revision: str = "", *, destination
     return root, sha
 
 
+def resolve_revision(repo_url, branch='', revision=''):
+    url = str(repo_url or '').strip()
+    if not url or url.startswith('-') or any(value and not _SAFE_REF.match(value) for value in (branch, revision)):
+        raise RepoError('repo_unavailable', '仓库或提交无效')
+    cache = _cache_dir(url)
+    with _lock(str(cache)):
+        _sync(url, cache)
+        return _resolve(cache, branch, revision)
+
+
 def locate_script(root: Path, case_id: str, script_path: str = "") -> str:
     """用例脚本的仓库内相对路径。给了路径就用它，否则找 tests/**/<case_id>.py。"""
     base = Path(root).resolve()

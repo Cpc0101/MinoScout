@@ -240,6 +240,10 @@ def _check_case_file(path: Path, tree: ast.Module, case_keys: set[str]) -> list[
         add(run.lineno, "run(case) does not directly call case.nexus.check() or define a case-local blocked/fail path")
 
     direct_call_ids = {id(call) for call in direct_calls}
+    # Case lifecycle hooks may emit diagnostic notes, never business steps or assertions.
+    for hook in tree.body:
+        if isinstance(hook, ast.FunctionDef) and hook.name in {'pretest', 'posttest'}:
+            direct_call_ids.update(id(call) for call in _direct_nexus_calls(hook) if _dotted_name(call.func) == 'case.nexus.note')
     for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
         if _is_nexus_business_call(call) and id(call) not in direct_call_ids:
             add(call.lineno, "case.nexus business events must be written directly in run(case), not in a nested or module-level helper")

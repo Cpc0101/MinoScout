@@ -19,3 +19,10 @@ Web OCR 使用当前视口和明确 viewport_pixels 坐标；iOS 转为 WDA 点�
 验证使用隔离临时目录 smoke、原生 OCR 合成图片和 Workbench API fixtures；不访问团队业务库、不跑 pytest。真机验收与实际性能测量单独完成。
 
 Web 用例级 URI 和账号认证快照见 [WEB_AUTH](WEB_AUTH.md)：`launch(uri=...)` 直达入口，`save_auth()` 显式准备，`launch(account=..., auth="required", ...)` 恢复并校验身份与目标页；准备检查不增加业务断言计数。
+
+Web 悬浮使用 `app.hover(control, timeout_ms=5000)` → `hover_element` → Playwright 原生 locator.hover。目标在当前 frame/Shadow/row 作用域内必须唯一，不选第一个候选；timeout_ms 只接受 1..60000 的整数。悬浮动作成功后还需核验浮窗、遮挡等业务状态。定位/参数失败注明 execution_started=no；动作开始后异常保留 write_outcome_unknown 与资源隔离，不 force、不用 JS 事件替代，也不盲目后备重试。能力由本地执行器的支持集合派发，不增加协议字段。
+
+
+正式运行要求 case_execution.v1 冻结契约与 Scout 静态准入。CASE_ACTIONS 绑定原文 S 到真实 capability，CASE_KNOWLEDGE 绑定关键审核修订到具体核验。复合 E 用 check(..., obligation="E1.1") 分项执行。assert_equal/fact 接 app.observe 的真实信号，界面外回执通过 nexus.observed(result,path) 提取，不接受常量、自造 actual、未知字段或写后的过期观察。business_state 仅公开名称的 from-import 可用于应用 flows；不能导入其他私有 Scout runtime 或修改运行时字段。
+
+strict=true 精确匹配，不启用 loose_text。非 strict 的容错仅折叠空白和大小写，不能删价格/折扣符号；accepted_difference 仍不计完整正式通过。execution_evidence 留 admission、全量 atom_counts、关键知识使用和实测构建，case_body_started 记录正文调用，与 worker 启动分开。完整说明见协议「正式脚本冻结与证据准入」。

@@ -27,7 +27,7 @@ MinoScout 是执行器。它接收 [MinoNexus](../MinoNexus) 下发的动作，�
 边界说明：
 
 - 约束 3 的对象是 `plugins/**.yaml` 能力目录。`pages/<APP_KEY>/*.yaml` 是用例脚本仓库里的页面数据，由 `script_exec._load_pages` 读取，不是能力目录；`mino-scout check`（`runtime/script_check.py`）只读用例源码给 agent 提示，不读能力目录、不决定 `executor_order`。
-- 约束 5 禁止的是 `tests/test_*.py` 和 pytest。`mino-scout check` 是写用例时给 agent 的自检命令，不是单测，执行时 Scout 不做任何预检。
+- 约束 5 禁止的是 `tests/test_*.py` 和 pytest。`mino-scout check` 是写用例时给 agent 的自检命令，不是单测，正式执行及 debug 整例 replay 必须对本例和依赖快照做静态准入；检查不导入仓库代码、不替代业务断言。
 
 ### 本地执行记录（2026-11-15）
 
@@ -127,13 +127,13 @@ agent 技能（总览 / 仓库配置 / 编写 / 自检 / 执行汇报）不在�
 
 ## 5. 协议同步规则
 
-协议在两个仓库各有一份 `protocol.py`（本仓 `mino_scout/server_comm/protocol.py`，Nexus `mino_nexus/protocol.py`）。**没有共享包** —— 只有两个仓库，不引入第三个。
+协议在两个仓库各有一份 `protocol.py`（本仓 `mino_scout/server_comm/protocol.py`，Nexus `mino_nexus/core/protocol.py`）。**没有共享包** —— 只有两个仓库，不引入第三个。
 
-契约真源是两仓同步的 `docs/PROTOCOL.md` 和对应 `protocol.py` 实现；`tests/fixtures/protocol/*.json` 仅供本地调试，不提交 Git。
+契约真源是本仓 `docs/PROTOCOL.md` 与 Nexus `docs/接口/协议.md` 和对应 `protocol.py` 实现；`tests/fixtures/protocol/*.json` 仅供本地调试，不提交 Git。
 
 改协议的流程，**同一个 PR 周期内完成**：
 
-1. 改 `docs/PROTOCOL.md`（两仓同一份文本）
+1. 同步本仓 `docs/PROTOCOL.md` 与 Nexus `docs/接口/协议.md`（同一份文本）
 2. 两仓各自改 `protocol.py`，使其与文档一致
 3. 若本地有 fixture，两仓各自确认 round-trip 并保持本地样例一致，不提交样例
 

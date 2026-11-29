@@ -62,6 +62,9 @@ def runtime_input_capabilities() -> list[dict[str, Any]]:
         "contract_version": 1,
         "features": list(WEB_CAPABILITIES),
     })
+    rows.append({'id': 'case.execution', 'executor': 'core', 'platform_scope': 'all', 'platforms': [],
+                 'contract_version': 1, 'features': ['frozen_source', 'fixed_commit', 'static_admission',
+                     'observation_bound_assertion', 'atomic_expectations', 'reviewed_knowledge']})
     from mino_scout.tools.update.app_version import process_build_identity
     for row in rows:
         row["build"] = process_build_identity()

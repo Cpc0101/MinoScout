@@ -29,3 +29,8 @@ CASE_SOURCE = {
 静态 `mino-scout check --require-cases .` 用 AST 读取 `CASE_SOURCE`，不导入脚本、不调用飞书。验证配置后为每条 `CASE_SOURCE` 给出 `source_remote/info`，说明原文映射与覆盖必须在执行时核验；这是静态检查的能力边界，不是待修复问题，也不会阻塞静态门禁。运行时仍会核验原文映射与覆盖。失败读取返回 `source_read_failed`，没有开始设备动作时保持未执行。
 
 旧同名 YAML 保留兼容。单条用例迁移到 `CASE_SOURCE` 时删除同名 YAML；两者并存视为配置冲突。`config.yaml` 和页面定位 YAML 不属于用例原文快照，继续保留。
+
+绑定原文预期的 check 不能仅用 `on_page` / `expect(page=...)` 到达页面来覆盖业务：只注册页面身份断言时运行返回 blocked / `check_page_only`，该预期保持未覆盖。使用实际业务文字、状态、数量或数据断言；复合预期仍需人工核对每个条件，门禁不判断全部自然语言语义。静态检查另拒绝 `assert_equal(1, 1)` 等相等字面量凑成功的写法。旧封存报告不重建；新纠正另追加复核记录。
+
+
+正式执行另与 Nexus 准入的 source_text/source_text_hash 比较；原文变化拒绝，不从旧 sidecar 或后来可编辑 ProjectCase 偷换。旧 YAML 仍可供本地 debug，正式使用时需要包含 source.text 原始单元格并与冻结快照一致。静态命令不读取飞书，正式 Scout 准入只静态检查捕获依赖；来源一致性和实际业务原子覆盖在运行时核验。复合预期保守拆 obligation，逐个 check 并断言；知识 required_refs/used_refs、CASE_ACTIONS 与真实观察回执不等于自然语言语义完全正确。

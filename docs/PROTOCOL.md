@@ -1007,15 +1007,17 @@ ADB Keyboard 的电脑 APK 缓存与手机已安装事实独立：缓存缺失�
 | `platform` | `android` / `ios` / `web` / `mac` / `win` |
 | `repo_url` | 项目脚本仓库地址，必填；Nexus 下发前去掉内嵌凭据。私有仓库由 Scout 本机的 git 凭据（SSH agent / credential helper）访问，Nexus 不保存、不下发令牌 |
 | `branch` | 分支，可空 |
-| `revision` | 提交，可空。空表示 Scout 取分支最新；非空是不透明字符串，Nexus 不校验是否存在，取不到由 Scout 以 `revision_missing` 返回 |
+| `revision` | 正式脚本为固定完整 40/64 位 SHA。Nexus 在创建任务时经 Scout `script.resolve` 把请求的分支/引用解析一次；目录展开及每例派单使用同一 SHA。debug 为空 |
 | `inputs` | 单例业务值字典，默认空并省略，最多 16KiB，不含凭据或 UI 句柄 |
 | `source_context` | 显式 Agent 任务关系，默认空并省略；parent_task_id、purpose=prepare/resume、可选 data_need |
 | `script_path` | 仓库内相对路径，必须是 `.py`，可空。空表示 Scout 自己按 `tests/**/<case_id>.py` 定位 |
 | `web_capabilities` | 仅 Web 脚本使用的冻结能力清单；空值省略。节点必须按清单授予权限，未知能力拒绝 |
+| `expected_build` | 预期构建标识，空值省略；由显式请求或质量基线带入，每种派单均保留；业务写入前验证实际构建 |
+| `execution_contract` | 正式脚本冻结契约 `case_execution.v1`，见下节；debug 省略 |
 
 不再有 `files`：Nexus 不读取、不打包脚本仓库。Scout 自己拉取 `repo_url`，在 `revision`（或分支最新）上读脚本、`config.yaml`、`pages/` 并执行；应用与环境的对应由 Scout 读仓库里的 `config.yaml`。
 
-`EXECUTE.device_hint` 只带 `env`（本次环境）、`app_id`（本次运行的应用 id）和设备记录里已有的 `adb_serial` / `udid` / `model`。
+`EXECUTE.device_hint` 带 `env`、`app_id`、准入选定的 `package`/`surface`、已解析的 `app_key`，以及已有的 `adb_serial`/`udid`/`model`；不含密钥。
 
 约束：
 
@@ -1280,7 +1282,7 @@ execute 必填请求 ID，code/script_path 二选一；支持直接使用 case/a
 
 `debug_case_status.authoring_progress` 按用例路径返回最新检查点、draft/implemented/path_validated 累计阶段数量及 stale 数量；以最近捕获的工作区版本比较，尚未再次读取的编辑不冒充已验证。formal_runs 单独返回同 owner、关联该 session 的正式任务及真实统计，最多展示最近 200 项并返回 total/truncated。Agent 调查预算仍使用 agent_workflow；检查点不是调查预算或正式通过率。
 
-正式 `case_run` 可传 `debug_origin: {session_id, checkpoint_id}`，同时要求固定完整 40 位 commit SHA、同应用/环境和相同用例路径，调试会话已确认停止且未隔离。Nexus 从原 Scout 读取 path_validated 检查点，不信任客户端自填哈希；目标 Scout 必须声明 `debug.capabilities.formal_origin_verification=true`。ScriptRun.debug_origin 固化 session_id/checkpoint_id/script_path/workspace_hash/script_hash/stage；正式执行在任何设备动作前比较检出内容，差异以 blocked/debug_version_mismatch 结束。debug/origin 事件及 debug_origin_matched 摘要保存核对结果；版本一致本身不等于正式通过。当前一次引用对应一个用例，可在多个设备独立正式执行。
+正式 `case_run` 可传 `debug_origin: {session_id, checkpoint_id}`，同时要求固定完整 40 位 commit SHA、同应用/环境和相同用例路径，调试会话已确认停止且未隔离。Nexus 从原 Scout 读取 path_validated 检查点，不信任客户端自填哈希；目标 Scout 必须声明 `debug.capabilities.formal_origin_verification=true`。ScriptRun.debug_origin 固化 session_id/checkpoint_id/script_path/workspace_hash/script_hash/stage，可带 dependency_hashes；存在 dependency_hashes 时 workspace_hash 为它的规范 JSON 哈希。正式执行在任何设备动作前比较检出内容，差异以 blocked/debug_version_mismatch 结束。debug/origin 事件及 debug_origin_matched 摘要保存核对结果；版本一致本身不等于正式通过。当前一次引用对应一个用例，可在多个设备独立正式执行。
 
 定位失败写 `locator/result`，保存 control、app、原因、解析异常、phase=locator 与该动作 execution_started=no；设备结果保留 device 阶段与明确回执。片段记录 snapshot/load_code/static_check/execution/device/locator 阶段；动作未执行不能抹掉同一用例之前已发生的操作。
 
@@ -1399,3 +1401,36 @@ actor、browser context 和 page/tab 在一条用例内隔离，不得跨用例�
 | `asset.download` | asset_id/version | ready 引用；Scout 再按 SHA-256 打开本机库 |
 
 Nexus 从仍有效的 admission 推导项目与执行身份，并把执行节点写入 `source.node_id`。客户端不能跨项目获取。响应不含传输 URL。三种位置分开：生成任务的文件在 `execution/<task_id>/attempts/<attempt>/output/`，`publish` 才复制到 `~/.mino/scout/assets/<账号>/library/<sha256>`；用例执行时 `fetch` 再复制到本次 `output/.assets/<asset_id>/v<version>/`。正文不进入事件、摘要或 Nexus。Scout 账号隔离库有配额；未完成登记的队列独立于 Git 工作区与安装目录，未确认不删除。prepare/reuse/resume 的选择属于 Agent，资源 ready 不是正式用例 PASS。复用必须回到持有该文件的同一台 Scout。
+
+
+## 正式脚本冻结与证据准入
+
+沿用 EXECUTE/RESULT，不新增信封版本。节点须声明 runtime capability `{id:"case.execution",executor:"core",platform_scope:"all",contract_version:1}`；缺能力不下发正式脚本。`script.resolve` 仅同步 bare Git 并返回 script_revision，不导入或执行脚本；Nexus 不读脚本仓。HTTP 和 MCP 的构建、工作流、质量 ID、原文和输入走同一持久准入。
+
+`execution_contract` 的完整字段：
+
+| 字段 | 契约 |
+|---|---|
+| contract | case_execution.v1 |
+| workflow_id/source_read_id/source_content_hash | 锁定工作流、成功原文快照和全集内容哈希；非工作流载荷可为空，服务端正式脚本准入仍要求工作流 |
+| source_text/source_text_hash | case_id/preconditions/steps/expectations 原始单元格及规范 SHA-256；执行时当前原文不一致则 source_text_mismatch |
+| script_commit | 完整小写 40/64 位 SHA，与 payload.revision 一致 |
+| target | app_id/platform/environment/surface/package/build/sn 全部冻结并与 device_hint 核对 |
+| inputs_hash/environment_hash | 本例输入和本次项目环境基线；派单前再次核对环境，不隐式切换 |
+| knowledge | as_of/context_id/context_hash/status=checked/items/required_refs；items 只能为已审核不可变修订，业务规则和人工纠正均必须进入 required_refs |
+
+execution_digest、冻结契约与依赖映射哈希使用 SHA-256（UTF-8、ensure_ascii=false、sort_keys=true、separators=(',',':')、allow_nan=false）。knowledge.items 的 content_hash 校验原知识 snapshot（去除 public 的 id/revision_id/revision/content_hash/created_at/created_by 元数据，保留 kind/status）。只有已入库且批准的知识才进入契约；本地 pending、聊天文字、检索命中不是生效收据。基线保留固定业务规则，但人工纠正取当前适用的有效审核版本；旧上下文漏掉关键修订时拒绝并要求刷新。
+
+Scout 对本例及可达 imports、项目/用例 hooks、配置/页面/数据的依赖快照做强制静态准入，不导入仓库代码；动态依赖不能静态确认时保守覆盖全仓。debug 整例 replay 用已捕获的相同字节检查。无关新用例不使独立检查点过期，共享依赖变化会过期；正式完成时仍核对依赖未改变。完整检查 findings/file_hashes 留 Scout ledger，Nexus 只持紧凑准入哈希。
+
+脚本顶层 `CASE_ACTIONS={source_ref:[capability,...]}` 覆盖每个 S 原文步骤；只有该作用域真实成功动作回执才满足。`CASE_KNOWLEDGE={source_ref:[revision_id,...]}` 将关键审核修订绑定原文前置/操作/预期。复合 E 条目按分号/并且/同时/而且/且/and 保守拆为 E1.1/E1.2 等原子条件，check 的 obligation 指定该原子 ID；这不是完整自然语言语义证明，语义复核仍需原文与证据。
+
+业务 assert_equal/fact 必须接真实 app.observe 信号或 nexus.observed(result,path) 提取的本次注册观察；显式 actual 加 observation 时必须与封存值一致。用户修改 ActionResult.data 不改内部已登记事实。UI 写后观察失效；网络等待的真实回执在同 attempt 内可保留核验。自造 actual、空动作、仅页面身份、未知字段、过期观察、缺关键知识或缺原子条件不能 PASS。strict=true 不作空白/大小写容错；非 strict 只允许空白/大小写折叠，保留价格符号、小数点、正负号和百分号；accepted_difference 不是完整正式通过。
+
+摘要增加 case_body_started（run(case) 真正调用，worker.started_at 不能代替）、contract_hash/source_text_hash、execution_evidence：contract=case_evidence.v1、contract_hash/source_text_hash/script_commit、admission(checker=scout_static.v1,scope_hash,passed)、obligations(expected,missing)、atom_counts(total/pass/fail/unknown/not_run)、knowledge(required_refs/used_refs)、tested_build。test_report.context 增加 contract_hash/source_text_hash；items 增加 observation_id 和 obligations[{id,status}]。完整原文、动作、观察、知识映射与静态诊断仍在原 Scout，索引截断不抹掉全量 atom_counts。
+
+Workflow 用同 owner/project/workflow/source_read/hash、已登记 admission/contract_hash、目标/SHA/inputs 的最新回执归约。target_matrix 初始化指定每条用例所需 app/platform/environment/surface/build；未指定时首次准入确定整个全集默认目标。per_device 另按 SN 区分执行义务，once 可分片。任何新准入立即重开对应旧通过；多个目标均须可信通过。历史/其他来源 PASS、Agent 进度字符串或成功接单不贡献本次通过。
+
+coverage 分列 implemented/executed/fully_judged/formal_verified，next_actions 带 unit/stage/action/reason/dependencies/targets，next_units 仅其前十项。deferred/blocked/脚本待修/前置准备/差异待复核/历史样本/构建不符/未知写不能关闭测试。失败后还有未执行预期时保持未完整判定，先复核剩余断言而不是盲目重跑。testing_closed 需要全部目标真实正文执行、完整预期判定、没有活跃调查或隔离；all_verified 需要全部正式通过。产品失败与全通过分开。任务执行终态、阶段报告封存与 Agent completed 分开；有缺口报告可交付但不能 completed。新报告 template_version=2 保留矩阵/回执；旧封存报告不修改，也不声称通过新门禁。
+
+非脚本 V5 历史统计保留原证据契约；不能借此跳过正式脚本门禁。混合工作流中无 script_path 的执行明确拒绝 workflow_non_script_execution_not_supported，不能用旧 V5 回执补脚本全集验证。设备/账号租约和未知写隔离保持既有规则，取消确认不证明业务复位。

@@ -159,10 +159,20 @@ def run(core, payload, store, stop):
                 code = files[path].decode("utf-8")
                 outcome["phase"] = "source"
                 case._bind_source(root / path, source=code, sidecar=files.get(source_sidecar_path(path)))
+                from mino_scout.runtime.execution_contract import bind_knowledge
+                bind_knowledge(case, code)
+                from mino_scout.runtime.case_dependencies import admission_check, dependency_snapshot
+                case._admission = admission_check(root, path, files=files)
+                if not case._admission['passed']:
+                    raise runtime.ScriptAbort('静态准入失败', reason_code='script_admission_failed', status='blocked')
+                _, _, case_hash = dependency_snapshot(files, path)
+                outcome['case_workspace_hash'] = case_hash
             else:
                 path, code = ".mino-debug-" + request + ".py", command["code"]
                 case._source_snapshot, case._source_clauses, case._source_roles = {}, {}, {}
                 case._source_hash, case._covered = "", set()
+                case._obligations, case._obligations_covered = {}, set()
+                case._knowledge_mapping, case._knowledge_used = {}, set()
             code_hash = hashlib.sha256(code.encode()).hexdigest()
             # Every local import uses this fragment's captured bytes, never stale pyc.
             local = {name: module for name, module in list(sys.modules.items())

@@ -17,6 +17,8 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
     path, stage = command["script_path"], command["stage"]
     if path not in files or not path.startswith("tests/") or not path.endswith(".py"):
         raise ValueError("checkpoint_case_path_invalid")
+    from mino_scout.runtime.case_dependencies import dependency_snapshot
+    selected, dependency_hashes, case_hash = dependency_snapshot(files, path)
     findings = []
     if stage != "draft":
         tree = ast.parse(files[path], filename=path)
@@ -31,12 +33,11 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
         # Static checks see the exact captured version, not files being edited.
         with tempfile.TemporaryDirectory(prefix="checkpoint-", dir=work) as directory:
             snapshot = Path(directory)
-            for name, data in files.items():
+            for name, data in selected.items():
                 target = snapshot / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            findings = [asdict(h) for h in check_repo(snapshot, require_cases=True)
-                        if not h.path.startswith("tests/") or h.path in {path, sidecar}]
+            findings = [asdict(h) for h in check_repo(snapshot, require_cases=True)]
         if any(h["severity"] != "info" for h in findings):
             return {"status": "failed", "reason_code": "checkpoint_static_check_failed", "findings": findings[:100]}
     evidence = None
@@ -44,7 +45,7 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
         evidence = debug_commands.current(store, task, attempt, command["evidence_request_id"])
         result = (evidence or {}).get("result", {})
         if (not evidence or evidence["state"] != "completed" or result.get("status") != "completed"
-                or result.get("script_path") != path or result.get("workspace_hash") != workspace_hash
+                or result.get("script_path") != path or result.get("case_workspace_hash", result.get("workspace_hash")) != case_hash
                 or result.get("last_action_seq", 0) < result.get("first_action_seq", 1)
                 or result.get("assertions", 0) < 1
                 or result.get("case_lifecycle_completed") is not True
@@ -52,7 +53,7 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
                 or result.get("write_stopped")):
             raise ValueError("checkpoint_matching_execution_required")
     receipt = {"checkpoint_id": command["request_id"], "task_id": task, "session_id": attempt,
-               "script_path": path, "stage": stage, "workspace_hash": workspace_hash,
+               "script_path": path, "stage": stage, "workspace_hash": case_hash, "dependency_hashes": dependency_hashes,
                "script_hash": hashes[path], "evidence_request_id": command["evidence_request_id"],
                "findings": findings[:100]}
     if stage == "path_validated":
@@ -72,10 +73,25 @@ def progress(store, task, attempt):
         receipt = json.loads(row["result"]).get("checkpoint")
         if receipt:
             latest[receipt["script_path"]] = receipt
-    current = store.metadata(task, attempt).get("workspace_hash", "")
-    items = [{**item, "stale": item["workspace_hash"] != current or (
-        item.get("stage") == "path_validated" and item.get("validation_contract") != "case_lifecycle.v1")}
-        for item in latest.values()]
+    meta = store.metadata(task, attempt)
+    current = meta.get('workspace_hash', '')
+    workspace = meta.get('workspace') or meta.get('authoring_workspace')
+    files = None
+    if workspace and Path(workspace).is_dir():
+        from mino_scout.runtime.workspaces import source_snapshot
+        files, _, _ = source_snapshot(Path(workspace))
+    from mino_scout.runtime.case_dependencies import dependency_snapshot
+    items = []
+    for item in latest.values():
+        if item.get('dependency_hashes'):
+            stale = files is None or item['script_path'] not in files
+            if not stale:
+                _, _, digest = dependency_snapshot(files, item['script_path'])
+                stale = digest != item['workspace_hash']
+        else:
+            stale = item['workspace_hash'] != current
+        stale = stale or (item.get('stage') == 'path_validated' and item.get('validation_contract') != 'case_lifecycle.v1')
+        items.append({**item, 'stale': stale})
     return {"unit": "case_path", "items": items,
             "counts": {stage: sum(not i["stale"] and STAGES.index(i["stage"]) >= STAGES.index(stage) for i in items) for stage in STAGES},
             "stale": sum(i["stale"] for i in items)}

@@ -144,6 +144,7 @@ _SUPPORTED_CAPS: set[str] = {
     "read_clipboard",
     "assert_clipboard",
     "focus_element",
+    "hover_element",
     "check_focused",
     "read_focused",
     "forward_page",
@@ -564,6 +565,8 @@ class PlaywrightExecutor:
                     raw_response={**data, "execution": {
                         "execution_started": "no", "phase": "completed", "source": "playwright.native.v1"}},
                 )
+            if cap == "hover_element":
+                return self._hover(event, page, started_at, t0)
             if cap == "focus_element":
                 try:
                     loc = locator_from_params(page, event.params or {})
@@ -903,7 +906,7 @@ class PlaywrightExecutor:
         except Exception as exc:
             SLog.e(TAG, f"execute exception cap={cap} sn={sn}: {exc}")
             if cap in {"tap_element", "long_press_element", "input_text", "press_key", "swipe_direction",
-                       "swipe_element_to_element", "set_clipboard", "focus_element", "drag_control",
+                       "swipe_element_to_element", "set_clipboard", "focus_element", "hover_element", "drag_control",
                        "forward_page", "navigate_page", "set_geolocation", "set_web_permission", "set_page_time"}:
                 return make_event_result(event, status=EventStatus.BLOCKED, executor_used=self.id,
                     started_at=started_at, elapsed_ms=int((time.time()-t0)*1000),
@@ -1228,6 +1231,26 @@ class PlaywrightExecutor:
             raw_response={"page_url": actual, "execution": {
                 "execution_started": "no", "phase": "completed", "source": "playwright.native.v1"}},
         )
+
+    def _hover(self, event: PlanEvent, page, started_at: str, t0: float) -> EventResult:
+        params = event.params or {}
+        timeout = params.get("timeout_ms", 5000)
+        if type(timeout) is not int or not 1 <= timeout <= 60000:
+            return self._fail(event, started_at, t0, "悬浮 timeout_ms 必须是 1..60000 的整数",
+                              execution_started="no", error="hover_invalid")
+        try:
+            loc = locator_from_params(page, {**params, "require_unique": True})
+            if loc is None:
+                return self._fail(event, started_at, t0, "悬浮控件未找到",
+                                  execution_started="no", error="locator_missing")
+        except Exception as exc:
+            return self._fail(event, started_at, t0, "悬浮目标无法唯一解析",
+                              execution_started="no", error=str(getattr(exc, "reason_code", "") or "locator_missing"))
+        try:
+            loc.hover(timeout=timeout)
+        except Exception as exc:
+            return self._write_unknown(event, started_at, t0, exc)
+        return self._ok(event, started_at, t0, "鼠标已悬浮到目标控件", execution_started="yes")
 
     def _drag_control(self, event: PlanEvent, page, started_at: str, t0: float) -> EventResult:
         p = event.params or {}

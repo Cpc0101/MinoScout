@@ -165,27 +165,33 @@ def check():
     assert web_api._url_match("https://example.test/orders", "https://example.test/orders", exact=True)
     assert not web_api._url_match("https://example.test/orders/", "https://example.test/orders", exact=True)
 
-    class ProbeCase:
-        def __init__(self):
-            self.rows, self._latched_error = [], None
-            self.web_capabilities = []
-        def _require_web_capability(self, capability):
-            self.web_capabilities.append(capability)
-        def _assert(self, checker, status, **evidence):
-            row = {"checker": checker, "status": status, **evidence}
-            self.rows.append(row)
-            if status != "pass":
-                self._latched_error = ScriptAbort(str(evidence.get("message") or "未通过"),
-                    reason_code=str(evidence.get("reason_code") or "assertion_failed"),
-                    status="blocked" if status == "unknown" else "fail")
-            return row
+    import tempfile
+    import threading
+    from unittest.mock import patch
+    from check_case_lifecycle import SOURCE, prepare, execution_record as record
+    from mino_scout.runtime import script_exec as R, script_source
+    from mino_scout.runtime.records import RecordStore
+    workspace = tempfile.TemporaryDirectory(prefix='web-api-evidence-')
+    root = Path(workspace.name) / 'repo'
+    prepare(root)
+    store = RecordStore(Path(workspace.name) / 'records')
+    def probe_case():
+        core, payload, _ = record(store, root)
+        payload.platform = payload.execution_contract['target']['platform'] = 'web'
+        payload.web_capabilities = ['network_observation', 'browser_errors', 'clipboard', 'keyboard_focus']
+        with patch.object(script_source, 'read_sheets', return_value={'complete':True,
+                'table':[[SOURCE[k] for k in ('case_id','preconditions','steps','expectations')]]}):
+            case = R.Case(core, payload, root, deadline=0, stop=threading.Event())
+        case.rows = case._assertions
+        return case
 
     class ProbeApp:
         _platform = "web"
         key = "web"
         _seq = 7
         def __init__(self, responses):
-            self._case = ProbeCase()
+            self._case = probe_case()
+            self._observation_id = ""
             self.responses = list(responses)
             self.calls = []
         def _guard(self): pass
@@ -196,6 +202,11 @@ def check():
             value = self.responses.pop(0)
             if isinstance(value, BaseException):
                 raise value
+            if capability != 'network_expect_register':
+                self._case._report(capability, value, 'synthetic', 1, app=self.key)
+                record = self._case._result_observations.get(id(value))
+                if record:
+                    self._observation_id = record['observation_id']
             return value
 
     response = {
@@ -235,8 +246,12 @@ def check():
         ({"available": True, "format": "text", "truncated": False}, "network_body_not_json"),
         ({"available": True, "format": "json", "truncated": True}, "network_body_truncated"),
     ):
-        app = ProbeApp([])
-        item = web_api._NetworkResponse(app, {**response, "body": body})
+        app = ProbeApp([
+            ActionResult(ok=True,status='pass',summary='registered',data={'expectation':{'expectation_id':'unknown-body'}}),
+            ActionResult(ok=True,status='pass',summary='matched',data={**response,'body':body}),
+        ])
+        with web_api._Network(app).expect_response(path='/api/orders') as item:
+            pass
         try:
             item.expect.json_field("code", "SUCCESS")
         except ScriptAbort as exc:
@@ -265,11 +280,11 @@ def check():
     assert app.calls[0][2]["allow_failed"] is True
     assert secret not in json.dumps(app._case.rows, ensure_ascii=False)
 
-    app = ProbeApp([ActionResult(ok=True, status="pass", summary="focused", data={})])
+    app = ProbeApp([ActionResult(ok=True, status="pass", summary="focused", data={"focused":True})])
     web_api._Expectation(app).focused("form.email")
     assert app._case.rows[-1]["status"] == "pass"
-    assert app._case.web_capabilities == ["keyboard_focus"]
-    app = ProbeApp([ActionResult(ok=False, status="fail", summary="目标控件没有焦点", data={})])
+    assert "keyboard_focus" in app._case._web_capabilities
+    app = ProbeApp([ActionResult(ok=False, status="fail", summary="目标控件没有焦点", data={"focused":False})])
     try:
         web_api._Expectation(app).focused("form.email")
     except ScriptAbort as exc:
@@ -293,6 +308,8 @@ def check():
     assert [params["action"] for _, params in clock_actions] == ["set_fixed", "fast_forward", "run_for", "pause", "resume"]
 
     print("PASS: URI/authentication, URL components, network scope/cancel/unknown-body, clipboard redaction, focus assertions, page clock")
+
+    workspace.cleanup()
 
 
 if __name__ == "__main__":

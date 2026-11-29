@@ -271,6 +271,7 @@ class ScriptRun:
     debug_origin: dict[str, Any] = field(default_factory=dict)
     web_capabilities: list[str] = field(default_factory=list)
     expected_build: str = ""
+    execution_contract: dict[str, Any] = field(default_factory=dict)
 
 
 SCRIPT_RUN_CAPABILITY = "script.run"
@@ -307,7 +308,7 @@ RECORD_RESOURCE_STOP_CONTRACT = "script_resource_stop.v1"
 RECORD_REPORT_VERSION = 1  # Optional bounded business projection in record.sync.
 SCRIPT_RUN_FIELDS = ("run_id", "session_id", "case_id", "sn", "platform", "repo_url", "branch", "revision", "script_path",
                      "task_id", "attempt_id", "owner_user_id", "execution_timeout_sec", "inputs", "source_context", "execution_kind", "workspace", "debug_origin",
-                     "web_capabilities", "expected_build")
+                     "web_capabilities", "expected_build", "execution_contract")
 _SCRIPT_RUN_FIELDS = SCRIPT_RUN_FIELDS
 
 
@@ -578,22 +579,124 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     body.source_context = validate_source_context(body.source_context)
     body.debug_origin = validate_debug_origin(body.debug_origin)
     body.web_capabilities = validate_web_capabilities(body.web_capabilities)
+    body.execution_contract = validate_case_execution_contract(body.execution_contract)
+    if not isinstance(body.expected_build, str) or len(body.expected_build) > 200:
+        raise ValueError("expected_build_invalid")
     if body.platform != "web" and body.web_capabilities:
         raise ValueError("web_capability_platform_invalid")
     return body
+
+
+def execution_digest(value):
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def expectation_obligations(text):
+    """Conservative clause splitting; identifiers retain the original E reference."""
+    import re
+    result = {}
+    for index, line in enumerate((line.strip() for line in text.splitlines() if line.strip()), 1):
+        explicit = re.match(r"^(E[1-9][0-9]*)\s*[:：.、]\s*(.+)$", line)
+        ref, content = explicit.groups() if explicit else ("E" + str(index), line)
+        if ref in result:
+            raise ValueError("case_execution_expectation_duplicate")
+        parts = [p.strip() for p in re.split(r"[;；]|并且|同时|而且|且|\s+and\s+", content, flags=re.I) if p.strip()]
+        result[ref] = [{"id": ref if len(parts) == 1 else f"{ref}.{i}", "text": part}
+                       for i, part in enumerate(parts, 1)]
+    return result
+
+
+def validate_case_execution_contract(value):
+    from copy import deepcopy
+    import json
+    import re
+    from datetime import datetime
+    if value is None or value == {}:
+        return {}
+    fields = {"contract", "workflow_id", "source_read_id", "source_content_hash", "source_text", "source_text_hash",
+              "script_commit", "target", "inputs_hash", "environment_hash", "knowledge"}
+    if not isinstance(value, dict) or set(value) != fields or value.get("contract") != "case_execution.v1":
+        raise ValueError("case_execution_contract_invalid")
+    if not isinstance(value['script_commit'], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value['script_commit']):
+        raise ValueError("formal_script_commit_required")
+    for key in ("source_text_hash", "inputs_hash", "environment_hash"):
+        if not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{64}", value[key]):
+            raise ValueError("case_execution_hash_invalid")
+    source = value['source_text']
+    if (not isinstance(source, dict) or set(source) != {'case_id', 'preconditions', 'steps', 'expectations'}
+            or any(not isinstance(v, str) or len(v) > 60000 for v in source.values()) or not source['case_id'].strip() or not source['expectations'].strip()):
+        raise ValueError('case_execution_source_invalid')
+    expectation_obligations(source['expectations'])
+    if execution_digest(source) != value['source_text_hash']:
+        raise ValueError('case_execution_source_hash_mismatch')
+    target = value['target']
+    if (not isinstance(target, dict) or set(target) != {'app_id', 'platform', 'environment', 'surface', 'package', 'build', 'sn'}
+            or any(not isinstance(v, str) or len(v) > 4096 for v in target.values())
+            or any(not target[k].strip() for k in ('app_id', 'platform', 'environment', 'package', 'sn'))
+            or target['platform'] not in {'web', 'android', 'ios', 'mac', 'win'}):
+        raise ValueError('case_execution_target_invalid')
+    for key in ('workflow_id', 'source_read_id', 'source_content_hash'):
+        if not isinstance(value[key], str) or len(value[key]) > 200:
+            raise ValueError('case_execution_identity_invalid')
+    if bool(value['workflow_id']) != bool(value['source_read_id']) or value['workflow_id'] and not re.fullmatch(r'[0-9a-f]{64}', value['source_content_hash']):
+        raise ValueError('case_execution_identity_invalid')
+    knowledge = value['knowledge']
+    if (not isinstance(knowledge, dict) or set(knowledge) != {'as_of', 'context_id', 'context_hash', 'status', 'items', 'required_refs'}
+            or knowledge.get('status') != 'checked' or not isinstance(knowledge.get('as_of'), str)
+            or not isinstance(knowledge.get('context_id'), str) or len(knowledge['context_id']) > 200
+            or not isinstance(knowledge.get('required_refs'), list) or not isinstance(knowledge.get('items'), list)
+            or len(knowledge['items']) > 1000 or len(knowledge['required_refs']) > 1000
+            or any(not isinstance(ref, str) or not ref or len(ref) > 200 for ref in knowledge['required_refs'])
+            or len(set(knowledge['required_refs'])) != len(knowledge['required_refs'])
+            or not isinstance(knowledge.get('context_hash'), str) or not re.fullmatch(r'[0-9a-f]{64}', knowledge['context_hash'])):
+        raise ValueError('case_execution_knowledge_invalid')
+    try:
+        if datetime.fromisoformat(knowledge['as_of'].replace('Z', '+00:00')).tzinfo is None:
+            raise ValueError('case_execution_knowledge_invalid')
+    except (ValueError, OverflowError):
+        raise ValueError('case_execution_knowledge_invalid') from None
+    ids = []
+    for item in knowledge['items']:
+        if (not isinstance(item, dict) or not isinstance(item.get('revision_id'), str) or not item['revision_id']
+                or item.get('status') != 'approved' or not isinstance(item.get('kind'), str)
+                or not isinstance(item.get('content_hash'), str) or not re.fullmatch(r'[0-9a-f]{64}', item['content_hash'])
+                or not isinstance(item.get('content'), str)):
+            raise ValueError('case_execution_knowledge_invalid')
+        snapshot = {key: data for key, data in item.items()
+                    if key not in {'id', 'revision_id', 'revision', 'content_hash', 'created_at', 'created_by'}}
+        if execution_digest(snapshot) != item['content_hash']:
+            raise ValueError('case_execution_knowledge_hash_mismatch')
+        ids.append(item['revision_id'])
+    critical = {item['revision_id'] for item in knowledge['items'] if item['kind'] in {'business_rule', 'correction'}}
+    if len(set(ids)) != len(ids) or set(knowledge['required_refs']) != critical:
+        raise ValueError('case_execution_knowledge_invalid')
+    if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) > 1024 * 1024:
+        raise ValueError('case_execution_contract_too_large')
+    return deepcopy(value)
 
 
 def validate_debug_origin(value: Any) -> dict[str, Any]:
     import re
     if value == {} or value is None:
         return {}
-    if not isinstance(value, dict) or set(value) != {"session_id", "checkpoint_id", "script_path", "workspace_hash", "script_hash", "stage"}:
+    if not isinstance(value, dict) or set(value) - {"session_id", "checkpoint_id", "script_path", "workspace_hash", "script_hash", "stage", "dependency_hashes"} or not {"session_id", "checkpoint_id", "script_path", "workspace_hash", "script_hash", "stage"} <= set(value):
         raise ValueError("debug_origin_invalid")
-    if any(not isinstance(v, str) or not v or len(v) > 4096 or any(ord(c) < 32 for c in v) for v in value.values()):
+    if any(not isinstance(v, str) or not v or len(v) > 4096 or any(ord(c) < 32 for c in v) for k, v in value.items() if k != "dependency_hashes"):
         raise ValueError("debug_origin_invalid")
     if value["stage"] != "path_validated" or any(not re.fullmatch(r"[0-9a-f]{64}", value[k]) for k in ("workspace_hash", "script_hash")):
         raise ValueError("debug_origin_unverified")
-    return dict(value)
+    if 'dependency_hashes' in value:
+        hashes = value['dependency_hashes']
+        if (not isinstance(hashes, dict) or len(hashes) > 10000 or not hashes
+                or any(not isinstance(k, str) or k.startswith('/') or '..' in k.split('/') or not isinstance(v, str)
+                       or not re.fullmatch(r'[0-9a-f]{64}', v) for k, v in hashes.items())
+                or execution_digest(hashes) != value['workspace_hash']):
+            raise ValueError('debug_origin_dependencies_invalid')
+    from copy import deepcopy
+    return deepcopy(value)
 
 
 PAYLOAD_BY_TYPE: dict[MsgType, type] = {
@@ -633,7 +736,7 @@ def _encode(value: Any) -> Any:
         out = {}
         for f in fields(value):
             raw = getattr(value, f.name)
-            if f.name in ("data", "inputs", "source_context", "debug_origin", "web_capabilities") and not raw:
+            if f.name in ("data", "inputs", "source_context", "debug_origin", "web_capabilities", "execution_contract") and not raw:
                 continue
             if f.name in ("device_id", "platform", "node_id", "node_token") and not raw and not (isinstance(value, Register) and f.name == "platform"):
                 continue

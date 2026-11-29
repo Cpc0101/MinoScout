@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 Finding = tuple[str, int, str, str, str]
-_CONTROLS = {"tap", "input", "long_press", "bind"}
+_CONTROLS = {"tap", "input", "long_press", "bind", "hover"}
 _ROLES = {"prep": "preconditions", "do": "steps", "check": "expectations"}
 
 
@@ -59,11 +59,11 @@ def _exports(tree: ast.Module) -> tuple[set[str], bool]:
     return names, dynamic
 
 
-def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool]:
+def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool, bool]:
     """Known assertion versus unresolved helper; never execute the helper to decide."""
-    possible, unresolved = False, False
+    possible, unresolved, business = False, False, False
     pending = list(body)
-    known_observations = {"screenshot", "hierarchy", "note", "wait", "sample", "tap", "input", "launch", "close", "kill", "press", "swipe", "foreground"}
+    known_observations = {"screenshot", "hierarchy", "note", "wait", "sample", "tap", "input", "launch", "close", "kill", "press", "swipe", "foreground", "hover"}
     while pending:
         node = pending.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -72,16 +72,20 @@ def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool]:
             name = node.func.attr if isinstance(node.func, ast.Attribute) else ""
             if name in {"on_page", "expect", "expect_text", "expect_state", "expect_count", "expect_value", "wait_for", "assert_equal"}:
                 possible = True
+                business |= name not in {"on_page", "expect"} or name == "expect" and any(
+                    kw.arg == "prompt" and not (isinstance(kw.value, ast.Constant) and not kw.value.value)
+                    for kw in node.keywords)
             elif name in {"vlm", "vlm_frame"}:
                 verdict = next((kw.value for kw in node.keywords if kw.arg == "verdict"), None)
                 if _literal(verdict) == "pass":
                     possible = True
+                    business = True
                 elif verdict is not None and not isinstance(verdict, ast.Constant):
                     unresolved = True
             elif name not in known_observations:
                 unresolved = True
         pending.extend(ast.iter_child_nodes(node))
-    return possible, unresolved
+    return possible, unresolved, business
 
 
 def _app_bindings(tree: ast.Module) -> dict[str, str]:
@@ -210,10 +214,15 @@ def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases
                 if not effective:
                     add(path, node.lineno, "check_empty", "A check block must verify its expectation and produce an assertion; a title alone is insufficient")
                 else:
-                    possible, unresolved = _assertion_calls(node.body)
+                    possible, unresolved, business = _assertion_calls(node.body)
                     if not possible:
                         add(path, node.lineno, "check_assertion_unresolved" if unresolved else "check_no_assertion",
                             "Whether this check's helper produces an assertion must be verified at runtime" if unresolved else "Screenshots, notes, and passing native asserts do not register an expectation; use on_page/expect/vlm(verdict='pass')/assert_equal",
+                            "warning" if unresolved else "error")
+                    elif not business:
+                        add(path, node.lineno, "check_assertion_unresolved" if unresolved else "check_page_only",
+                            "Verify that the helper records a business assertion, not just page identity" if unresolved else
+                            "Page identity alone does not verify a source expectation; move navigation to prep/do and add a business assertion",
                             "warning" if unresolved else "error")
 
         spec_path = path.with_suffix(".yaml")

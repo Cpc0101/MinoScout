@@ -97,14 +97,16 @@ def observe(app, control, field, text):
     kind = {"value": "value", "text": "content", "count": "count", "text_present": "text"}.get(field, "state")
     subject = text if field == "text_present" else field if kind == "state" else ""
     value, detail, known = read_condition(app, kind, subject, control, False, None)
-    return ActionResult(ok=True, status="pass", summary="已读取业务信号", data={
+    signal = ActionResult(ok=True, status="pass", summary="已读取业务信号", data={
         "value": value if known else None, "known": bool(known), "detail": detail,
         "observation_id": app._observation_id, "artifact_id": app._artifact_id,
     })
+    app._report('business_observe', signal, 'deterministic', 0, extra={'observation_id': app._observation_id})
+    return signal
 
 
 def _fold_text(value):
-    return "".join(ch for ch in str(value).casefold() if ch.isalnum())
+    return "".join(ch for ch in str(value).casefold() if not ch.isspace())
 
 
 def loose_text(expected, observed):
@@ -136,7 +138,7 @@ def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=Fal
         passed = sufficient and type(value) is type(wanted) and value == wanted
         if passed or time.monotonic() >= deadline:
             close = ""
-            if not passed and kind == "text" and wanted is True and sufficient and subject:
+            if not strict and not passed and kind == "text" and wanted is True and sufficient and subject:
                 close = loose_text(subject, (actual or {}).get("observed") or [])
             if close:
                 app.case._assert("ocr_text" if ocr else kind, "accepted", expected=expected, actual={**(actual or {}), "accepted_text": close, "strict": bool(strict)},

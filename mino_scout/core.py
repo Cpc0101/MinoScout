@@ -192,7 +192,7 @@ class ScoutCore:
                         "reason_code": "execution_mode_unsupported"}})
         if _canonical_cap(req.capability_id) == "script_run":
             return self._run_script(req)
-        if req.capability_id == "script.list":
+        if req.capability_id in {"script.list", "script.resolve"}:
             return self._list_scripts(req)
         if req.capability_id == "node.source_read":
             from mino_scout.case_sources import dispatch
@@ -640,11 +640,12 @@ class ScoutCore:
         root = None
         try:
             rid = str(params.get("requirement_id") or "").strip()
-            root, sha = script_repo.checkout(
-                str(params.get("repo_url") or ""),
-                str(params.get("branch") or ""),
-                str(params.get("revision") or ""),
-            )
+            if req.capability_id == 'script.resolve':
+                sha = script_repo.resolve_revision(str(params.get('repo_url') or ''), str(params.get('branch') or ''), str(params.get('revision') or ''))
+                event = PlanEvent(seq=0, capability_id='script.resolve', params={})
+                return make_event_result(event, status=EventStatus.PASS, executor_used='script', started_at=now_iso(),
+                    elapsed_ms=0, summary='脚本提交已解析', raw_response={'script_revision': sha})
+            root, sha = script_repo.checkout(str(params.get('repo_url') or ''), str(params.get('branch') or ''), str(params.get('revision') or ''))
             cases = script_repo.list_requirement(root, rid)
             event = PlanEvent(seq=0, capability_id="script.list", params={})
             return make_event_result(
