@@ -95,6 +95,50 @@ class ScriptRecords:
         self.jobs: dict[str, dict] = {}
         self.closed = False
         self.store.recover()
+        self._postrun_stop = threading.Event()
+        self._postrun_worker = threading.Thread(target=self._postrun_loop, daemon=True, name="scout-defect-outbox")
+        self._postrun_worker.start()
+
+    def _postrun_loop(self):
+        from mino_scout.runtime.defect_writeback import DefectOutbox, recover_outbox
+        from mino_scout.runtime.testing_settings import TestingSettings
+        from mino_scout.runtime.postrun_errors import save
+        while not self._postrun_stop.is_set():
+            try:
+                # Recover a worker crash between sealing records and enqueueing a publication.
+                if TestingSettings(self.owner).get()['defect_profiles']:
+                    recover_outbox(self.store, self.owner)
+                    DefectOutbox(self.owner).flush(TestingSettings(self.owner).get()['defect_profiles'],
+                                                 stop=self._postrun_stop.is_set, coordinate=self._coordinate_defect)
+            except Exception as exc:
+                save(self.owner, "daemon", "outbox", "defect_sync", type(exc).__name__)
+            self._postrun_stop.wait(20)
+
+    def _coordinate_defect(self, job, value, profile, *, op, issue):
+        from mino_scout.runtime.defect_writeback import PublicationError, creation_destination
+        from mino_scout.server_comm.nexus_link import validate_reply
+        call = getattr(self.core, 'nexus_call', None)
+        if not callable(call):
+            raise PublicationError('defect_coordination_unavailable', retry_after=20)
+        req = P.Execute(run_id=value['task_id'], step_idx=-1, sn='', capability_id='defect.coordinate', params={
+            'session_id': value['source_record']['session_id'], 'job_id': job['id'], 'fingerprint': value['fingerprint'],
+            'destination_hash': creation_destination(profile), 'op': op, 'issue': issue}, timeout_sec=15)
+        try:
+            reply = validate_reply(req, call(req, 15))
+            data = reply.data
+            import re
+            if (getattr(reply.status, 'value', reply.status) != 'pass' or data.get('contract') != 'defect_creation.v1'
+                    or type(data.get('can_create')) is not bool or data.get('state') not in {'claimed', 'published'}
+                    or not re.fullmatch('[0-9a-f]{64}', str(data.get('claim_id', '')))
+                    or not isinstance(data.get('issue'), str) or len(data['issue']) > 200
+                    or data['issue'] and not re.fullmatch('[A-Za-z0-9_-]+', data['issue'])
+                    or (data['state'] == 'published') != bool(data['issue'])
+                    or data['issue'] and data['can_create']):
+                raise ValueError('defect_coordination_invalid')
+            return data
+        except Exception:
+            # No claim acknowledgement means no permission to create an external issue.
+            raise PublicationError('defect_coordination_unavailable', retry_after=20) from None
 
     def _owner(self, supplied):
         if str(supplied or "") != self.owner:
@@ -117,6 +161,10 @@ class ScriptRecords:
 
     def read(self, capability, params):
         self._owner(params.get("owner_user_id"))
+        if capability in {"testing.settings", "testing.configure"}:
+            from mino_scout.runtime.testing_settings import TestingSettings
+            settings = TestingSettings(self.owner)
+            return settings.update(params.get("settings")) if capability == "testing.configure" else settings.public()
         if capability == "debug.capabilities":
             return {"debug_api_version": 1, "checkpoint_api_version": 1, "formal_origin_verification": True}
         if capability == "debug.prepare":
@@ -127,6 +175,26 @@ class ScriptRecords:
                 raise PermissionError("record_owner_mismatch")
             return result
         task_id, attempt_id = self._resolve(params)
+        if capability == "defect.status":
+            from mino_scout.runtime.defect_writeback import DefectOutbox
+            return {"task_id": task_id, "items": DefectOutbox(self.owner).list(task_id), "location": "scout_library"}
+        if capability == "defect.sync":
+            from mino_scout.runtime.defect_writeback import sync
+            return sync(self.store, self.owner, task_id, coordinate=self._coordinate_defect)
+        if capability.startswith("report."):
+            from mino_scout.runtime.allure_reports import AllureReports
+            reports = AllureReports(self.owner)
+            if capability == "report.source":
+                return reports.source(self.store, task_id, attempt_id)
+            report_id = str(params.get("report_id") or "")
+            if capability == "report.file":
+                return reports.read(report_id, params.get("filename"), params.get("offset", 0), params.get("length", 262144))
+            if capability == "report.stage":
+                return reports.stage(report_id, params.get("source_id"), **{key: params.get(key) for key in
+                    ("offset", "data_base64", "sha256", "size_bytes")})
+            if capability == "report.build":
+                return reports.build(report_id, task_id=task_id, expected=params.get("expected"), sources=params.get("sources"))
+            raise ValueError("report_operation_unknown")
         if capability.startswith("debug."):
             from mino_scout.runtime import debug_commands
             if self.store.metadata(task_id, attempt_id).get("execution_kind") != "debug":
@@ -239,6 +307,13 @@ class ScriptRecords:
         from mino_scout.server_comm.script_dispatch import _payload
         payload = _payload(req)
         self._owner(payload.owner_user_id)
+        if payload.platform == "api":
+            from mino_scout.executors.api_executor import ApiExecutor
+            if payload.sn != f"api{self.core.node_id}":
+                raise ValueError("api_identity_conflict")
+            executor = self.core.executors.get("api")
+            if not isinstance(executor, ApiExecutor) or not executor.probe()[0]:
+                raise ValueError("api_runtime_unavailable")
         payload.task_id = identifier(payload.task_id or payload.run_id)
         payload.attempt_id = identifier(payload.attempt_id or payload.session_id)
         identifier(payload.session_id)
@@ -523,6 +598,7 @@ class ScriptRecords:
                     job["stop"].set()
 
     def close(self):
+        self._postrun_stop.set()
         with self.lock:
             self.closed = True
             jobs = list(self.jobs.values())

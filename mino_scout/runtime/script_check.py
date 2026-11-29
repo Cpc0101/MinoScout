@@ -14,12 +14,14 @@ from mino_scout.runtime.script_exec import _BANNED, parse_yaml
 
 _NO_CONCURRENCY = {"threading", "multiprocessing", "asyncio", "signal", "concurrent"}
 _REUSE = {
+    "httpx": "use case.api.request() for recorded HTTP execution and response assertions",
+    "requests": "use case.api.request() for recorded HTTP execution and response assertions",
     "imaplib": "prepare case.scout.otp_request(account) before sending mail codes, then use case.scout.otp(account, request=request)",
     "poplib": "prepare case.scout.otp_request(account) before sending mail codes, then use case.scout.otp(account, request=request)",
     "openai": "use case.scout.llm() / app.vlm() for model calls",
     "anthropic": "use case.scout.llm() / app.vlm() for model calls",
 }
-_CASE_ATTRS = {"config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "workspace", "output_dir"}
+_CASE_ATTRS = {"config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "workspace", "output_dir"}
 _STEP_CALLS = {"prep", "do", "check"}
 _EMPTY_PREP = {"无", "无前置", "无需前置", "不需要", "不需要前置", "无操作", "none", "n/a", "na"}
 _SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
@@ -102,7 +104,9 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
                                       and all(a.name in {"Signal", "Phase", "PhaseObservation", "WaitResult", "ObjectField",
                                                          "observe_phase", "wait_phase", "validate_wait", "read_object", "expect_object"}
                                               for a in node.names))
-                if top in _BANNED or top == "mino_scout" and not public_observation:
+                public_recipe = (isinstance(node, ast.ImportFrom) and node.module == "mino_scout.runtime.preparation"
+                                 and all(a.name == "RecipeRead" for a in node.names))
+                if top in _BANNED or top == "mino_scout" and not (public_observation or public_recipe):
                     out.append((line, "forbidden", f"Do not import {top}: use app.* for device actions and app.exec() for device commands"))
                 elif top in _NO_CONCURRENCY:
                     out.append((line, "forbidden", f"Do not import {top}: blocked threads/processes can stall the entire node; run steps sequentially"))

@@ -1434,3 +1434,77 @@ Workflow 用同 owner/project/workflow/source_read/hash、已登记 admission/co
 coverage 分列 implemented/executed/fully_judged/formal_verified，next_actions 带 unit/stage/action/reason/dependencies/targets，next_units 仅其前十项。deferred/blocked/脚本待修/前置准备/差异待复核/历史样本/构建不符/未知写不能关闭测试。失败后还有未执行预期时保持未完整判定，先复核剩余断言而不是盲目重跑。testing_closed 需要全部目标真实正文执行、完整预期判定、没有活跃调查或隔离；all_verified 需要全部正式通过。产品失败与全通过分开。任务执行终态、阶段报告封存与 Agent completed 分开；有缺口报告可交付但不能 completed。新报告 template_version=2 保留矩阵/回执；旧封存报告不修改，也不声称通过新门禁。
 
 非脚本 V5 历史统计保留原证据契约；不能借此跳过正式脚本门禁。混合工作流中无 script_path 的执行明确拒绝 workflow_non_script_execution_not_supported，不能用旧 V5 回执补脚本全集验证。设备/账号租约和未知写隔离保持既有规则，取消确认不证明业务复位。
+
+
+### Agent 测试扩展（2026-11-29）
+
+`ScriptRun` 可带 `execution_unit_id` 与 `matrix_variant_id`（空值不序列化，最长160字符）。矩阵行保持原用例ID，使用独立execution unit、session、attempt和输入哈希；禁止按case_id更新第一条重复执行。
+
+`report.source/file/stage/build` 经既有认证连接处理：源结果在Scout封存，跨节点仅转发有界、校验SHA的块。Allure文件保存在Scout资产库的reports区，Nexus只保存索引；不写服务端临时文件、数据库或脚本仓。`testing.settings/configure` 仅允许节点认证账号，凭据只落Scout本地。
+
+`testing_owner_user_id` 固定发起账号，不被实体手机线路上的 owner 映射改写。API/缺陷本地凭据不允许跨账号使用；未配置或节点归属不匹配明确不可用，不借节点所有者的 Jira/Meego 身份发布别人的失败。
+
+`defect.status/sync` 在原 Scout 核验 task/attempt/session 与节点认证账号，返回有界回执（id/profile/case_id/attempt_id/state/issue/link/reason），不返回凭据、缺陷正文或附件。sealed 的正式失败且存在绑定观察的业务失败断言才进入本地 outbox；准备、编写、未验证的基础设施失败不建产品缺陷。后台自动处理 pending；creating/unknown、commenting/comment_unknown、attaching/attachment_unknown 只读核验已提交结果，不能因为搜索暂未看到或一次读失败重发写入。附件在本地资产库，上传后回读确认；Nexus 只代理状态与文件块。
+
+
+### 移动网络与租约配置（2026-11-29）
+
+`mobile_network_read` / `mobile_network_control` 只由当前选定的 adb / ios_wda 执行器派发到原生文件交换 backend，不新开设备或 Scout 监听端口。executor provides 表示文件交换能力，不表示任意 App 已安装 SDK。读回须验证 application_id、build、backend 和完整有界事件；未接入测试构建明确 blocked，不能假造 HTTPS 响应。
+
+Android 交换 files/mino-network，iOS 交换 Documents/mino-network。`mobile_network_control.v1` 为精确字段 `{contract,application_id,control_id,session_id,challenge,lease_seq,lease_ms,conditions,capture_fields,disabled}`；新随机 control_id、64位十六进制challenge、单调续租lease_seq、1000..10000ms租约，配置 `{offline:bool,latency_ms:0..30000,download_bps:0..1000000000,upload_bps:0..1000000000}`。这是框架租约配置写，不能算 CASE_ACTIONS 的业务UI操作或断言。配置变更与续租均读回新ACK；原连接变更停止续租，SDK自行到期恢复普通网络。finally 恢复读回失败继续隔离，不以到期时间推断设备资源已安全。
+
+`mobile_network_status.v1` 精确字段 `{contract,backend,application_id,build,control_id,session_id,challenge,lease_seq,active,conditions,error,last_seq,scope,generation}`，backend 为 okhttp.v1 / urlsession.v1，scope 为 instrumented_okhttp_client / instrumented_urlsession_client。设备全局无线电、第三方客户端、任意未接入二进制HTTPS不属于该模拟范围。Android沿原OkHttp客户端做流式上传与响应读取节流；iOS沿原URLSession及原认证delegate做流式上传与接收回调背压，不替换TLS/pinning、不转发到另一个URLSession。
+
+`mobile_network_event.v1` 包含session/challenge/application/build/control/generation、全局递增seq、kind、request_id/method/path/host、conditions；事件类型 request_started/response_headers/response_end/response_error/lease_expired。不得包含request正文、headers、query；响应仅SHA/大小和最多32个显式字段，日志总计≤524288 bytes，单事件≤32768 bytes，完整字段提取仅对≤131072 bytes完整正文。秘密字段/不完整值 unavailable，不得占位匹配。IO失败与取消也封存，只读断言不重发请求。
+
+期望在动作前注册并固定起始seq；只接受同session/challenge且 request_started 在窗口内的请求，旧在途响应和多响应歧义不得补猜。断言绑定本次冻结观察；conditions 断言另核验真实请求时长、实际上下行字节与请求结束时租约仍有效，配置ACK不是业务PASS。正式失败时自动将有界网络记录封存为本地artifact，经既有Allure和缺陷证据附件链读取；Nexus不持日志正文。
+
+## 对象绑定与恢复配方
+
+`case_execution.v1.verification_plan` 为新增可选读兼容字段，当前工作流正式准入必须存在。字段为 `review_ref` 和 `items`；每项精确匹配原文 atom 的 `id/source_ref/text`，包含 `object={app_key,control,field,text}`、`triggers=[{source_ref,app_key,capability,control}]` 与 `knowledge_refs`。计划只能在首次该用例准入前修改；审核引用表示来源，不代表人工审核已完成。Scout 必须从本次实际观察记录绑定对象与字段，且先行动作必须真实成功、发生在观察之前并匹配浏览器身份。完整 `obligation_results` 返回 `verification_binding={plan_hash,object,triggers}`；每个 trigger 附带真实记录序号。服务端按冻结计划验证，不接受仅声称“检查了”的布尔值。
+
+关键记忆先通过 quality context rules/memories 分页读取，服务端为执行账号保存精确修订和上下文哈希回执；未读或过期上下文不能准入。Scout 的 `CASE_KNOWLEDGE` 必须在业务预期使用对应修订，登录或数据准备不算记忆生效。
+
+配方执行在 Scout。`case.preparation.run` 仅执行脚本显式声明的 prepare/inspect/resume；`cleanup` 执行显式 restore/inspect。`RecipeRead` 必须携带本次注册观察，inspect 禁止写。SQLite 以 owner/目标/账号/输入/配方版本隔离，写前持久化，原 job 不可替换；未知准备、续跑或清理均只读核对，不自动重复写。清理状态与业务结果分开保留。
+
+
+### Web 网络条件（2026-11-29）
+
+Web capability grant 新增 network_conditions；network_conditions_set/close 经当前唯一 Playwright executor 派发，不能由只读 network_observation 授权代替。Chromium 的 Network.emulateNetworkConditions 在原 page target 生效；offline 用 navigator.onLine 另读回。配置不是业务断言，响应需预注册匹配，实际 request.sizes/timing 与配置ID绑定后才可用 response.expect.conditions/latency/failure 判定。读状态/字段仍用冻结观察；配置框架写不能贡献业务CASE_ACTIONS。范围明确 chromium_page_target，非整个宿主网络，也不推断其他tab/ServiceWorker已受限。
+
+Web 配置生命期为 worker-owned browser context，作用域退出用原CDP恢复normal并读回在线状态，正式finish再关闭配置；worker取消/丢失由既有进程树退出和context退役核验处理，不新增浏览器控制端口，不宣称拥有移动SDK的10秒租约。配置/恢复未核验保留隔离，不能以调用send成功或资源租约超时解除。requestfailed在注册窗口内记录真实offline/cancelled/io_error，离线请求不得实际进入HTTP服务端。失败日志/断言沿原Scout记录与Allure链读取，Nexus不保存正文。
+
+
+SDK generation 在应用进程启动时新建并在status与event核验。应用重启导致generation改变后，旧观察窗口拒绝复用；启动不重放上次进程遗留的control文件，只接受新control或新续租序号。控制写/ACK未知仍保留尝试身份，finish必须恢复读回或继续隔离。移动/Web期望可显式指定host，与method/path共同匹配；冻结verification_plan中的网络对象为 `{app_key,control:"<METHOD> <HOST><PATH>",field:"status|error_code|latency|conditions|<JSON path>",text:""}`，由封存响应推导而非Agent提供actual；保持原触发动作serial/观察绑定门禁。
+
+`case_execution.v1.resume_origin` 为定时原任务续跑新增字段 `{task_id,attempt_id,node_id,job_id,account_ref}`，来自已认证原任务和依赖。Scout 必须是原 node；配方必须匹配原 checkpoint 和账号租约，checkpoint 缺失不能重新造数据。普通 derived_from 历史关联不自动进入依赖续跑模式。
+
+`execution_evidence.recipes` 保存每个配方的账号、原任务、job、状态、身份摘要和清理状态。等待、未知、失败及未完成清理不允许 Scout 结束验证，也不计为 Nexus fully_judged；原文断言已经通过也不能覆盖这些缺口。
+
+
+### API 独立执行目标（2026-11-29）
+
+目标词表新增 `api`，`DeviceManifest.sn=api{node_id}`，只能由对应认证节点公告；其他平台不得占用此身份。平台合同仍为1，API扩展以唯一 `api.testing`（executor=api，platform=api，contract_version=1，features=[http,frozen_response,assertions,no_ui,owner_profiles]）和连通的api executor/channel共同准入，不能按版本、宿主桌面、Web能力或节点在线推断。需先发布支持新词表的Nexus，再发布Scout；旧Nexus会拒绝API公告，旧Scout未公告API时不会被选为API目标。
+
+`kind=api,platform=api` 是独立的项目应用渠道，基础地址字段为base_url；原 `kind=server` 运维渠道仍不带platform，不自动改成API目标。API资源键为api:{node_id}，不占Web lane或桌面。ScriptRun/冻结target支持platform=api；包身份字段package承载冻结HTTP(S)基础地址（不带凭据、查询或片段）。case.api以此解析相对路径并拒绝跨origin；本地profile的base_url必须与冻结环境一致。所有HTTP方法的完整回执都登记api.request业务动作，写边界仍区分GET/HEAD/OPTIONS和变更方法。
+
+API worker沿既有script.submit独立子进程、固定提交、静态准入、原文/验证计划、幂等/取消/未知写隔离和record.sync投影执行，不创建浏览器或操作设备。API没有case.init/UI动作；响应断言绑定封存HTTP观察。Nexus从认证Scout接收摘要后固定record_source=scout验证其完整证据契约；不是从Agent提供的字符串推断执行来源。完整HTTP证据、资产及Allure仍仅在Scout本地资产/记录库。
+
+
+### 多Scout缺陷创建协调（2026-11-29）
+
+Scout守护进程和defect.sync在任何外部创建/复现写前，通过既有出站EXECUTE调用 `defect.coordinate`。params固定为session_id、destination_hash、fingerprint、job_id（后三者64位SHA）、op(claim/publish)、issue；创建范围哈希只含provider/base_url/project/issue类型，不含秘密、profile名、附件字段和模板。Nexus验证节点认证账号与原失败记录一致、正式用途、已封存且有失败断言；准备任务拒绝。该回调不要求仍活跃的业务admission，任务结束和重连后仍可核验。
+
+Nexus事务持久化 owner+目标哈希+失败指纹 的唯一创建许可，保存claimant node/job和有界issue回执，不保存草稿、请求、正文、凭据或证据。回执contract=defect_creation.v1，claim_id/state/can_create/issue；只有唯一claimant可以create。成功创建先在Scout写入issue，再publish共享回执；其他节点即使外部搜索索引滞后也复用已有issue，并各自附复现证据。publish只能补写相同issue，不覆盖不同issue。
+
+未知创建不以过期、节点断线或读失败转让写许可；原节点恢复只读核验，其他节点查到真实issue后也可publish该回执。未取得协调ACK（包括旧Nexus不认识回调）保持本地pending，不创建/追加；不退回无协调的多节点写入。此前creating/unknown仍只读，不因取得自己的旧claim而重建缺陷。发布与附件仍由本地owner凭据完成。
+
+
+### Allure旧源身份与分块回执
+
+新Scout封存源采用source_v2_标识、source_contract_version=2，从原Scout本地已封存记录读取execution_unit_id/matrix_variant_id。已有source_源ZIP与旧报告保持不可变，不修改旧标签、不从Nexus摘要补造实例身份。原记录具有明确实例身份时重新封存新源；原记录缺execution_unit_id返回report_source_execution_identity_missing，保留旧版，仅在新报告中作为缺证据broken/skipped处理，不推断第一个矩阵实例。全部来源缺身份时明确拒绝生成新版报告。
+
+Nexus核对源session/task/attempt、SHA及大小，分块回执核对report_id/filename/offset/total_size/bytes_read/eof，核对stage源标识及最终complete。重投中间块可返回已完整源complete=true，不要求回退成partial。渲染回执必须匹配完整计划实例数、来源数、缺失实例集合、固定Allure版本与HTML/ZIP有界大小和SHA。完整报告不会被节点离线产生的缺证据报告覆盖；封存源损坏明确失败，不把完整性错误吞成正常离线。
+
+
+Allure库渲染采用allure_library.v2报告绑定：自包含HTML在封存前移除renderer默认分析脚本，添加仅允许内嵌/data/blob资源的CSP，并在独立iframe内提供只驻留该报告页面内存的Storage适配。iframe仍为allow-scripts allow-downloads，不增加allow-same-origin；报告不能读取Workbench认证/存储，报告展示也不向统计服务发请求。HTML和ZIP的SHA在适配后计算；旧封存报告保持不变，新绑定生成新版报告。API workflow target_matrix同时接受api，不能仅允许设备层api而在正式workflow入口拒绝。

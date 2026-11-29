@@ -19,6 +19,7 @@ dependencies = [
   "playwright==1.49.1",   # 锁定 Chromium revision，避免 CI 日漂导致 browser/runtime 不一致
   "pillow>=12.0",         # 截图尺寸/格式处理（不做识别）
   "numpy>=2.2",           # shot_is_blank 的均值/标准差判据（不做识别）
+  "jsonschema>=4.25",     # API response schema assertions (no remote references)
   "httpx>=0.28",          # executors/adb_command.py：按 URL 流式下载 APK（非 LLM，见 verify_no_llm.py）
   "certifi>=2024.0",       # 冻结包 HTTPS（GitHub 更新）；macOS 上 urllib 默认无 CA
   "psutil>=7.1",          # 本机 IP / 进程
@@ -39,4 +40,4 @@ include = ["mino_scout*"]
 version = {file = "mino_scout/VERSION"}
 
 [tool.setuptools.package-data]
-mino_scout = ["VERSION", "dom_collect.js", "platform/ocr_vision.swift"]
+mino_scout = ["VERSION", "dom_collect.js", "platform/ocr_vision.swift", "templates/mobile_network/android/*.java", "templates/mobile_network/ios/*.swift", "templates/mobile_network/*.md"]

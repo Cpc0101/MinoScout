@@ -136,6 +136,8 @@ _SUPPORTED_CAPS: set[str] = {
     "upload_file",
     "reload_page",
     "set_clipboard",
+    "network_conditions_set",
+    "network_conditions_close",
     "network_expect_register",
     "network_expect_wait",
     "network_expect_cancel",
@@ -504,6 +506,23 @@ class PlaywrightExecutor:
                     raw_response={"clipboard": evidence, "execution": {
                         "execution_started": "no", "phase": "completed", "source": "playwright.native.v1"}},
                 )
+            if cap in {"network_conditions_set", "network_conditions_close"}:
+                obs = hub.current_observability(sn, run_id=run_id, **id_kwargs)
+                if obs is None:
+                    return self._fail(event, started_at, t0, "当前页面没有请求观测器", execution_started="no")
+                try:
+                    if cap == "network_conditions_set":
+                        data = obs.network_conditions.configure((event.params or {}).get("conditions"))
+                    else:
+                        obs.network_conditions.close()
+                        data = {"restored": True, "scope": "chromium_page_target"}
+                    return make_event_result(event, status=EventStatus.PASS, executor_used=self.id,
+                        started_at=started_at, elapsed_ms=int((time.time()-t0)*1000), summary="浏览器网络配置已读回",
+                        raw_response={**data, "execution": {"execution_started": "no", "phase": "framework_configuration"}})
+                except Exception:
+                    return make_event_result(event, status=EventStatus.BLOCKED, executor_used=self.id,
+                        started_at=started_at, elapsed_ms=int((time.time()-t0)*1000), summary="浏览器网络配置或恢复未核验",
+                        raw_response={"reason_code": "network_conditions_unverified", "execution": {"execution_started": "no", "phase": "framework_configuration"}})
             if cap in {"network_expect_register", "network_expect_wait", "network_expect_cancel"}:
                 obs = hub.current_observability(sn, run_id=run_id, **id_kwargs)
                 if obs is None:

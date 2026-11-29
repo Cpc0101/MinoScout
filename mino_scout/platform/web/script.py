@@ -22,7 +22,7 @@ def observe_control(app, selector):
         from mino_scout.platform.web.playwright_locators import exact_visible_pattern
         scope = resolve_locator_scope(page, selector)
         if selector["kind"] == "role":
-            locator = scope.get_by_role(str(selector.get("name") or ""), name=exact_visible_pattern(value))
+            locator = scope.get_by_role(value, name=exact_visible_pattern(str(selector.get("name") or "")))
         else:
             locator = scope.locator(value) if selector["kind"] == "css" else scope.get_by_test_id(value)
         observation = locator.evaluate_all("""els => {

@@ -177,7 +177,7 @@ class ScoutCore:
     # ---------------- EXECUTE（唯一 dispatch） ----------------
 
     def execute(self, req: P.Execute) -> EventResult:
-        if req.capability_id == "script.submit" or req.capability_id.startswith(("record.", "debug.")):
+        if req.capability_id == "script.submit" or req.capability_id.startswith(("record.", "debug.", "report.", "testing.", "defect.")):
             from mino_scout.server_comm.script_records import dispatch
             return dispatch(self, req)
         # Management messages have no product mode. Bound device execution does.
@@ -262,6 +262,11 @@ class ScoutCore:
 
 
     def _execute_guarded(self, req: P.Execute) -> EventResult:
+        if (req.platform == "api" or req.sn == f"api{self.node_id}") and not req.capability_id.startswith(("node.", "plugin.")) and req.capability_id not in {"cancel_run", "write_stop_status", "probe"}:
+            return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                executor_used="api", started_at=now_iso(), elapsed_ms=0, summary="api_ui_forbidden",
+                raw_response={"execution": {"execution_started": "no", "phase": "admission",
+                    "reason_code": "api_ui_forbidden"}})
         from mino_scout.runtime.secret_redaction import register_inputs, sanitize
         from mino_scout.platform.web.web_v5 import CLEANUP, READS, WRITES
         register_inputs(req.params)
@@ -1541,7 +1546,7 @@ def _probe_executor(ex_id: str, ex: Executor) -> tuple[bool, list[str], str]:
 def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[P.DeviceManifest]:
     """发现本机可执行的设备：桌面宿主、adb 设备、iOS 设备、Web 虚拟槽。"""
     from mino_scout.executors.desktop import get_desktop_runtime
-    native = get_desktop_runtime().manifest(scout_id)
+    native = get_desktop_runtime().manifest(scout_id) if any(k in executors for k in ("mac", "win")) else None
     out: list[P.DeviceManifest] = [native] if native is not None else []
     if "adb" in executors:
         out.extend(_discover_adb_devices())
@@ -1568,6 +1573,10 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
                 channels={"playwright": "connected" if state == PROBE_OK_STATE else "disconnected"},
             )
         )
+    for executor in executors.values():
+        discover = getattr(executor, "discover_targets", None)
+        if callable(discover):
+            out.extend(discover(scout_id))
     return out
 
 

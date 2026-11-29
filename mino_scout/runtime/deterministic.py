@@ -101,7 +101,7 @@ def observe(app, control, field, text):
         "value": value if known else None, "known": bool(known), "detail": detail,
         "observation_id": app._observation_id, "artifact_id": app._artifact_id,
     })
-    app._report('business_observe', signal, 'deterministic', 0, extra={'observation_id': app._observation_id})
+    app._report('business_observe', signal, 'deterministic', 0, extra={'observation_id': app._observation_id, 'observed_object': {'app_key': app.key, 'control': control, 'field': field, 'text': text}})
     return signal
 
 
@@ -135,6 +135,10 @@ def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=Fal
     while True:
         app._guard()
         value, actual, sufficient = read_condition(app, kind, subject, control, ocr, region)
+        field = {'value': 'value', 'content': 'text', 'count': 'count', 'text': 'text_present'}.get(kind, subject)
+        obs = app.case._observations.get(app._observation_id)
+        if obs:
+            obs['object'] = {'app_key': app.key, 'control': control, 'field': field, 'text': subject if kind == 'text' else ''}
         passed = sufficient and type(value) is type(wanted) and value == wanted
         if passed or time.monotonic() >= deadline:
             close = ""

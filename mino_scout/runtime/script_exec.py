@@ -34,6 +34,8 @@ _WEB_PERMISSIONS = {"geolocation", "notifications", "clipboard-read", "clipboard
 
 _WEB_DEVICE_CAPABILITIES = {
     "read_web_auth": "auth_snapshot",
+    "network_conditions_set": "network_conditions",
+    "network_conditions_close": "network_conditions",
     "network_expect_register": "network_observation",
     "network_expect_wait": "network_observation",
     "network_expect_cancel": "network_observation",
@@ -257,7 +259,9 @@ class _Scope:
             if not failed and self._source_ref:
                 if self._role != 'check' or all(r['id'] in self._case._obligations_covered for r in self._case._obligations.get(self._source_ref, [])):
                     self._case._covered.add(self._source_ref)
-                self._case._knowledge_used.update(self._case._knowledge_mapping.get(self._source_ref, []))
+                if not self._case._execution_contract or not self._case._execution_contract.get('verification_plan'):
+                    if self._role == 'check' and any(r.get('assertion_kind') == 'business' for r in assertions):
+                        self._case._knowledge_used.update(self._case._knowledge_mapping.get(self._source_ref, []))
             if invalid_check:
                 error = ScriptAbort("原文操作未执行映射的 capability：" + ", ".join(sorted(missing_actions)) if missing_actions else "check 中没有执行有效断言" if empty else "步骤没有执行真实动作／前置核验" if no_action else "页面到达不能代替原文业务预期，请补充业务断言",
                                     reason_code=invalid_check, status="blocked")
@@ -455,6 +459,18 @@ def _report_outcome(case, outcome):
     if case is None:
         return outcome
     outcome = _enforce_build(case, outcome)
+    for app in case._apps.values():
+        network = getattr(app, '_native_network', None) or getattr(app, '_web_network_conditions', None)
+        if network is not None:
+            try:
+                network.close(failed=outcome.get('status') != 'pass')
+            except Exception as exc:
+                if case._recorder:
+                    case._recorder.append('network/cleanup_gap', {'app': app.key, 'reason_code': type(exc).__name__,
+                        **({'automatic_expiry_ms': 10000} if app._platform in {'android', 'ios'} else {'context_retirement_required': True})})
+                outcome['resource_isolated'] = True
+                if outcome.get('status') == 'pass':
+                    outcome.update(status='blocked', reason_code='network_restore_unverified', summary='网络配置恢复尚未核验')
     from mino_scout.runtime.execution_contract import evidence
     outcome['execution_evidence'] = evidence(case)
     outcome.update(case_body_started=case._case_body_started, contract_hash=case._contract_hash, source_text_hash=(case._execution_contract or {}).get('source_text_hash', ''), source_hash=case._source_hash)
@@ -495,6 +511,8 @@ def _validate_case(case, assertion_start=0):
         app._ensure_build()
     if case._latched_error is not None:
         raise case._latched_error
+    if any(r['status'] not in {'ready', 'complete', 'cleaned'} or r['cleanup_status'] not in {'not_started', 'complete'} for r in case._recipe_results.values()):
+        raise ScriptAbort('准备、恢复或清理仍未完成，不能结束验证', reason_code='recipe_pending', status='blocked')
     if not case._assertions[assertion_start:]:
         raise ScriptAbort("脚本没有有效断言；观察记录已保留", reason_code="assertion_missing", status="blocked")
     if case._admission.get('passed') and not case._debug:
@@ -766,7 +784,7 @@ class _Nexus:
             raise ScriptAbort('actual 与真实观察不一致', reason_code='observation_value_mismatch', status='blocked')
         passed = type(value) is type(expected) and value == expected
         self._case._assert('equal', 'pass' if passed else 'fail', expected=expected, actual=value,
-                           observation_id=record['observation_id'], app=record['app'], message=message)
+                           observation_id=record['observation_id'], app=record['app'], message=message, _observed_object=record.get('object'))
         if not passed:
             raise self._case._latched_error
 
@@ -800,12 +818,17 @@ class Case:
         self._case_id = str(payload.case_id)
         self.run_id = str(payload.run_id)
         self.session_id = str(payload.session_id)
+        self._task_id = str(payload.task_id)
+        self._recipe_owner = str(payload.owner_user_id)
+        self._recipe_inspecting = False
+        self._recipe_results = {}
         self._source_context = dict(getattr(payload, "source_context", {}) or {})
         self._web_capabilities = frozenset(getattr(payload, "web_capabilities", ()) or ())
         self._sn = str(payload.sn)
         self._platform = str(payload.platform)
         self._hint = dict(getattr(payload, "device_hint", None) or {})
         self._execution_contract, self._contract_hash, self._admission = {}, '', {}
+        self._event_serial = 0
         self._observations, self._result_observations = {}, {}
         self._successful_actions = []
         self._obligations, self._obligations_covered, self._obligation = {}, set(), ''
@@ -823,6 +846,8 @@ class Case:
         self.config = _Config(apps, self.env, problem)
         self.scout = _Scout(self)
         self.nexus = _Nexus(self)
+        from mino_scout.runtime.preparation import Preparation
+        self.preparation = Preparation(self)
         self.deadline = float(deadline or 0)
         self.stop = stop
         self.touched = False
@@ -848,6 +873,8 @@ class Case:
         self._covered: set[str] = set()
         from mino_scout.runtime.case_data import CaseData
         self.data = CaseData(self, getattr(payload, "inputs", {}))
+        from mino_scout.runtime.api_testing import CaseApi
+        self.api = CaseApi(self)
         from mino_scout.runtime.case_assets import CaseAssets
         self.assets = CaseAssets(self, str(getattr(payload, "owner_user_id", "") or ""))
         self._source_snapshot, self._source_clauses, self._source_roles = {}, {}, {}
@@ -937,7 +964,10 @@ class Case:
             else:
                 raise ScriptAbort('真实读取缺该字段', reason_code='fact_unavailable', status='blocked')
         signal = ActionResult(ok=True, status='pass', summary='已绑定真实观察字段', data={'value': current, 'known': current is not None})
-        self._result_observations[id(signal)] = {**record, 'result': signal, 'data': deepcopy(signal.data)}
+        obj = deepcopy(record.get('object'))
+        if obj and path != 'value':
+            obj['field'] = str(path)
+        self._result_observations[id(signal)] = {**record, 'result': signal, 'data': deepcopy(signal.data), 'object': obj}
         return signal
 
     def _signal(self, signal):
@@ -960,12 +990,17 @@ class Case:
         obligation = self._obligation or (obligations[0]['id'] if len(obligations) == 1 else '')
         if self._source_roles.get(self._source_ref) == 'check' and checker != 'on_page' and not obligation:
             raise ScriptAbort('复合预期必须逐项声明 check(..., obligation=...)', reason_code='obligation_required', status='blocked')
+        from mino_scout.runtime.verification_plan import bind_assertion
+        binding = bind_assertion(self, obligation, observation, checker, evidence)
+        evidence.pop('_observed_object', None)
         row = {"assertion_id": "assert_" + uuid.uuid4().hex, "checker": checker, "status": status,
                "source_ref": self._source_ref, "source_hash": self._source_hash, "step_id": self._step_id,
                "title": str(self._step or ""), "role": self._role,
                "assertion_kind": "page_identity" if checker == "on_page" else "business", "obligation": obligation,
                "knowledge_refs": self._knowledge_mapping.get(self._source_ref, []),
-               **self._active_identity, **evidence}
+               **self._active_identity, **evidence, **binding}
+        if status in {'pass', 'fail'} and checker != 'on_page' and binding:
+            self._knowledge_used.update(binding['knowledge_refs'])
         if status == 'pass' and checker != 'on_page' and obligation:
             self._obligations_covered.add(obligation)
         self._assertions.append(row)
@@ -990,7 +1025,7 @@ class Case:
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
-        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "workspace", "output_dir"],
+        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "preparation", "workspace", "output_dir"],
                        "。设备动作写在 app = case.init(case.config.<KEY>) 返回的 app 上")
 
     def init(
@@ -1004,6 +1039,8 @@ class Case:
         web_options: dict[str, Any] | None = None,
     ) -> "App":
         self._guard()
+        if self._platform == "api":
+            raise ScriptAbort("API 目标没有 UI；使用 case.api", reason_code="api_ui_forbidden", status="blocked")
         if not isinstance(ref, AppRef):
             raise ScriptAbort("case.init 只接受 case.config.<KEY>", reason_code="config_invalid")
         if ref.platform != self._platform:
@@ -1067,6 +1104,7 @@ class Case:
 
     def _report(self, capability: str, result: ActionResult, executor: str, elapsed: int, image=None,
                 app: str = "", extra: dict[str, Any] | None = None) -> None:
+        self._event_serial += 1
         body = {
             "capability_id": capability,
             "status": result.status,
@@ -1113,12 +1151,12 @@ class Case:
             if (result.ok or failed_fact) and capability in reads:
                 observation_id = str(body.get('observation_id') or 'obs_' + uuid.uuid4().hex)
                 body['observation_id'] = observation_id
-                self._observations[observation_id] = {'app': app, 'valid': True, 'transient': capability != 'network_expect_wait', 'identity': deepcopy(self._active_identity)}
-                self._result_observations[id(result)] = {'result': result, 'observation_id': observation_id, 'app': app, 'data': deepcopy(result.data)}
+                self._observations[observation_id] = {'app': app, 'valid': True, 'transient': capability != 'network_expect_wait', 'identity': deepcopy(self._active_identity), 'serial': self._event_serial, 'object': deepcopy(body.get('observed_object'))}
+                self._result_observations[id(result)] = {'result': result, 'observation_id': observation_id, 'app': app, 'data': deepcopy(result.data), 'object': deepcopy(body.get('observed_object'))}
                 if app in self._apps:
                     self._apps[app]._observation_id = observation_id
             if result.ok and writing:
-                self._successful_actions.append({'capability': capability, 'app': app, 'source_ref': self._source_ref})
+                self._successful_actions.append({'capability': capability, 'app': app, 'source_ref': self._source_ref, 'serial': self._event_serial, 'identity': deepcopy(self._active_identity), 'control': body.get('action_control', '')})
         if self._recorder:
             self._recorder.append("tool/result", body)
         else:
@@ -1245,6 +1283,11 @@ class App:
         """Web request/response observation API; one expectation is one bounded window."""
         from mino_scout.runtime.web_api import _Network
 
+        if self._platform in {'android', 'ios'}:
+            from mino_scout.runtime.mobile_network import NativeNetwork
+            if not hasattr(self, '_native_network'):
+                self._native_network = NativeNetwork(self)
+            return self._native_network
         return _Network(self)
 
     @property
@@ -1776,6 +1819,7 @@ class App:
                 nodes = control_nodes(self, control, observation.get("nodes", []))
                 if len(nodes) != 1:
                     raise ScriptAbort("动态对象有多个候选" if nodes else "动态对象未找到", reason_code="locator_ambiguous" if nodes else "locator_missing", status="blocked")
+            params['_business_control'] = control
             return params
         except ScriptAbort as exc:
             exc.details.update(phase="locator", action_execution_started="no")
@@ -1805,6 +1849,7 @@ class App:
             raise ScriptAbort(f"{self._platform} 渠道不支持 {capability}", reason_code="declined")
         from mino_scout.runtime.execution_boundary import ui_write
         self._begin_action(capability, params)
+        params.pop('_business_control', None)
         if ui_write(capability):
             self.touched = True
         event_params = {**params, "_web_identity": self._web_identity()}
@@ -1912,6 +1957,10 @@ class App:
         from mino_scout.runtime.execution_boundary import ui_write
         self._seq += 1
         writing = ui_write(capability)
+        if writing:
+            self._current_control = params.get('_business_control', '')
+        if writing and self._case._recipe_inspecting:
+            raise ScriptAbort('配方 inspect 不允许写操作', reason_code='recipe_inspection_wrote', status='blocked')
         if writing:
             if capability not in {'install_app', 'uninstall_app'} and not (self._platform == 'web' and capability == 'launch_app'):
                 self._ensure_build()
@@ -2119,7 +2168,7 @@ class App:
 
     def _report(self, capability: str, result: ActionResult, executor: str, elapsed: int, image=None,
                 extra: dict[str, Any] | None = None) -> None:
-        attribution = dict(extra or {})
+        attribution = {**dict(extra or {}), 'action_control': getattr(self, '_current_control', '')}
         attribution.update(self._web_identity())
         if self._web_options:
             attribution["web_options"] = dict(self._web_options)

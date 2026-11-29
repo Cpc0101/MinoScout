@@ -25,6 +25,9 @@ def bind(case, payload):
                 'surface': str(case._hint.get('surface') or case._hint.get('target_surface') or '')}
     if contract['script_commit'] != payload.revision or contract['inputs_hash'] != execution_digest(payload.inputs or {}) or target != expected:
         reject('派单目标、输入或代码提交与冻结契约不一致', 'execution_contract_mismatch')
+    origin = contract.get('resume_origin')
+    if origin and origin['node_id'] != str(getattr(case.core, 'node_id', '')):
+        reject('恢复必须回到保存原 checkpoint 的 Scout', 'resume_origin_node_mismatch')
     case._execution_contract = contract
     case._contract_hash = execution_digest(contract)
 
@@ -93,6 +96,9 @@ def bind_knowledge(case, source):
     mapped = {i for ids in mapping.values() for i in ids}
     if case._execution_contract and (not mapped <= available or not set(knowledge['required_refs']) <= mapped):
         reject('关键业务规则／人工纠正未绑定到具体原文步骤或断言', 'knowledge_mapping_missing')
+    check_refs = {i for ref, ids in mapping.items() if case._source_roles.get(ref) == 'check' for i in ids}
+    if case._execution_contract and not set(knowledge['required_refs']) <= check_refs:
+        reject('关键知识必须绑定业务预期，登录／准备不能替代', 'knowledge_assertion_mapping_missing')
     case._knowledge_mapping = mapping
     case._knowledge_used.clear()
 
@@ -101,22 +107,18 @@ def evidence(case):
     if not case._execution_contract:
         return {}
     knowledge = case._execution_contract['knowledge']
-    atom_counts = dict(total=0, **dict.fromkeys(('pass', 'fail', 'unknown', 'not_run'), 0))
-    for ref, parts in case._obligations.items():
-        for part in parts:
-            rows = [r for r in case._assertions if r.get('source_ref') == ref
-                    and r.get('obligation') == part['id'] and r.get('assertion_kind') == 'business']
-            statuses = {r['status'] for r in rows}
-            status = ('fail' if 'fail' in statuses else 'unknown' if statuses - {'pass', 'fail'}
-                      else 'pass' if rows else 'not_run')
-            atom_counts['total'] += 1
-            atom_counts[status] += 1
+    from mino_scout.runtime.obligation_receipts import project
+    atoms = project(case._obligations, case._assertions)
+    atom_counts = {'total': len(atoms), **{key: sum(r['status'] == key for r in atoms)
+        for key in ('pass', 'fail', 'unknown', 'not_run')}}
     return {'contract': 'case_evidence.v1', 'contract_hash': case._contract_hash,
             'source_text_hash': case._execution_contract['source_text_hash'],
             'script_commit': case._execution_contract['script_commit'],
             'admission': {k: deepcopy(case._admission[k]) for k in ('checker', 'scope_hash', 'passed') if k in case._admission},
             'atom_counts': atom_counts,
+            'obligation_results': atoms,
             'obligations': {'expected': sum(len(v) for v in case._obligations.values()),
                             'missing': sorted({r['id'] for rows in case._obligations.values() for r in rows} - case._obligations_covered)},
             'knowledge': {'required_refs': knowledge['required_refs'], 'used_refs': sorted(case._knowledge_used)},
+            'recipes': deepcopy(list(case._recipe_results.values())),
             'tested_build': case._tested_build}

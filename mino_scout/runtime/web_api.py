@@ -5,6 +5,8 @@ import hashlib
 from typing import Any
 from urllib.parse import urlsplit
 
+from mino_scout.runtime.network_expectations import ResponseConditionsMixin
+
 
 def _abort(message: str, reason_code: str, *, status: str = "fail", app=None):
     from mino_scout.runtime.script_exec import ScriptAbort
@@ -23,6 +25,18 @@ def _require_web(app) -> None:
 def _assert(app, checker: str, status: str, *, expected: Any, actual: Any,
             reason_code: str = "", message: str = "", **extra):
     app._guard()
+    observation_id = extra.pop("observation_id", app._observation_id)
+    if checker.startswith("network_"):
+        record = next((record for record in app._case._result_observations.values()
+                       if record['observation_id'] == observation_id and record['app'] == app.key), None)
+        if record is not None:
+            data = record['data']
+            field = expected.get('path') if checker == 'network_json_field' and isinstance(expected, dict) else {
+                'network_status': 'status', 'network_failure': 'error_code', 'network_latency': 'latency',
+                'network_conditions': 'conditions'}.get(checker, checker)
+            extra['_observed_object'] = {'app_key': app.key,
+                'control': f"{data.get('method', '')} {data.get('host', '')}{data.get('path', '')}",
+                'field': str(field), 'text': ''}
     row = app._case._assert(
         checker,
         status,
@@ -31,7 +45,7 @@ def _assert(app, checker: str, status: str, *, expected: Any, actual: Any,
         app=app.key,
         reason_code=reason_code,
         message=message,
-        observation_id=extra.pop("observation_id", app._observation_id),
+        observation_id=observation_id,
         **extra,
     )
     if status != "pass":
@@ -88,7 +102,7 @@ def _json_field(value: Any, path: str) -> tuple[bool, Any]:
     return True, current
 
 
-class _NetworkResponseExpectation:
+class _NetworkResponseExpectation(ResponseConditionsMixin):
     def __init__(self, response: "_NetworkResponse"):
         self._response = response
 
@@ -146,6 +160,10 @@ class _NetworkResponseExpectation:
                            actual={"request_id": self._response.request_id},
                            reason_code="network_field_not_captured",
                            message="该字段未声明在 capture_fields 中")
+        if field.get('available', True) is False or field.get('truncated'):
+            return _assert(app, 'network_json_field', 'unknown', expected={'path': path, 'value': expected},
+                           actual={'request_id': self._response.request_id}, reason_code='network_field_incomplete',
+                           observation_id=response.observation_id)
         found, actual_value = field.get("found", False), field.get("value")
         passed = found and actual_value == expected and (
             not isinstance(actual_value, bool) and not isinstance(expected, bool) or type(actual_value) is type(expected))
@@ -209,12 +227,14 @@ class _NetworkResponse:
 class _NetworkExpectationContext:
     def __init__(self, app, *, method: str, path: str, url_contains: str,
                  status: int | None, json_fields: dict[str, Any] | None,
-                 timeout_ms: int, occurrence: int | None, capture_fields: list[str] | None):
+                 timeout_ms: int, occurrence: int | None, capture_fields: list[str] | None, failure: bool = False, host: str = ""):
         self.app = app
         self.method = str(method or "").upper()
         self.path = str(path or "")
         self.url_contains = str(url_contains or "")
         self.status_filter = status
+        self.failure = failure
+        self.host = host
         self.json_fields = dict(json_fields or {})
         self.timeout_ms = timeout_ms
         self.occurrence = occurrence
@@ -226,6 +246,8 @@ class _NetworkExpectationContext:
 
     def _validate(self) -> None:
         _require_web(self.app)
+        if not isinstance(self.host, str) or len(self.host) > 253 or any(char in self.host for char in '/?#@'):
+            raise _abort('网络期望 host 无效', 'network_expectation_invalid', status='blocked', app=self.app)
         if self.method and self.method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
             raise _abort("method 必须是标准 HTTP 方法", "network_expectation_invalid", status="blocked", app=self.app)
         if self.status_filter is not None and (
@@ -247,9 +269,11 @@ class _NetworkExpectationContext:
             raise _abort("网络期望不能重复进入", "network_expectation_invalid", status="blocked", app=self.app)
         self._validate()
         self._entered = True
-        params = {"action_seq": self.app._seq, "occurrence": self.occurrence}
+        params = {"action_seq": self.app._seq, "occurrence": self.occurrence, "failure": self.failure}
         if self.capture_fields:
             params["capture_fields"] = self.capture_fields
+        if self.host:
+            params["host"] = self.host.lower()
         if self.method:
             params["method"] = self.method
         if self.path:
@@ -305,7 +329,7 @@ class _Network:
     def expect_response(self, *, method: str = "", path: str = "", url_contains: str = "",
                         status: int | None = None, json_fields: dict[str, Any] | None = None,
                         timeout_ms: int = 10_000, occurrence: int | None = None,
-                        capture_fields: list[str] | None = None) -> _NetworkExpectationContext:
+                        capture_fields: list[str] | None = None, host: str = "") -> _NetworkExpectationContext:
         return _NetworkExpectationContext(
             self.app,
             method=method,
@@ -315,8 +339,17 @@ class _Network:
             json_fields=json_fields,
             timeout_ms=timeout_ms,
             occurrence=occurrence,
-            capture_fields=capture_fields,
+            capture_fields=capture_fields, host=host,
         )
+
+    def expect_failure(self, *, method="", path="", host="", timeout_ms=10000, occurrence=None):
+        return _NetworkExpectationContext(self.app, method=method, path=path, url_contains="",
+            status=None, json_fields=None, timeout_ms=timeout_ms, occurrence=occurrence, capture_fields=None, failure=True, host=host)
+
+    def conditions(self, *, offline=False, latency_ms=0, download_bps=0, upload_bps=0):
+        from mino_scout.runtime.web_network_conditions import WebNetworkConditionsContext
+        return WebNetworkConditionsContext(self.app, {"offline": offline, "latency_ms": latency_ms,
+            "download_bps": download_bps, "upload_bps": upload_bps})
 
     def errors(self, *, clear: bool = False) -> dict[str, Any]:
         _require_web(self.app)

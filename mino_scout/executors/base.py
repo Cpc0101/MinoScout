@@ -45,6 +45,8 @@ class DeviceRef:
         if self.is_web:
             return frozenset({"playwright"})
         plat = str(self.platform or "").strip().lower()
+        if plat == "api":
+            return frozenset({"api"})
         if plat == "mac":
             return frozenset({"mac"})
         if plat == "win":

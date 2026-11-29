@@ -109,7 +109,7 @@ class NetworkExpectation:
         json_fields: dict[str, Any] | None = None,
         occurrence: int | None = None,
         action_seq: int = 0,
-        capture_fields: list[str] | None = None,
+        capture_fields: list[str] | None = None, failure: bool = False, host: str = "",
     ) -> None:
         self.observability = observability
         self.id = "web_req_" + uuid.uuid4().hex
@@ -117,6 +117,12 @@ class NetworkExpectation:
         self.path = str(path or "")
         self.url_contains = str(url_contains or "")
         self.status = int(status) if status is not None else None
+        if type(failure) is not bool:
+            raise ValueError('network_expectation_invalid')
+        self.failure = failure
+        if not isinstance(host, str) or len(host) > 253 or any(char in host for char in '/?#@'):
+            raise ValueError('network_expectation_invalid')
+        self.host = host.lower()
         self.json_fields = dict(json_fields or {})
         self.capture_fields = list(dict.fromkeys([*(capture_fields or []), *self.json_fields]))
         if len(self.capture_fields) > 32 or any(
@@ -138,7 +144,11 @@ class NetworkExpectation:
         self.registered_page = observability.page
 
     def matches_meta(self, row: dict[str, Any]) -> bool:
+        if (row.get("kind") == "response_error") is not self.failure:
+            return False
         request = row.get("request") if isinstance(row.get("request"), dict) else {}
+        if self.host and request.get("host", "").lower() != self.host:
+            return False
         if self.method and request.get("method") != self.method:
             return False
         path = str(request.get("path") or "")
@@ -154,7 +164,7 @@ class NetworkExpectation:
         return {
             "expectation_id": self.id,
             "method": self.method,
-            "path": self.path,
+            "path": self.path, "host": self.host,
             "url_contains": self.url_contains,
             "status": self.status,
             "json_fields": {key: sanitize(value) for key, value in self.json_fields.items()},
@@ -187,6 +197,8 @@ class WebObservability:
         self.sink_failures = 0
         self.evidence_sink = evidence_sink
         self._context = page.context
+        from mino_scout.platform.web.network_conditions import NetworkConditions
+        self.network_conditions = NetworkConditions(self)
         # Context events include requests from newly opened tabs.
         self._context.on("request", self._on_request)
         self._context.on("response", self._on_response)
@@ -219,7 +231,7 @@ class WebObservability:
     def _on_request(self, request) -> None:
         self._request_seq += 1
         self._requests[id(request)] = {"seq": self._request_seq, "request": request,
-                                      "page": self._request_page(request), "started_mono": time.monotonic()}
+                                      "page": self._request_page(request), "started_mono": time.monotonic(), "network_control": self.network_conditions.snapshot()}
         if len(self._requests) > MAX_RESPONSES * 2:
             self._requests.popitem(last=False)
 
@@ -270,10 +282,11 @@ class WebObservability:
                 "request_seq": request_info.get("seq", 0),
                 "request_page": request_info.get("page"),
                 "request_started_mono": request_info.get("started_mono"),
-                "finished": False,
+                "finished": False, "kind": "response_end",
+                "network_control": request_info.get("network_control") or {},
                 "status": status,
                 "request": {
-                    "method": str(request.method or "").upper(),
+                    "method": str(request.method or "").upper(), "host": urlsplit(url).hostname or "",
                     "url_contains": sanitize(url.split("?", 1)[0][:2_000]),
                     "path": _path(url),
                 },
@@ -288,7 +301,18 @@ class WebObservability:
         try:
             failure = request.failure or "request failed"
             self._add_error("request_failed", failure, url=str(request.url or ""), page=self._request_page(request))
-            self._requests.pop(id(request), None)
+            info = self._requests.pop(id(request), None)
+            if info:
+                self._response_seq += 1
+                if len(self.responses) >= MAX_RESPONSES:
+                    self.dropped_responses += 1
+                self.responses.append({**self._base(), "response_seq": self._response_seq, "response": None,
+                    "request_object": request, "request_seq": info["seq"], "request_page": info["page"],
+                    "request_started_mono": info["started_mono"], "finished": True, "kind": "response_error",
+                    "network_control": info["network_control"], "status": 0,
+                    "error_code": "offline" if failure == "net::ERR_INTERNET_DISCONNECTED" else "cancelled" if failure == "net::ERR_ABORTED" else "io_error",
+                    "elapsed_ms": int((time.monotonic() - info["started_mono"]) * 1000),
+                    "request": {"method": str(request.method).upper(), "host": urlsplit(request.url).hostname or "", "path": _path(request.url)}})
         except Exception as exc:
             self._add_error("observer_failure", type(exc).__name__)
 
@@ -395,9 +419,9 @@ class WebObservability:
                     if not expectation.matches_meta(row):
                         scanned.add(index)
                         continue
-                    if expectation.capture_fields and not row["finished"]:
+                    if (expectation.capture_fields or any((row.get("network_control", {}).get("conditions") or {}).values())) and not row["finished"]:
                         continue
-                    body = self._body_evidence(row["response"], expectation.capture_fields)
+                    body = self._body_evidence(row["response"], expectation.capture_fields) if row["response"] is not None else {"available": False, "reason": "request_failed"}
                     scanned.add(index)
                     if self._matches_body(expectation, body):
                         matches.append({**row, "body": body})
@@ -414,9 +438,10 @@ class WebObservability:
                         "expectation": expectation.describe(),
                         "matched": True,
                         "request_id": f"{self.identity.get('context_id', 'default')}:{expectation.id}:{row['request_seq']}",
-                        "method": row["request"]["method"],
+                        "method": row["request"]["method"], "host": row["request"].get("host", ""),
                         "path": row["request"]["path"],
-                        "status": row["status"],
+                        "status": row["status"], "kind": row["kind"] if row["finished"] else "response_headers",
+                        "error_code": row.get("error_code", ""),
                         "body": row["body"],
                         "correlation": {
                             "action_seq": expectation.action_seq,
@@ -425,6 +450,22 @@ class WebObservability:
                             "statement": "timing_correlation_only",
                         },
                     }
+                    control = row.get("network_control") or {}
+                    data["conditions"] = control.get("conditions")
+                    current = self.network_conditions.snapshot()
+                    data["control_active_at_end"] = control.get("active") is True and current["active"] is True and current["control_id"] == control.get("control_id")
+                    data["network_scope"] = current["scope"]
+                    if row["finished"]:
+                        if row["request_started_mono"] is not None:
+                            data["elapsed_ms"] = int((time.monotonic() - row["request_started_mono"]) * 1000)
+                        try:
+                            sizes = row["request_object"].sizes()
+                            timing = row["request_object"].timing
+                            if timing.get("responseEnd", -1) >= 0:
+                                data["elapsed_ms"] = int(timing["responseEnd"])
+                            data.update(download_bytes=sizes["responseBodySize"], upload_bytes=sizes["requestBodySize"])
+                        except Exception:
+                            data["size_evidence_gap"] = True
                     if row["request_started_mono"] is not None:
                         data["correlation"]["request_started_ms_after_register"] = max(
                             0, int((row["request_started_mono"] - expectation.registered_mono) * 1000))

@@ -353,7 +353,7 @@ class AdbExecutor:
     # 每个渠道（adb / playwright / 原生 mac·win）用同一套字段，只声明"我能执行哪些事件"，
     # 这样跨渠道配置可以直接逐字段对比，排查时不必在两套词汇之间翻译。
     # 观察类事件（screenshot / hierarchy / probe_device_state）也由 adb 提供。
-    provides = tuple(sorted(_SUPPORTED_CAPS | {
+    provides = tuple(sorted(_SUPPORTED_CAPS | {'mobile_network_read', 'mobile_network_control'} | {
         "clear_app_cache", "screenshot", "hierarchy", "probe_device_state",
         # 系统级恢复能力：走 low_level 兜底执行（wake 用 keyevent，解锁用 swipe/keyevent）。
         "wake_screen", "dismiss_keyguard",
@@ -374,12 +374,15 @@ class AdbExecutor:
     def supports(self, capability_id: str, low_level: Optional[dict[str, Any]] = None) -> bool:
         if capability_id == "install_apk":
             capability_id = "install"
-        return capability_id == "clear_app_cache" or capability_id in _SUPPORTED_CAPS or _runnable_low_level(low_level)
+        return capability_id in {"mobile_network_read", "mobile_network_control"} or capability_id == "clear_app_cache" or capability_id in _SUPPORTED_CAPS or _runnable_low_level(low_level)
 
     def execute(self, event: PlanEvent, ctx: ExecutorContext) -> EventResult:
         started_at = _now_iso()
         t0 = time.time()
         cap = event.capability_id
+        if cap in {"mobile_network_read", "mobile_network_control"}:
+            from mino_scout.platform.network.dispatch import execute
+            return execute(event, ctx, self.id)
         if cap == "kill_app":
             cap = "close_app"
         if cap == "install_apk":

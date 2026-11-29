@@ -76,6 +76,7 @@ OBSERVE_CAPS = {
     "hierarchy": "hierarchy",
     "app_version": "get_app_version",
     "foreground_app": "get_foreground_app",
+    "mobile_network": "mobile_network_read",
     "get_app_version": "get_app_version",
     "get_foreground_app": "get_foreground_app",
 }
@@ -204,7 +205,7 @@ class Execute:
     device_hint: dict[str, Any] = field(default_factory=dict)
     timeout_sec: float = 30.0
     device_id: str = ""
-    platform: str = ""  # mac | win | android | ios | web
+    platform: str = ""  # mac | win | android | ios | web | api
     execution_contract_version: str = ""
     binding_id: str = ""
     binding_revision: int = 0
@@ -264,6 +265,9 @@ class ScriptRun:
     attempt_id: str = ""
     owner_user_id: str = ""
     execution_timeout_sec: float = 600.0
+    testing_owner_user_id: str = ""
+    execution_unit_id: str = ""
+    matrix_variant_id: str = ""
     execution_kind: str = "case"
     workspace: str = ""
     inputs: dict[str, Any] = field(default_factory=dict)
@@ -280,6 +284,7 @@ WEB_CAPABILITIES = (
     "auth_snapshot",
     "uri_direct",
     "network_observation",
+    "network_conditions",
     "browser_errors",
     "page_clock",
     "drag",
@@ -308,7 +313,7 @@ RECORD_RESOURCE_STOP_CONTRACT = "script_resource_stop.v1"
 RECORD_REPORT_VERSION = 1  # Optional bounded business projection in record.sync.
 SCRIPT_RUN_FIELDS = ("run_id", "session_id", "case_id", "sn", "platform", "repo_url", "branch", "revision", "script_path",
                      "task_id", "attempt_id", "owner_user_id", "execution_timeout_sec", "inputs", "source_context", "execution_kind", "workspace", "debug_origin",
-                     "web_capabilities", "expected_build", "execution_contract")
+                     "web_capabilities", "expected_build", "execution_contract", "execution_unit_id", "matrix_variant_id", "testing_owner_user_id")
 _SCRIPT_RUN_FIELDS = SCRIPT_RUN_FIELDS
 
 
@@ -537,6 +542,10 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     from urllib.parse import urlsplit
     import math
 
+    for key in ("execution_unit_id", "matrix_variant_id", "testing_owner_user_id"):
+        value = getattr(body, key)
+        if not isinstance(value, str) or len(value) > 160 or any(ord(char) < 32 for char in value):
+            raise ValueError("execution_identity_invalid")
     if body.execution_kind not in {"case", "debug"}:
         raise ValueError("execution_kind_invalid")
     if not isinstance(body.workspace, str) or len(body.workspace) > 4096 or any(ord(c) < 32 for c in body.workspace):
@@ -609,6 +618,44 @@ def expectation_obligations(text):
     return result
 
 
+def validate_verification_plan(plan, source):
+    """Closed, source-bound object/trigger plans. Review provenance is explicit, not inferred."""
+    import re
+    from copy import deepcopy
+    originals = {p['id']: {'id': p['id'], 'source_ref': ref, 'text': p['text']}
+                 for ref, parts in expectation_obligations(source['expectations']).items() for p in parts}
+    if not isinstance(plan, dict) or set(plan) != {'review_ref', 'items'} or not isinstance(plan['review_ref'], str) or not 1 <= len(plan['review_ref']) <= 2000:
+        raise ValueError('verification_plan_review_required')
+    items = plan['items']
+    if not isinstance(items, list) or len(items) != len(originals):
+        raise ValueError('verification_plan_incomplete')
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {'id', 'source_ref', 'text', 'object', 'triggers', 'knowledge_refs'}:
+            raise ValueError('verification_plan_invalid')
+        if not isinstance(item['id'], str) or item['id'] not in originals or item['id'] in seen or any(item[k] != originals[item['id']][k] for k in ('source_ref', 'text')):
+            raise ValueError('verification_plan_source_mismatch')
+        seen.add(item['id'])
+        obj = item['object']
+        if not isinstance(obj, dict) or set(obj) != {'app_key', 'control', 'field', 'text'} or any(not isinstance(v, str) or len(v) > 2000 for v in obj.values()) or not obj['app_key'] or not obj['field'] or not obj['control'] and not obj['text']:
+            raise ValueError('verification_plan_object_required')
+        if not isinstance(item['triggers'], list) or len(item['triggers']) > 50:
+            raise ValueError('verification_plan_trigger_invalid')
+        for trigger in item['triggers']:
+            if not isinstance(trigger, dict) or set(trigger) != {'source_ref', 'app_key', 'capability', 'control'} or any(not isinstance(v, str) or len(v) > 200 for v in trigger.values()) or any(not trigger[k] for k in ('source_ref', 'app_key', 'capability')) or not re.fullmatch(r'S[1-9][0-9]*', trigger['source_ref']):
+                raise ValueError('verification_plan_trigger_invalid')
+            step_ids = set()
+            for ordinal, line in enumerate((v.strip() for v in source['steps'].splitlines() if v.strip()), 1):
+                explicit = re.match(r'^(S[1-9][0-9]*)\s*[:：.、]\s*(.+)$', line)
+                step_ids.add(explicit.group(1) if explicit else 'S' + str(ordinal))
+            if trigger['source_ref'] not in step_ids:
+                raise ValueError('verification_plan_trigger_source_mismatch')
+        refs = item['knowledge_refs']
+        if not isinstance(refs, list) or len(refs) > 1000 or any(not isinstance(v, str) or not 1 <= len(v) <= 200 for v in refs) or len(set(refs)) != len(refs):
+            raise ValueError('verification_plan_knowledge_invalid')
+    return deepcopy(plan)
+
+
 def validate_case_execution_contract(value):
     from copy import deepcopy
     import json
@@ -618,7 +665,7 @@ def validate_case_execution_contract(value):
         return {}
     fields = {"contract", "workflow_id", "source_read_id", "source_content_hash", "source_text", "source_text_hash",
               "script_commit", "target", "inputs_hash", "environment_hash", "knowledge"}
-    if not isinstance(value, dict) or set(value) != fields or value.get("contract") != "case_execution.v1":
+    if not isinstance(value, dict) or set(value) - {'verification_plan', 'resume_origin'} != fields or value.get("contract") != "case_execution.v1":
         raise ValueError("case_execution_contract_invalid")
     if not isinstance(value['script_commit'], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value['script_commit']):
         raise ValueError("formal_script_commit_required")
@@ -636,7 +683,7 @@ def validate_case_execution_contract(value):
     if (not isinstance(target, dict) or set(target) != {'app_id', 'platform', 'environment', 'surface', 'package', 'build', 'sn'}
             or any(not isinstance(v, str) or len(v) > 4096 for v in target.values())
             or any(not target[k].strip() for k in ('app_id', 'platform', 'environment', 'package', 'sn'))
-            or target['platform'] not in {'web', 'android', 'ios', 'mac', 'win'}):
+            or target['platform'] not in {'web', 'android', 'ios', 'mac', 'win', 'api'}):
         raise ValueError('case_execution_target_invalid')
     for key in ('workflow_id', 'source_read_id', 'source_content_hash'):
         if not isinstance(value[key], str) or len(value[key]) > 200:
@@ -673,6 +720,15 @@ def validate_case_execution_contract(value):
     critical = {item['revision_id'] for item in knowledge['items'] if item['kind'] in {'business_rule', 'correction'}}
     if len(set(ids)) != len(ids) or set(knowledge['required_refs']) != critical:
         raise ValueError('case_execution_knowledge_invalid')
+    if 'resume_origin' in value:
+        origin = value['resume_origin']
+        if not isinstance(origin, dict) or set(origin) != {'task_id','attempt_id','node_id','job_id','account_ref'} or any(not isinstance(v, str) or len(v) > 200 for v in origin.values()) or any(not origin[k] for k in ('task_id','attempt_id','node_id','account_ref')):
+            raise ValueError('case_execution_resume_origin_invalid')
+    if 'verification_plan' in value:
+        plan = validate_verification_plan(value['verification_plan'], source)
+        mapped = {ref for item in plan['items'] for ref in item['knowledge_refs']}
+        if not critical <= mapped or not mapped <= set(ids):
+            raise ValueError('verification_plan_knowledge_missing')
     if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) > 1024 * 1024:
         raise ValueError('case_execution_contract_too_large')
     return deepcopy(value)

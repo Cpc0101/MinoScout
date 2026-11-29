@@ -168,3 +168,12 @@ class CaseAssets:
             return [self._publish_pending(row["id"], row["asset"]) for row in rows]
         except AssetTransferError as exc:
             self._error(exc)
+
+
+    def capture_page(self, app, page_key):
+        from mino_scout.runtime.page_assets import capture
+        return capture(self, app, page_key)
+
+    def use_page(self, app, asset_id, *, version=1):
+        from mino_scout.runtime.page_assets import use
+        return use(self, app, asset_id, version)

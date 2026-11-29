@@ -42,7 +42,7 @@ class WdaExecutor:
 
     @property
     def provides(self) -> list[str]:
-        caps = set(_INSTALL_CAPS)
+        caps = set(_INSTALL_CAPS) | {"mobile_network_read", "mobile_network_control"}
         if self._wda_ready:
             caps |= _WDA_CAPS
         return sorted(caps)
@@ -74,11 +74,14 @@ class WdaExecutor:
         del low_level
         cap = str(capability_id or "")
         # 不对外声明清数据，但收到时要明确拒绝，避免无路由失败被记成写结果未知。
-        return cap in _INSTALL_CAPS or cap in _WDA_CAPS or cap == "clear_app_cache"
+        return cap in {"mobile_network_read", "mobile_network_control"} or cap in _INSTALL_CAPS or cap in _WDA_CAPS or cap == "clear_app_cache"
 
     def execute(self, event, ctx):
         started, tick = now_iso(), time.monotonic()
         cap = str(event.capability_id or "")
+        if cap in {"mobile_network_read", "mobile_network_control"}:
+            from mino_scout.platform.network.dispatch import execute
+            return execute(event, ctx, self.id)
         if cap == "clear_app_cache":
             return make_event_result(
                 event, status=EventStatus.DECLINED, executor_used=self.id,

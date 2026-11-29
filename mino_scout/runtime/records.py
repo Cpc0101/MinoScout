@@ -283,6 +283,25 @@ class RecordStore:
             return True
 
     def finish(self, task_id, attempt_id, outcome):
+        summary = self._finish(task_id, attempt_id, outcome)
+        if summary.get("sealed") and summary.get("execution_kind") != "debug":
+            try:
+                from mino_scout.runtime.allure_reports import AllureReports
+                AllureReports(summary["owner_user_id"]).source(self, task_id, attempt_id)
+            except Exception as exc:
+                from mino_scout.runtime.postrun_errors import save
+                save(summary["owner_user_id"], task_id, attempt_id, "allure_source", type(exc).__name__)
+        if summary.get("sealed") and summary.get("execution_kind") != "debug":
+            try:
+                from mino_scout.runtime.defect_writeback import enqueue_attempt
+                enqueue_attempt(self, summary["owner_user_id"], task_id, attempt_id)
+            except Exception as exc:
+                # The authenticated daemon recovers enqueue failures from sealed records.
+                from mino_scout.runtime.postrun_errors import save
+                save(summary["owner_user_id"], task_id, attempt_id, "defect_enqueue", type(exc).__name__)
+        return summary
+
+    def _finish(self, task_id, attempt_id, outcome):
         state = str(outcome.get("status") or "fail")
         if state not in TERMINAL:
             state = "fail"

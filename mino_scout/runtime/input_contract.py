@@ -49,6 +49,8 @@ def runtime_input_capabilities() -> list[dict[str, Any]]:
         },
     ])
 
+    rows.append({"id": "api.testing", "executor": "api", "platform": "api", "contract_version": 1,
+        "features": ["http", "frozen_response", "assertions", "no_ui", "owner_profiles"]})
     rows.append({"id": "asset.transfer", "executor": "core", "platform_scope": "all", "platforms": [],
         "contract_version": 1, "features": ["publish", "fetch", "sha256", "local_library", "pending_register"]})
     rows.append({"id": "node.update", "executor": "core", "platform_scope": "all", "platforms": [],

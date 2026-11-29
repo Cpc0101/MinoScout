@@ -70,7 +70,9 @@ def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool, bool]:
             continue
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-            if name in {"on_page", "expect", "expect_text", "expect_state", "expect_count", "expect_value", "wait_for", "assert_equal"}:
+            response_assertion = (name in {"status", "json_field", "header", "latency", "schema", "failure", "conditions"}
+                                  and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "expect")
+            if response_assertion or name in {"on_page", "expect", "expect_text", "expect_state", "expect_count", "expect_value", "wait_for", "assert_equal"}:
                 possible = True
                 business |= name not in {"on_page", "expect"} or name == "expect" and any(
                     kw.arg == "prompt" and not (isinstance(kw.value, ast.Constant) and not kw.value.value)

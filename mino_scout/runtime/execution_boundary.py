@@ -9,8 +9,11 @@ READS = frozenset({
     "read_web_target_facts", "read_device_data", "network_expect_register",
     "network_expect_wait", "network_expect_cancel", "read_browser_errors",
     "read_web_environment", "read_clipboard", "assert_clipboard", "check_focused",
-    "read_focused", "read_url",
+    "read_focused", "read_url", "mobile_network_read",
 })
+
+# Configuration is a leased framework write, not a UI/business action or assertion.
+FRAMEWORK_CONFIGS = frozenset({"mobile_network_control", "network_conditions_set", "network_conditions_close"})
 
 # 装包/卸载的成败由 adb / devicectl 给出终态，不是「界面效果未知」。
 # 它们仍是写动作（要串行、要受 stop 检查），但不该按界面写去封存资源：
@@ -19,7 +22,7 @@ PACKAGE_WRITES = frozenset({"install", "install_apk", "install_app", "uninstall_
 
 
 def ui_write(cap: str) -> bool:
-    return bool(cap) and cap not in READS and cap != "cancel_run" and not cap.startswith(("node.", "plugin."))
+    return bool(cap) and cap not in READS and cap not in FRAMEWORK_CONFIGS and cap != "cancel_run" and not cap.startswith(("node.", "plugin."))
 
 
 def started(raw: Any) -> str:

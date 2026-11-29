@@ -5,7 +5,7 @@ Installing these helpers does not advertise or activate the new wire contract.
 """
 from __future__ import annotations
 
-TARGET_PLATFORMS = ("mac", "win", "android", "ios", "web")
+TARGET_PLATFORMS = ("mac", "win", "android", "ios", "web", "api")
 NATIVE_PLATFORMS = frozenset({"mac", "win"})
 HOST_SYSTEMS = frozenset({"mac", "win", "linux"})
 PLATFORM_CONTRACT_VERSION = 1
@@ -85,6 +85,10 @@ def device_identity(device: dict, *, node_id: str, host: dict) -> str:
             raise PlatformContractError("native_identity_conflict", "sn")
     elif sn.startswith(("desktop:", "mac:", "win:")):
         raise PlatformContractError("native_identity_conflict", "sn")
+    elif platform == "api" and sn != f"api{node_id}":
+        raise PlatformContractError("api_identity_conflict", "sn")
+    elif platform != "api" and sn == f"api{node_id}":
+        raise PlatformContractError("api_identity_conflict", "sn")
     elif platform == "web" and sn != f"web{node_id}":
         raise PlatformContractError("web_identity_conflict", "sn")
     return platform
@@ -110,7 +114,7 @@ def environment_channel(channel: dict) -> dict:
             raise PlatformContractError("server_platform_forbidden")
         return {"kind": kind}
     platform = target_platform(channel.get("platform"))
-    if kind != ("web" if platform == "web" else "app"):
+    if kind != ({"web": "web", "api": "api"}.get(platform, "app")):
         raise PlatformContractError("channel_kind_conflict", "kind")
     return {"kind": kind, "platform": platform}
 
@@ -214,8 +218,14 @@ def runtime_capabilities_contract(rows, *, system):
             seen.add(key)
             if executor in NATIVE_PLATFORMS and (p != executor or p != system):
                 raise PlatformContractError("executor_platform_conflict")
-            if executor in {"adb", "playwright", "ios_wda"} and p != {"adb": "android", "playwright": "web", "ios_wda": "ios"}[executor]:
+            if executor in {"adb", "playwright", "ios_wda", "api"} and p != {"adb": "android", "playwright": "web", "ios_wda": "ios", "api": "api"}[executor]:
                 raise PlatformContractError("executor_platform_conflict")
+        if cap == "api.testing":
+            if (row.get("platform") != "api" or executor != "api"
+                    or type(row.get("contract_version")) is not int or row["contract_version"] != 1
+                    or row.get("features") != ["http", "frozen_response", "assertions", "no_ui", "owner_profiles"]):
+                raise PlatformContractError("api_testing_contract_invalid")
+            continue
         if cap == "web.capabilities":
             features = row.get("features")
             if (

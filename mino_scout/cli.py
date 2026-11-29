@@ -31,7 +31,8 @@ TAG = "CLI"
 
 def build_core() -> ScoutCore:
     """按本机实际情况装配 executor。"""
-    executors: dict = {}
+    from mino_scout.executors.api_executor import ApiExecutor
+    executors: dict = {"api": ApiExecutor()}
 
     from mino_scout.executors.adb_executor import AdbExecutor
 
@@ -321,6 +322,32 @@ def main(argv: list[str] | None = None) -> int:
         return _legacy_argparse_entry(raw)
 
     sub = raw[0]
+    if sub == "mobile-network-sdk":
+        parser = argparse.ArgumentParser(prog="mino-scout mobile-network-sdk")
+        parser.add_argument("operation", choices=["export"])
+        parser.add_argument("--platform", required=True, choices=["android", "ios"])
+        parser.add_argument("--destination", required=True)
+        ns = parser.parse_args(raw[1:])
+        from mino_scout.runtime.mobile_network_sdk import export
+        try:
+            print(json.dumps(export(ns.platform, ns.destination), ensure_ascii=False))
+            return 0
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+    if sub == "report-runtime":
+        parser = argparse.ArgumentParser(prog="mino-scout report-runtime")
+        parser.add_argument("operation", choices=["status", "install"])
+        ns = parser.parse_args(raw[1:])
+        from mino_scout.runtime.allure_reports import AllureReports, ALLURE_VERSION
+        try:
+            result = AllureReports.install_renderer() if ns.operation == "install" else {
+                "allure_version": ALLURE_VERSION, "command": AllureReports.renderer_command()}
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("command") else 1
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
     if sub == "configure-development":
         from mino_scout.config import development, load_config, resolve_runtime, save_config
         if not development():
