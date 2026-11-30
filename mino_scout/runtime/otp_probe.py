@@ -50,14 +50,17 @@ def run() -> int:
         
         stack.enter_context(patch.object(state,"plain_value",return_value="inbox@example.invalid"))
         stack.enter_context(patch.object(state,"secret_value",return_value="fixture-secret-no-print"))
+        preparation_started=time.monotonic()
         c=case(); token=prepared(c)
+        preparation_finished=time.monotonic()
+        check('90-second preparation boundary', preparation_started+90 <= c._otp_requests[token]['expires'] <= preparation_finished+90)
         check('prepared state', callbacks.otp_status(c, request=token)['state']=='prepared')
         check('case boundary scope', callbacks.otp_status(case(), request=token)=={'state':'unavailable'})
         before=copy.deepcopy(c._otp_requests)
         with patch.object(mail_otp,'fetch_otp_via_imap',side_effect=AssertionError('Unexpected mailbox read')):
             for _ in range(20): callbacks.otp_status(c, request=token)
         check('read query preserves token', c._otp_requests==before)
-        check('deadline not extended', c._otp_requests[token]['expires']-time.monotonic()<=90)
+        check('deadline not extended', c._otp_requests[token]['expires']==before[token]['expires'])
         
         started=threading.Event(); release=threading.Event(); results=[]
         def fetch(**kwargs):
