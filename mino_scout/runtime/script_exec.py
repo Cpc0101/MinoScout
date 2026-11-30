@@ -1168,7 +1168,7 @@ class Case:
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
-        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "preparation", "workspace", "output_dir"],
+        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "flow", "preparation", "workspace", "output_dir"],
                        "。设备动作写在 app = case.init(case.config.<KEY>) 返回的 app 上")
 
     def init(
@@ -1326,7 +1326,7 @@ class Case:
         return call(self, capability, params, timeout)
 
     def _guard(self) -> None:
-        flow = getattr(self, "flow", None)
+        flow = vars(self).get("flow")
         if flow and flow.deadline and time.monotonic() >= flow.deadline:
             latched = getattr(self, '_debug_write_error', None) or getattr(self, '_latched_error', None)
             if latched and (getattr(latched, 'reason_code', '') in {'write_outcome_unknown', 'api_write_outcome_unknown'}
@@ -2288,7 +2288,7 @@ class App:
             raise ScriptAbort(str(exc), reason_code=exc.reason_code, status="blocked") from None
 
     def _web_observer_sink(self, event_type: str, data: dict):
-        data = {**data, "phase": getattr(getattr(self._case, "flow", None), "active", ""),
+        data = {**data, "phase": getattr(vars(self._case).get("flow"), "active", ""),
                 "source_ref": self._case._source_ref,
                 "debug_request_id": getattr(self._case, "_debug_request_id", "")}
         if self._case._recorder:
