@@ -542,6 +542,7 @@ def _report_outcome(case, outcome):
                     outcome.update(status='blocked', reason_code='network_restore_unverified', summary='网络配置恢复尚未核验')
     from mino_scout.runtime.execution_contract import evidence
     outcome['execution_evidence'] = evidence(case)
+    outcome['execution_evidence']['network_capture_gaps'] = getattr(case, '_network_evidence_gaps', 0)
     outcome.update(case_body_started=case._case_body_started, contract_hash=case._contract_hash, source_text_hash=(case._execution_contract or {}).get('source_text_hash', ''), source_hash=case._source_hash)
     if case._recorder:
         from mino_scout.platform.web.playwright_hub import get_hub
@@ -952,6 +953,7 @@ class Case:
         self.output_dir = Path.cwd()
         self._debug = debug_source is not None
         self._debug_write_error = None
+        self._flow_version = str(getattr(payload, "revision", "") or "")
         self._case_body_started = False
         self._script_path = payload.script_path
         self._case_id = str(payload.case_id)
@@ -1012,6 +1014,8 @@ class Case:
         self._covered: set[str] = set()
         from mino_scout.runtime.case_data import CaseData
         self.data = CaseData(self, getattr(payload, "inputs", {}))
+        from mino_scout.runtime.flow_progress import CaseFlow
+        self.flow = CaseFlow(self, payload)
         from mino_scout.runtime.api_testing import CaseApi
         self.api = CaseApi(self)
         from mino_scout.runtime.case_assets import CaseAssets
@@ -1322,6 +1326,13 @@ class Case:
         return call(self, capability, params, timeout)
 
     def _guard(self) -> None:
+        flow = getattr(self, "flow", None)
+        if flow and flow.deadline and time.monotonic() >= flow.deadline:
+            latched = getattr(self, '_debug_write_error', None) or getattr(self, '_latched_error', None)
+            if latched and (getattr(latched, 'reason_code', '') in {'write_outcome_unknown', 'api_write_outcome_unknown'}
+                            or (getattr(latched, 'details', {}) or {}).get('resource_isolated')):
+                raise latched
+            raise ScriptAbort("阶段预算耗尽: " + flow.active, reason_code="phase_timeout", status="blocked")
         if self._recorder and self._recorder.cancelled():
             raise ScriptHalt("运行已取消", reason_code="cancelled")
         if self.stop is not None and self.stop.is_set():
@@ -2277,6 +2288,9 @@ class App:
             raise ScriptAbort(str(exc), reason_code=exc.reason_code, status="blocked") from None
 
     def _web_observer_sink(self, event_type: str, data: dict):
+        data = {**data, "phase": getattr(getattr(self._case, "flow", None), "active", ""),
+                "source_ref": self._case._source_ref,
+                "debug_request_id": getattr(self._case, "_debug_request_id", "")}
         if self._case._recorder:
             self._case._recorder.append(event_type, {
                 "app": self.key, "action_seq": self._seq, "step_id": self._case._step_id,

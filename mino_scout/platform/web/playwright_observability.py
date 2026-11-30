@@ -218,7 +218,11 @@ class WebObservability:
     def _emit(self, kind: str, data: dict) -> None:
         if self.evidence_sink is not None:
             try:
-                self.evidence_sink(kind, _redact_json(data))
+                if kind.startswith("network/"):
+                    from mino_scout.runtime.network_records import redact
+                    self.evidence_sink(kind, redact(data))
+                else:
+                    self.evidence_sink(kind, _redact_json(data))
             except Exception:
                 self.sink_failures += 1
 
@@ -230,8 +234,18 @@ class WebObservability:
 
     def _on_request(self, request) -> None:
         self._request_seq += 1
-        self._requests[id(request)] = {"seq": self._request_seq, "request": request,
+        self._requests[id(request)] = {"request_id": "net_" + uuid.uuid4().hex, "seq": self._request_seq, "request": request,
                                       "page": self._request_page(request), "started_mono": time.monotonic(), "network_control": self.network_conditions.snapshot()}
+        if self.evidence_sink is not None:
+            from mino_scout.runtime.network_records import request_data
+            try:
+                data = request_data(request)
+            except Exception:
+                data = {"capture_gap": True}
+                self._requests[id(request)]["capture_gap"] = True
+                self.sink_failures += 1
+            self._emit("network/request", {**self._base(), **data,
+                "request_id": self._requests[id(request)]["request_id"], "status_code": None})
         if len(self._requests) > MAX_RESPONSES * 2:
             self._requests.popitem(last=False)
 
@@ -239,6 +253,21 @@ class WebObservability:
         for row in reversed(self.responses):
             if row["request_object"] is request:
                 row["finished"] = True
+                info = self._requests.get(id(request)) or {"request_id": "net_" + uuid.uuid4().hex, "capture_gap": True}
+                from mino_scout.runtime.network_records import redact
+                response = row.get("response")
+                body = None
+                if response is not None:
+                    try:
+                        headers = response.headers
+                        size = headers.get("content-length", "")
+                        if "json" in headers.get("content-type", "") and str(size).isdigit() and int(size) <= MAX_BODY_BYTES and headers.get("content-encoding", "identity") in {"", "identity"}:
+                            body = redact(json.loads(response.body()))
+                    except Exception:
+                        body = None
+                self._emit("network/response", {"request_id": info.get("request_id", ""),
+                    "status_code": row.get("status"), "elapsed_ms": int((time.monotonic()-info.get("started_mono", time.monotonic()))*1000),
+                    "capture_gap": bool(info.get("capture_gap")), "response_body": body, "response_body_available": body is not None})
                 break
         self._requests.pop(id(request), None)
 
@@ -303,6 +332,8 @@ class WebObservability:
             self._add_error("request_failed", failure, url=str(request.url or ""), page=self._request_page(request))
             info = self._requests.pop(id(request), None)
             if info:
+                self._emit("network/error", {"request_id": info["request_id"], "status_code": 0,
+                    "error": str(failure), "elapsed_ms": int((time.monotonic()-info["started_mono"])*1000)})
                 self._response_seq += 1
                 if len(self.responses) >= MAX_RESPONSES:
                     self.dropped_responses += 1

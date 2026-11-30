@@ -247,6 +247,9 @@ class CaseApi:
                 _abort(case, 'action_mapping_missing', 'API 写请求需要 CASE_ACTIONS 映射 api.request')
         if case._recorder:
             case._recorder.append('api/intent', identity)
+            from mino_scout.runtime.network_records import request_data
+            _network_event(case, 'network/request', {**request_data(prepared), 'request_id': request_id,
+                'phase': getattr(getattr(case, 'flow', None), 'active', ''), 'source_ref': case._source_ref})
         case.touched = True
         raw = bytearray()
         try:
@@ -262,12 +265,14 @@ class CaseApi:
                         raw.extend(chunk)
                     response_status, response_headers = response.status_code, dict(response.headers)
         except httpx.HTTPError as exc:
+            _network_event(case, 'network/error', {**identity, 'status_code': 0, 'exception_type': type(exc).__name__, 'write_outcome': 'unknown' if writing else 'not_applicable'})
             if case._recorder:
                 case._recorder.append('api/error', {**identity, 'exception_type': type(exc).__name__,
                                       'write_outcome': 'unknown' if writing else 'not_applicable'})
             _abort(case, 'api_write_outcome_unknown' if writing else 'api_transport_failed',
                    'HTTP 请求未取得完整回执；未自动重发')
         except BaseException as exc:
+            _network_event(case, 'network/error', {**identity, 'status_code': 0, 'exception_type': type(exc).__name__, 'write_outcome': 'unknown' if writing else 'not_applicable'})
             if writing:
                 details = getattr(exc, 'details', None)
                 if isinstance(details, dict):
@@ -299,6 +304,11 @@ class CaseApi:
                     'body': {'sha256': hashlib.sha256(raw).hexdigest(), 'size_bytes': len(raw), 'fields': fields}}
         if case._recorder:
             case._recorder.append('api/response', evidence)
+            from mino_scout.runtime.network_records import redact
+            _network_event(case, 'network/response', {'request_id': request_id,
+                'status_code': response_status, 'elapsed_ms': elapsed_ms, 'response_body': redact(data) if len(raw) <= 65536 else None,
+                'response_body_available': data is not None and len(raw) <= 65536, 'response_body_omitted': len(raw) > 65536,
+                'retry_after': response_headers.get('retry-after', '')})
         return result
 
     def get(self, url, **options):
@@ -315,3 +325,13 @@ class CaseApi:
 
     def delete(self, url, **options):
         return self.request('DELETE', url, **options)
+
+
+def _network_event(case, kind, data):
+    if not case._recorder:
+        return
+    try:
+        case._recorder.append(kind, data)
+    except Exception:
+        # Evidence failures cannot turn a completed write into a retry.
+        case._network_evidence_gaps = getattr(case, '_network_evidence_gaps', 0) + 1

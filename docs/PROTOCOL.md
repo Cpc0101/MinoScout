@@ -1508,3 +1508,27 @@ Nexus核对源session/task/attempt、SHA及大小，分块回执核对report_id/
 
 
 Allure库渲染采用allure_library.v2报告绑定：自包含HTML在封存前移除renderer默认分析脚本，添加仅允许内嵌/data/blob资源的CSP，并在独立iframe内提供只驻留该报告页面内存的Storage适配。iframe仍为allow-scripts allow-downloads，不增加allow-same-origin；报告不能读取Workbench认证/存储，报告展示也不向统计服务发请求。HTML和ZIP的SHA在适配后计算；旧封存报告保持不变，新绑定生成新版报告。API workflow target_matrix同时接受api，不能仅允许设备层api而在正式workflow入口拒绝。
+
+
+## 长流程预算、阶段与只读增量读取
+
+`ScriptRun.phase_budgets` 为可选 `dict[str,int]`，空值不发；最多64个阶段，名字匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}`，预算1–86400秒。与 `execution_timeout_sec` 独立，阶段预算不得延长单例硬截止。新字段必须两端同步部署；旧Scout不保证支持阶段预算和新增读取能力。
+
+`record.wait` / `debug.wait` 使用既有EXECUTE/RESULT信封，只读，不提交新执行。身份仍强制task/session/attempt/认证owner。参数 `after_version>=0`，`wait_timeout_sec=0..30`；debug可按 `client_request_id` 选原片段。变化或终态返回 `next_version/changed/wait_timed_out`，超时不取消，不解除写停止闩。当前实现为服务端有界读取等待（Scout100ms、Nexus task250ms），不是完整推送事件总线。传输预算为等待预算+5秒，MCP40秒。未来游标拒绝。debug准入尚未完成时只返回starting，不伪造执行回执。
+
+Scout `flow/phase` 事件投影到 `record.sync.phases`：name/logical_key/state/reason_code/error_class、起止与耗时、request/observation/artifact引用；业务对象输出只留Scout证据。completed/reconciled是阶段证据，不是正式测试通过。逻辑键不含attempt，包含输入/矩阵行ID/应用/环境/目标/账号/来源/脚本版本；历史阶段必须未隔离且旧执行已停止（浏览器不可仍开启），再以本次真实读断言核验对象；前置与对账探针使用现有只读检查边界，禁止在探针里发送写动作。未证实未知写禁止重放；不自动解除资源隔离。阶段最多返回64条最新记录，完整历史用events/artifact。
+
+`record.network` 按原执行节点读取脱敏索引，不把网络正文同步到Nexus。参数after_seq、limit(1–200)、method、url_contains(≤2048)、status_code(0–599)、phase(≤80)。返回items/next_seq/has_more/sealed/read_only；运行中响应更新可使同request_id再次出现，应按ID合并。响应约≤200KB；超大正文明确details_omitted。结构化请求体≤16KiB，非结构化/上传正文省略且不生成可误导的curl。curl仅导出，认证字段脱敏，不执行请求。capture_gap与body_omitted不是网络断言成功。
+
+Nexus HTTP `GET /case-runner/tasks/{task_id}/snapshot` 是本人持久任务的只读分页投影，支持status/phase/phase_status/offset/limit；version与筛选无关。`GET .../wait?after_version=...&timeout_sec=0..30` 返回版本变化/终态或等待超时，不派发新任务。`GET /case-runner/sessions/{session_id}/network` 是已认证原Scout网络代理。工具分别为task_snapshot/task_wait/debug_case_wait/session_network。
+
+任务准入 `max_parallelism=0..64`，矩阵默认4，实际并发受保留lane/账号约束。`run_wall_budget_sec=0..86400` 为独立任务SLA，0在准入事务内按实际保留lane估算，未知时按1路；`case_wall_budget_sec` 为单例上限，phase_budgets只约束显式阶段。共享队列只用于独立Web例，原生设备保持顺序连续性。
+
+### 长流程增量能力协商
+
+`record_api_version=1` 不代表支持长流程。Scout 注册与心跳通过 runtime_capabilities 声明
+`id=case.flow, contract_version=1`，features 包括 phase_budgets、readonly_reconcile、
+shared_require、debug.wait、record.wait、record.network。仅声明当前实现。
+Nexus 对显式阶段预算在业务派发前拒绝不支持节点（started=no）；不静默丢预算，
+不重试业务写。旧节点仍可执行不带阶段预算的既有合同。网络读取不支持返回409，
+调试等待不支持明确返回 flow_wait_runtime_required，可改用只读 status；不能重提交片段。

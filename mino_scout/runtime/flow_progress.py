@@ -1,0 +1,268 @@
+"""Phase checkpoints are evidence, not substitute assertions or automatic write retries."""
+from contextlib import AbstractContextManager
+from copy import deepcopy
+import hashlib
+import json
+import re
+import time
+import math
+import uuid
+from contextlib import contextmanager
+
+from mino_scout.runtime.records import scrub
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str, separators=(',', ':')).encode()).hexdigest()
+
+
+def tables(db):
+    db.execute('CREATE TABLE IF NOT EXISTS flow_phases (attempt_id TEXT, logical_key TEXT, name TEXT, data TEXT, PRIMARY KEY(attempt_id,logical_key))')
+    db.execute('CREATE TABLE IF NOT EXISTS flow_leases (scope_key TEXT PRIMARY KEY, owner TEXT, expires REAL)')
+    db.execute('CREATE TABLE IF NOT EXISTS flow_blocks (scope_key TEXT PRIMARY KEY, data TEXT)')
+
+
+def project(db, attempt):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='flow_phases'").fetchone():
+        return []
+    rows = [json.loads(row[0]) for row in db.execute('SELECT data FROM flow_phases WHERE attempt_id=? ORDER BY rowid DESC LIMIT 64', (attempt,))]
+    return [{k: row[k] for k in ('name', 'logical_key', 'state', 'reason_code', 'error_class', 'started_at',
+             'finished_at', 'duration_ms', 'request_id', 'observation_id', 'artifact_ref') if k in row} for row in rows]
+
+
+class CaseFlow:
+    def __init__(self, case, payload):
+        self.case = case
+        self.inputs = deepcopy(getattr(payload, 'inputs', {}) or {})
+        self.budgets = dict(getattr(payload, 'phase_budgets', {}) or {})
+        self.variant_id = str(getattr(payload, 'matrix_variant_id', '') or '')
+        self.deadline = 0
+        self.active = ''
+
+    def _abort(self, code, message, details=None):
+        from mino_scout.runtime.script_exec import ScriptAbort
+        error = ScriptAbort(message, reason_code=code, status='blocked', details=details or {})
+        self.case._latched_error = self.case._latched_error or error
+        raise error
+
+    def identity(self, *, shared=False):
+        case = self.case
+        accounts = {k: getattr(v, 'account_id', getattr(v, 'id', '')) for k, v in case._accounts_by_slot.items()}
+        hint = {k: v for k, v in case._hint.items() if not k.startswith('_') and k not in {'run_id', 'attempt_id', 'session_id'}}
+        value = {'owner': case._recipe_owner, 'target': hint, 'accounts': accounts,
+                 'app_id': case.app_id, 'environment': case.env, 'platform': case._platform, 'sn': case._sn,
+                 'source_hash': case._source_hash, 'script': case._script_path,
+                 'version': getattr(case, '_flow_version', '') or self._workspace_version()}
+        if not shared:
+            value.update(case_id=case._case_id, matrix_variant_id=self.variant_id, inputs=self.inputs)
+        return value
+
+    def _workspace_version(self):
+        from mino_scout.runtime.workspaces import source_snapshot
+        return source_snapshot(self.case.workspace)[2]
+
+    @contextmanager
+    def _shared_lease(self, recorder, key):
+        token = uuid.uuid4().hex
+        end = time.monotonic() + 300
+        while True:
+            self.case._guard()
+            with recorder.store._db(recorder.task_id) as db:
+                tables(db)
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('DELETE FROM flow_leases WHERE expires<?', (time.time(),))
+                remaining = max(300, (self.case.deadline - time.monotonic()) if self.case.deadline else 3600)
+                db.execute('INSERT OR IGNORE INTO flow_leases VALUES(?,?,?)', (key, token, time.time()+remaining+30))
+                acquired = db.execute('SELECT owner FROM flow_leases WHERE scope_key=?', (key,)).fetchone()[0] == token
+            if acquired:
+                break
+            if time.monotonic() >= end:
+                self._abort('shared_precondition_wait_timeout', '共同前置检查尚未完成')
+            time.sleep(0.1)
+        try:
+            yield
+        finally:
+            import sys
+            active_error = sys.exc_info()[0] is not None
+            try:
+                with recorder.store._db(recorder.task_id) as db:
+                    db.execute('DELETE FROM flow_leases WHERE scope_key=? AND owner=?', (key, token))
+            except Exception:
+                if not active_error:
+                    raise
+
+
+    def probe(self, fn, *args):
+        case = self.case
+        case._guard()
+        if case._latched_error or case._debug_write_error:
+            raise case._latched_error or case._debug_write_error
+        previous = getattr(case, '_recipe_inspecting', False)
+        case._recipe_inspecting = True
+        try:
+            return fn(*args)
+        finally:
+            case._recipe_inspecting = previous
+
+    def validate_inputs(self, schema):
+        from jsonschema import validate, ValidationError, SchemaError
+        def check(value):
+            if isinstance(value, dict):
+                if any(k in value and (not isinstance(value[k], str) or not value[k].startswith('#')) for k in ('$ref', '$dynamicRef')):
+                    raise ValueError('input_schema_external_reference')
+                for item in value.values():
+                    check(item)
+            elif isinstance(value, list):
+                for item in value:
+                    check(item)
+        if len(json.dumps(schema).encode()) > 65536:
+            raise ValueError('input_schema_too_large')
+        check(schema)
+        try:
+            validate(self.inputs, schema)
+        except (ValidationError, SchemaError) as exc:
+            self._abort('input_precondition_failed', str(exc.message)[:500])
+        return deepcopy(self.inputs)
+
+    def require(self, name, probe, *, expected=True, shared=False):
+        """Cache only observed blockers, scoped to this task, target and account."""
+        self._name(name)
+        recorder = self.case._recorder
+        key = digest([self.identity(shared=shared), name, expected])
+        if shared and recorder:
+            with self._shared_lease(recorder, key):
+                return self._require(name, probe, expected, recorder, key, True)
+        return self._require(name, probe, expected, recorder, key, False)
+
+    def _require(self, name, probe, expected, recorder, key, shared):
+        self.case._guard()
+        if shared and recorder:
+            with recorder.store._db(recorder.task_id) as db:
+                tables(db)
+                found = db.execute('SELECT data FROM flow_blocks WHERE scope_key=?', (key,)).fetchone()
+            if found:
+                block = json.loads(found[0])
+                self._abort('shared_precondition_blocked', block['message'], {'evidence_ref': block['evidence_ref']})
+        signal = self.probe(probe)
+        value, observation = self.case._signal(signal)
+        if type(value) is type(expected) and value == expected:
+            return signal
+        message = '前置条件未满足: ' + name
+        evidence = {'task_id': recorder.task_id, 'attempt_id': recorder.attempt_id,
+                    'observation_id': observation['observation_id']} if recorder else {}
+        if shared and recorder:
+            with recorder.store._db(recorder.task_id) as db:
+                tables(db)
+                db.execute('INSERT OR IGNORE INTO flow_blocks VALUES(?,?)', (key, json.dumps({'message': message, 'evidence_ref': evidence})))
+        self._abort('environment_precondition_failed', message, {'evidence_ref': evidence})
+
+    @staticmethod
+    def _name(name):
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', name):
+            raise ValueError('phase_name_invalid')
+
+    def phase(self, name, *, inputs=None, timeout_sec=None):
+        self._name(name)
+        return Phase(self, name, inputs, timeout_sec)
+
+
+class Phase(AbstractContextManager):
+    def __init__(self, flow, name, inputs, timeout):
+        self.flow, self.name, self.inputs = flow, name, inputs
+        self.timeout = timeout if timeout is not None else flow.budgets.get(name, 0)
+        if type(self.timeout) not in (int, float) or not math.isfinite(self.timeout) or not 0 <= self.timeout <= 86400:
+            raise ValueError('phase_timeout_invalid')
+        self.row = None
+        self.previous = None
+        self.done = False
+
+    def __enter__(self):
+        flow, case = self.flow, self.flow.case
+        case._guard()
+        if flow.active:
+            raise ValueError('phase_nested_not_supported')
+        key = digest([flow.identity(), self.name, self.inputs])
+        recorder = case._recorder
+        if recorder:
+            parent = case._source_context.get('parent_task_id') if case._source_context.get('purpose') == 'resume' else recorder.task_id
+            try:
+                with recorder.store._db(parent) as db:
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='flow_phases'").fetchone():
+                        candidates = []
+                    else:
+                        candidates = db.execute('SELECT p.data,a.state,a.resource_isolated,a.metadata FROM flow_phases p JOIN attempts a ON a.attempt_id=p.attempt_id WHERE p.logical_key=? ORDER BY a.created_at DESC', (key,)).fetchall()
+                    for raw, state, isolated, metadata in candidates:
+                        old = json.loads(raw)
+                        if old['state'] in {'completed', 'reconciled'} and not isolated:
+                            if old.get('attempt_id') != recorder.attempt_id and (state not in {'pass', 'fail', 'blocked', 'declined', 'skipped', 'cancelled'} or json.loads(metadata).get('execution_stopped') is not True or json.loads(metadata).get('browser_closed') is False):
+                                continue
+                            self.previous = old
+                            break
+            except FileNotFoundError:
+                pass
+        started = time.time()
+        self.row = {'name': self.name, 'logical_key': key, 'state': 'running', 'started_at': started,
+                    'request_id': getattr(case, '_debug_request_id', ''), 'reason_code': '', 'error_class': '',
+                    'task_id': case._task_id, 'attempt_id': recorder.attempt_id if recorder else case.session_id}
+        flow.active = self.name
+        flow.deadline = time.monotonic() + self.timeout if self.timeout else 0
+        self._emit()
+        return self
+
+    def _emit(self):
+        recorder = self.flow.case._recorder
+        if recorder:
+            recorder.append('flow/phase', self.row)
+
+    def complete(self, *, outputs=None, evidence):
+        self.flow.case._guard()
+        if self.done or self.row is None or self.flow.active != self.name:
+            raise ValueError('phase_already_completed_or_inactive')
+        value, observation = self.flow.case._signal(evidence)
+        outputs = scrub(outputs or {})
+        if not isinstance(outputs, dict) or len(json.dumps(outputs).encode()) > 16384:
+            raise ValueError('phase_outputs_invalid')
+        self.row.update(state='completed', outputs=outputs, observation_id=observation['observation_id'])
+        self.done = True
+        return deepcopy(outputs)
+
+    def reconcile(self, probe, *, expected):
+        """Use old IDs only after a fresh read; never rerun their write operation."""
+        if not self.previous:
+            return None
+        evidence = self.flow.probe(probe, deepcopy(self.previous.get('outputs') or {}))
+        self.flow.case.expect.assert_equal(evidence, expected, '恢复阶段需重新读取业务状态')
+        self.complete(outputs=self.previous.get('outputs'), evidence=evidence)
+        self.row['state'] = 'reconciled'
+        return deepcopy(self.previous.get('outputs') or {})
+
+    def __exit__(self, exc_type, error, traceback):
+        flow = self.flow
+        flow.deadline, flow.active = 0, ''
+        latched = flow.case._debug_write_error or flow.case._latched_error
+        if latched and (getattr(latched, 'reason_code', '') in {'write_outcome_unknown', 'api_write_outcome_unknown'} or (getattr(latched, 'details', {}) or {}).get('resource_isolated')):
+            error = latched
+        else:
+            error = error or latched
+        if error:
+            details = getattr(error, 'details', {}) or {}
+            unknown = getattr(error, 'reason_code', '') in {'write_outcome_unknown', 'api_write_outcome_unknown'} or details.get('execution_started') == 'unknown' or details.get('resource_isolated')
+            self.row.update(state='unknown' if unknown else 'blocked' if getattr(error, 'status', '') == 'blocked' else 'failed',
+                            reason_code=getattr(error, 'reason_code', '') or 'script_failed',
+                            error_class='unknown_write' if unknown else 'input' if 'input' in getattr(error, 'reason_code', '') else 'environment' if 'precondition' in getattr(error, 'reason_code', '') else 'observation_timeout' if 'timeout' in getattr(error, 'reason_code', '') else 'business' if getattr(error, 'status', '') == 'fail' else 'infrastructure' if 'transport' in getattr(error, 'reason_code', '') else 'execution')
+        elif not self.done:
+            self.row['state'] = 'observed'
+        self.row.update(finished_at=time.time(), duration_ms=int((time.time()-self.row['started_at'])*1000))
+        recorder = flow.case._recorder
+        try:
+            if recorder and self.row.get('outputs'):
+                artifact = recorder.store.artifact(recorder.task_id, recorder.attempt_id,
+                    json.dumps(scrub(self.row), ensure_ascii=False).encode(), 'application/json')
+                self.row['artifact_ref'] = artifact
+            self._emit()
+        except Exception:
+            if error is None:
+                raise
+            # Preserve the original business/write-unknown exception.
+
+        return False

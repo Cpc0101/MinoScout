@@ -170,6 +170,14 @@ class RecordStore:
         seq = row["seq"] + 1
         db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (attempt_id, seq, time.time(), event_type, _json(data)))
         db.execute("UPDATE attempts SET seq=?,summary_version=summary_version+1 WHERE attempt_id=?", (seq, attempt_id))
+        if event_type.startswith("network/") and data.get("request_id"):
+            from mino_scout.runtime.network_records import update
+            update(db, attempt_id, seq, data)
+        if event_type == "flow/phase":
+            from mino_scout.runtime.flow_progress import tables
+            tables(db)
+            db.execute('INSERT OR REPLACE INTO flow_phases VALUES(?,?,?,?)',
+                       (attempt_id, data['logical_key'], data['name'], _json(data)))
         return seq
 
     def _summary(self, db, task_id, row):
@@ -195,7 +203,8 @@ class RecordStore:
                 "ready" if state == "running" and meta.get("debug_state") in {"ready", "executing", "write_stopped"} else "starting", "session_age_ms": age, "command": command,
                 "active_command": command if command and command["state"] in {"queued", "running"} else None}
             debug["debug_state"] = "write_stopped" if state not in TERMINAL and command and command["result"].get("write_stopped") else debug["session_state"]
-        return {"task_id": task_id, "attempt_id": row["attempt_id"],
+        from mino_scout.runtime.flow_progress import project
+        return {"phases": project(db, row["attempt_id"]), "task_id": task_id, "attempt_id": row["attempt_id"],
                 **{k: meta.get(k, "") for k in ("run_id", "session_id", "case_id", "node_id", "sn", "platform", "owner_user_id", "revision", "script_path")},
                 "state": public_state, "status": status, "reason_code": row["reason_code"],
                 "summary": row["summary"], "summary_version": row["summary_version"],
@@ -231,6 +240,30 @@ class RecordStore:
         with self._db(task_id) as db:
             db.execute("BEGIN")
             return self._summary(db, task_id, self._row(db, attempt_id))
+
+    def wait(self, task_id, attempt_id, *, after_version=0, timeout_sec=20, request_id=""):
+        import math
+        if type(after_version) is not int or after_version < 0 or type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or not 0 <= timeout_sec <= 30:
+            raise ValueError("record_wait_invalid")
+        end = time.monotonic() + timeout_sec
+        while True:
+            if request_id:
+                from mino_scout.runtime.debug_commands import status
+                result = status(self, task_id, attempt_id, request_id)
+                command = result.get("command")
+                if command is None:
+                    raise ValueError("debug_request_not_found")
+            else:
+                result, command = self.status(task_id, attempt_id), None
+            if after_version > result["summary_version"]:
+                raise ValueError("record_wait_cursor_ahead")
+            completed = result["sealed"] or bool(command and command["state"] == "completed")
+            changed = result["summary_version"] > after_version
+            if completed or changed or time.monotonic() >= end:
+                return {**result, "changed": changed, "wait_timed_out": not (completed or changed),
+                        "next_version": result["summary_version"]}
+            # Reads close their SQLite snapshot before waiting for the next commit.
+            time.sleep(min(0.1, max(0, end - time.monotonic())))
 
     def metadata(self, task_id, attempt_id):
         with self._db(task_id) as db:

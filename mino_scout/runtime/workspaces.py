@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,23 +33,65 @@ def authoring_workspace(value: str, execution_root: Path) -> Path:
     return path
 
 
+_CACHE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_BYTES = 0
+_CACHE_LIMIT = 32 * 1024 * 1024
+
+
+def _content(path):
+    global _CACHE_BYTES
+    def stamp(stat):
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    for _ in range(3):
+        before = stamp(path.stat())
+        if before[2] > _CACHE_LIMIT:
+            raise ValueError("workspace_snapshot_too_large")
+        key = str(path.resolve())
+        with _CACHE_LOCK:
+            cached = _CACHE.get(key)
+            if cached and cached[0] == before and before == stamp(path.stat()):
+                _CACHE.move_to_end(key)
+                return cached[1], cached[2]
+        data = path.read_bytes()
+        if before != stamp(path.stat()):
+            continue
+        hashed = hashlib.sha256(data).hexdigest()
+        with _CACHE_LOCK:
+            old = _CACHE.pop(key, None)
+            if old:
+                _CACHE_BYTES -= len(old[1])
+            if len(data) <= _CACHE_LIMIT:
+                _CACHE[key] = (before, data, hashed)
+                _CACHE_BYTES += len(data)
+            while _CACHE_BYTES > _CACHE_LIMIT or len(_CACHE) > 10000:
+                _, old = _CACHE.popitem(last=False)
+                _CACHE_BYTES -= len(old[1])
+        return data, hashed
+    raise ValueError("workspace_changed_during_snapshot")
+
+
 def source_snapshot(root: Path) -> tuple[dict[str, bytes], dict[str, str], str]:
     """Capture code/config and supported data inputs; generated output lives elsewhere."""
     files: dict[str, bytes] = {}
+    hashes = {}
     size = 0
     for directory, children, names in os.walk(root, followlinks=False):
         children[:] = sorted(name for name in children if not name.startswith(".")
-                             and name not in {"node_modules", "__pycache__", "venv"}
+                             and name not in {"node_modules", "__pycache__", "venv", "build", "dist", "output", "outputs"}
                              and not (Path(directory) / name).is_symlink())
         for name in sorted(names):
             path = Path(directory) / name
             if path.suffix.lower() not in {".py", ".yaml", ".yml", ".json", ".csv", ".tsv", ".txt"} or path.is_symlink():
                 continue
-            data = path.read_bytes()
+            if not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError("workspace_snapshot_path_invalid")
+            data, hashed = _content(path)
             size += len(data)
             if size > 32 * 1024 * 1024 or len(files) >= 10000:
                 raise ValueError("workspace_snapshot_too_large")
-            files[path.relative_to(root).as_posix()] = data
-    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+            relative = path.relative_to(root).as_posix()
+            files[relative] = data
+            hashes[relative] = hashed
     digest = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return files, hashes, digest

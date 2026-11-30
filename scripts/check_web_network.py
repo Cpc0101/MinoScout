@@ -38,7 +38,7 @@ def run():
         url = f'http://127.0.0.1:{server.server_port}'
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
+                browser = playwright.chromium.launch(headless=True, **({"executable_path": os.environ["MINO_CHECK_CHROMIUM"]} if os.environ.get("MINO_CHECK_CHROMIUM") else {}))
                 context = browser.new_context(service_workers='block'); page = context.new_page()
                 sink = []
                 observer = WebObservability(page, {'actor':'default','context_id':'default','page_id':'main'}, {}, evidence_sink=lambda kind,data:sink.append((kind,data)))

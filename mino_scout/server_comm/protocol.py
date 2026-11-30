@@ -276,6 +276,7 @@ class ScriptRun:
     web_capabilities: list[str] = field(default_factory=list)
     expected_build: str = ""
     execution_contract: dict[str, Any] = field(default_factory=dict)
+    phase_budgets: dict[str, int] = field(default_factory=dict)
 
 
 SCRIPT_RUN_CAPABILITY = "script.run"
@@ -312,7 +313,7 @@ RECORD_RESOURCE_STATUS_CAPABILITY = "record.resource_status"
 RECORD_RESOURCE_STOP_CONTRACT = "script_resource_stop.v1"
 RECORD_REPORT_VERSION = 1  # Optional bounded business projection in record.sync.
 SCRIPT_RUN_FIELDS = ("run_id", "session_id", "case_id", "sn", "platform", "repo_url", "branch", "revision", "script_path",
-                     "task_id", "attempt_id", "owner_user_id", "execution_timeout_sec", "inputs", "source_context", "execution_kind", "workspace", "debug_origin",
+                     "task_id", "attempt_id", "owner_user_id", "execution_timeout_sec", "phase_budgets", "inputs", "source_context", "execution_kind", "workspace", "debug_origin",
                      "web_capabilities", "expected_build", "execution_contract", "execution_unit_id", "matrix_variant_id", "testing_owner_user_id")
 _SCRIPT_RUN_FIELDS = SCRIPT_RUN_FIELDS
 
@@ -589,6 +590,7 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     body.debug_origin = validate_debug_origin(body.debug_origin)
     body.web_capabilities = validate_web_capabilities(body.web_capabilities)
     body.execution_contract = validate_case_execution_contract(body.execution_contract)
+    body.phase_budgets = validate_phase_budgets(body.phase_budgets)
     if not isinstance(body.expected_build, str) or len(body.expected_build) > 200:
         raise ValueError("expected_build_invalid")
     if body.platform != "web" and body.web_capabilities:
@@ -654,6 +656,18 @@ def validate_verification_plan(plan, source):
         if not isinstance(refs, list) or len(refs) > 1000 or any(not isinstance(v, str) or not 1 <= len(v) <= 200 for v in refs) or len(set(refs)) != len(refs):
             raise ValueError('verification_plan_knowledge_invalid')
     return deepcopy(plan)
+
+
+def validate_phase_budgets(value):
+    import re
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or len(value) > 64:
+        raise ValueError("phase_budget_invalid")
+    if any(not isinstance(k, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", k)
+           or type(v) is not int or not 1 <= v <= 86400 for k, v in value.items()):
+        raise ValueError("phase_budget_invalid")
+    return dict(value)
 
 
 def validate_case_execution_contract(value):
@@ -792,7 +806,7 @@ def _encode(value: Any) -> Any:
         out = {}
         for f in fields(value):
             raw = getattr(value, f.name)
-            if f.name in ("data", "inputs", "source_context", "debug_origin", "web_capabilities", "execution_contract") and not raw:
+            if f.name in ("data", "inputs", "source_context", "debug_origin", "web_capabilities", "execution_contract", "phase_budgets") and not raw:
                 continue
             if f.name in ("device_id", "platform", "node_id", "node_token") and not raw and not (isinstance(value, Register) and f.name == "platform"):
                 continue
@@ -905,3 +919,13 @@ class ImEnvelope:
     capabilities: dict[str, Any] = field(default_factory=dict)
     attachments: list[dict[str, Any]] = field(default_factory=list)
     callback: dict[str, Any] = field(default_factory=dict)
+
+
+def supports_flow_feature(capabilities: Any, feature: str) -> bool:
+    """Additive runtime advertisement; record API v1 alone is insufficient."""
+    return isinstance(capabilities, list) and any(
+        isinstance(row, dict) and row.get("id") == "case.flow"
+        and type(row.get("contract_version")) is int and row["contract_version"] == 1
+        and isinstance(row.get("features"), list) and feature in row["features"]
+        for row in capabilities
+    )

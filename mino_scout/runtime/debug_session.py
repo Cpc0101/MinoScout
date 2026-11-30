@@ -191,6 +191,7 @@ def run(core, payload, store, stop):
                     del namespace[name]  # Instances retain old class code; require explicit reconstruction.
             from mino_scout.runtime.model_policy import ModelGate
             case._model_gate = ModelGate(case, root / path, source=code)
+            case._flow_version = workspace_hash + code_hash
             outcome.update(workspace_hash=workspace_hash, code_hash=code_hash)
             fragment = {"request_id": request, "workspace_hash": workspace_hash, "file_hashes": hashes,
                         "source_snapshot": case._source_snapshot, "source_hash": case._source_hash,

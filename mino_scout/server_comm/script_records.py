@@ -213,6 +213,9 @@ class ScriptRecords:
             from mino_scout.runtime import debug_commands
             if self.store.metadata(task_id, attempt_id).get("execution_kind") != "debug":
                 raise ValueError("debug_session_required")
+            if capability == "debug.wait":
+                return self.store.wait(task_id, attempt_id, after_version=params.get("after_version", 0),
+                    timeout_sec=params.get("wait_timeout_sec", 20), request_id=params.get("client_request_id", ""))
             if capability == "debug.status":
                 from mino_scout.runtime.debug_checkpoints import progress
                 return {**debug_commands.status(self.store, task_id, attempt_id, params.get("client_request_id", "")),
@@ -230,10 +233,17 @@ class ScriptRecords:
             if capability == "debug.close":
                 return self.read("record.cancel", params)
             raise ValueError("debug_operation_unknown")
+        if capability == "record.wait":
+            return self.store.wait(task_id, attempt_id, after_version=params.get("after_version", 0),
+                                   timeout_sec=params.get("wait_timeout_sec", 20))
         if capability == "record.status":
             return self.store.status(task_id, attempt_id)
         if capability == "record.resource_status":
             return self.resource_status(task_id, attempt_id)
+        if capability == "record.network":
+            from mino_scout.runtime.network_records import query
+            return query(self.store, task_id, attempt_id, **{key: params[key] for key in
+                ("after_seq", "limit", "method", "url_contains", "status_code", "phase") if key in params})
         if capability == "record.events":
             return self.store.events(task_id, attempt_id, after_seq=params.get("after_seq", 0), limit=params.get("limit", 100), max_bytes=params.get("max_bytes", 524288))
         if capability == "record.artifact":
