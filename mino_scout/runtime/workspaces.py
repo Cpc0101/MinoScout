@@ -50,7 +50,8 @@ def _content(path):
         key = str(path.resolve())
         with _CACHE_LOCK:
             cached = _CACHE.get(key)
-            if cached and cached[0] == before and before == stamp(path.stat()):
+            # Windows st_ctime is creation time, not the POSIX change clock.
+            if os.name != "nt" and cached and cached[0] == before and before == stamp(path.stat()):
                 _CACHE.move_to_end(key)
                 return cached[1], cached[2]
         data = path.read_bytes()
@@ -61,7 +62,7 @@ def _content(path):
             old = _CACHE.pop(key, None)
             if old:
                 _CACHE_BYTES -= len(old[1])
-            if len(data) <= _CACHE_LIMIT:
+            if os.name != "nt" and len(data) <= _CACHE_LIMIT:
                 _CACHE[key] = (before, data, hashed)
                 _CACHE_BYTES += len(data)
             while _CACHE_BYTES > _CACHE_LIMIT or len(_CACHE) > 10000:
