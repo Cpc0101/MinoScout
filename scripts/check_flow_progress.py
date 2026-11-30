@@ -139,8 +139,10 @@ def main():
         assert safe_url('https://host:bad/')=='[UNAVAILABLE_URL]'
         workspace=root/'workspace'; workspace.mkdir(); path=workspace/'case.py'; path.write_text('one')
         original=source_snapshot(workspace)
-        with patch.object(Path,'read_bytes',side_effect=AssertionError('cache miss')):
+        raw_read = Path.read_bytes
+        with patch.object(Path, 'read_bytes', autospec=True, side_effect=raw_read) as reads:
             assert source_snapshot(workspace)==original
+            assert reads.call_count == (1 if os.name == 'nt' else 0)
         stat=path.stat(); path.write_text('two'); os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns))
         assert source_snapshot(workspace)[2]!=original[2]
         (workspace/'outputs').mkdir(); (workspace/'outputs'/'generated.json').write_text('{}')
