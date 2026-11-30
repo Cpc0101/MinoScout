@@ -276,6 +276,75 @@ class _Scope:
         return False
 
 
+def _frame_chain(frame: Any) -> list[str]:
+    """frame 参数归一成 iframe 选择器链；空值表示主文档。"""
+    if frame is None or frame == "":
+        return []
+    if isinstance(frame, (list, tuple)):
+        return [str(x).strip() for x in frame if str(x).strip()]
+    return [str(frame).strip()]
+
+
+def _apply_frame(params: dict[str, Any], frame: Any) -> None:
+    chain = _frame_chain(frame)
+    if chain:
+        params["frame_path"] = chain
+
+
+def _reject_frame(frame: Any) -> None:
+    if _frame_chain(frame):
+        raise ScriptAbort("frame 层级仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+
+
+class _FrameScope:
+    """iframe 内部的操作域。选择器只在目标 frame 的文档里解析。"""
+
+    def __init__(self, app: "Case", chain: list[str]):
+        self._app = app
+        self._chain = list(chain)
+
+    def __repr__(self) -> str:
+        return f"<FrameScope {' > '.join(self._chain)}>"
+
+    def _params(self, **extra: Any) -> dict[str, Any]:
+        return {**extra, "point_policy": "node", "frame_path": list(self._chain)}
+
+    def tap(self, css: str, timeout_ms: int = 5000) -> ActionResult:
+        params = self._params(css=str(css or ""), timeout_ms=int(timeout_ms))
+        return self._app._web("tap", params)
+
+    def input(self, css: str, text: str, timeout_ms: int = 5000) -> ActionResult:
+        params = self._params(css=str(css or ""), text=str(text or ""), timeout_ms=int(timeout_ms))
+        return self._app._web("input", params, text=str(text or ""))
+
+    def fill(self, label: str, text: str, timeout_ms: int = 5000) -> ActionResult:
+        """按字段文案填空，不要求先拿到 css。aria-label/placeholder/label 任一命中即可。"""
+        params = self._params(selector_text=str(label or ""), text=str(text or ""), timeout_ms=int(timeout_ms))
+        return self._app._web("input", params, text=str(text or ""))
+
+    def tap_text(self, label: str, timeout_ms: int = 5000) -> ActionResult:
+        params = self._params(selector_text=str(label or ""), timeout_ms=int(timeout_ms))
+        return self._app._web("tap", params)
+
+    def wait(self, css: str, timeout_ms: int = 20000) -> ActionResult:
+        params = {"wait_selector": str(css or ""), "frame_path": list(self._chain),
+                  "timeout_ms": max(1000, int(timeout_ms))}
+        return self._app._device("wait_screen_ready", params)
+
+    def hierarchy(self, **scope: Any) -> ActionResult:
+        return self._app.hierarchy(frame=list(self._chain), **scope)
+
+    def text(self, css: str) -> str:
+        from mino_scout.platform.web.script import observe_control
+        selector = {"kind": "css", "value": str(css or ""), "frame_path": list(self._chain)}
+        data = observe_control(self._app, selector)
+        nodes = (data or {}).get("nodes") or []
+        if len(nodes) != 1:
+            raise ScriptAbort(f"frame 内 {css} 命中 {len(nodes)} 个节点", reason_code="locator_ambiguous", status="blocked")
+        node = nodes[0]
+        return str(node.get("value") or node.get("text") or "")
+
+
 class _BlockImports:
     """只拦住脚本仓库自己写的 import。Scout 执行时的渠道导入照常放行。"""
 
@@ -1489,10 +1558,12 @@ class App:
         self._bound_controls[key] = cell
         return key
 
-    def tap(self, control: str, index: Optional[int] = None) -> ActionResult:
+    def tap(self, control: str, index: Optional[int] = None, frame: Any = None) -> ActionResult:
         params = self._locate(str(control or ""), "tap", index=index)
         if self._platform == "web":
+            _apply_frame(params, frame)
             return self._web("tap", params)
+        _reject_frame(frame)
         return self._device("tap_element", params)
 
     def tap_xy(self, x: int, y: int) -> ActionResult:
@@ -1503,7 +1574,7 @@ class App:
         params["duration_ms"] = int(duration_ms)
         return self._device("long_press_element", params)
 
-    def input(self, control: str, text: str, index: Optional[int] = None) -> ActionResult:
+    def input(self, control: str, text: str, index: Optional[int] = None, frame: Any = None) -> ActionResult:
         params = self._locate(str(control or ""), "input", index=index)
         if self._platform in {"mac", "win"} and params.get("ocr_observation_id"):
             focus_ref = f"focus:{self.run_id}:{self._seq + 1}"
@@ -1512,7 +1583,9 @@ class App:
             params = {"target_mode": "current_focus", "focus_ref": focus_ref, "mode": "replace"}
         params["text"] = str(text or "")
         if self._platform == "web":
+            _apply_frame(params, frame)
             return self._web("input", params, text=str(text or ""))
+        _reject_frame(frame)
         return self._device("input_text", params)
 
     def swipe(self, direction: str) -> ActionResult:
@@ -1754,9 +1827,13 @@ class App:
         params["file_path"] = str(path or "")
         return self._device("upload_file", params)
 
-    def wait_ready(self, timeout_ms: int = 20000, control: str = "") -> ActionResult:
+    def wait_ready(self, timeout_ms: int = 20000, control: str = "", frame: Any = None) -> ActionResult:
         params = self._locate(str(control), "wait_ready") if control else {}
         params["timeout_ms"] = int(timeout_ms)
+        if self._platform == "web":
+            _apply_frame(params, frame)
+        else:
+            _reject_frame(frame)
         return self._device("wait_screen_ready", params)
 
     # ---- 观察
@@ -1797,12 +1874,27 @@ class App:
 
         return sample(self, duration_ms, interval_ms)
 
-    def hierarchy(self) -> ActionResult:
+    def hierarchy(self, frame: Any = None, *, scope_css: str = "", related_to_css: str = "",
+                  relation: str = "aria-controls") -> ActionResult:
         self._guard()
         self._require_channel()
+        chain = _frame_chain(frame)
+        if chain and self._platform != "web":
+            raise ScriptAbort("frame 层级仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        if (scope_css or related_to_css) and self._platform != "web":
+            raise ScriptAbort("组件作用域仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        hierarchy_params: dict[str, Any] = {"frame_path": chain} if chain else {}
+        if scope_css:
+            hierarchy_params["scope_css"] = str(scope_css)
+        if related_to_css:
+            hierarchy_params.update(related_to_css=str(related_to_css), relation=str(relation))
         self._begin_action("hierarchy", {})
         self.touched = True
-        status, fields = self.core._hierarchy_fields(self._device_ref(), run_id=self.run_id)
+        status, fields = self.core._hierarchy_fields(
+            self._device_ref(),
+            run_id=self.run_id,
+            hierarchy_params=hierarchy_params or None,
+        )
         from mino_scout.runtime.native_nodes import native_nodes
         normalized = native_nodes(fields, self._platform)
         if normalized is not None:
@@ -1817,6 +1909,9 @@ class App:
                                    len(str(node.get(k) or "")) > 160 for node in raw_nodes if isinstance(node, dict)
                                    for k in ("text", "content_desc", "value")),
                                "structured": normalized is not None}
+        if self._platform == "web":
+            data["observation"] = contract
+            data["complete"] = bool(contract.get("complete")) and not data["truncated"]
         if nodes:
             data["nodes"] = nodes
         result = ActionResult(ok=ok, summary="已读取界面结构" if ok else str(fields.get("error") or "没有读到界面结构"),
@@ -1828,6 +1923,159 @@ class App:
         if not ok:
             raise ScriptAbort(result.summary or "没有读到界面结构", reason_code="script_failed")
         return result
+
+    def frame(self, selectors: Any) -> "_FrameScope":
+        """把跨源 iframe 当成普通作用域用：frame(...).input(css, text)。"""
+        if self._platform != "web":
+            raise ScriptAbort("frame 层级仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        chain = _frame_chain(selectors)
+        if not chain:
+            raise ScriptAbort("frame 需要至少一个 iframe 选择器", reason_code="locator_invalid", status="blocked")
+        return _FrameScope(self, chain)
+
+    def _node_params(self, node: Any) -> dict[str, Any]:
+        if self._platform != "web":
+            raise ScriptAbort("观察节点操作仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        if not isinstance(node, dict) or not str(node.get("node_ref") or "").strip():
+            raise ScriptAbort("节点缺少 node_ref", reason_code="locator_invalid", status="blocked")
+        params: dict[str, Any] = {"point_policy": "node", "node_ref": str(node["node_ref"]),
+                                  "snapshot_id": str(node.get("snapshot_id") or "")}
+        selectors = node.get("frame_selectors")
+        if isinstance(selectors, (list, tuple)) and selectors:
+            params["frame_path"] = [str(item) for item in selectors if str(item)]
+        return params
+
+    def tap_node(self, node: Any) -> ActionResult:
+        """点 hierarchy 观察到的节点。跨源 iframe 内节点带 frame_path，按 frame 作用域点击。"""
+        return self._web("tap", self._node_params(node))
+
+    def handle_native_dialog(self, *, owner_package: str, window_title: str,
+                             expected_texts: list[str], button_label: str, button_role: str,
+                             window_id: int | None = None, timeout_ms: int = 5000) -> ActionResult:
+        if self._platform not in {"mac", "win"}:
+            raise ScriptAbort("原生弹窗必须显式选择 mac/win 应用，不从 Web 自动换路",
+                              reason_code="native_dialog_platform_invalid", status="blocked")
+        from mino_scout.platform.native.dialogs import validate
+        from mino_scout.executors.desktop import DesktopUnavailable
+        from mino_scout.runtime.secret_redaction import remember
+        contract = {"owner_package": owner_package, "window_title": window_title,
+                    "expected_texts": expected_texts, "button_label": button_label,
+                    "button_role": button_role, "window_id": window_id, "timeout_ms": timeout_ms}
+        try:
+            validate(contract)
+        except DesktopUnavailable as exc:
+            raise ScriptAbort(str(exc), reason_code="data_binding_invalid", status="blocked") from exc
+        for text in expected_texts:
+            remember(text)
+        return self._device("tap_element", {"native_dialog": contract})
+
+    def tap_dialog(self, *, css: str, expected_message: str, dialog_type: str = "confirm",
+                   accept: bool = True, prompt_text: str = "", frame: Any = None,
+                   timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.native_components import tap_dialog
+        return tap_dialog(self, css=css, expected_message=expected_message, dialog_type=dialog_type,
+                          accept=accept, prompt_text=prompt_text, frame=frame, timeout_ms=timeout_ms)
+
+    def open_popup(self, *, css: str, expected_url: str = "", activate: bool = True,
+                   frame: Any = None, timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.native_components import open_popup
+        return open_popup(self, css=css, expected_url=expected_url, activate=activate,
+                          frame=frame, timeout_ms=timeout_ms)
+
+    def drop_files(self, *, css: str, paths: list[str], frame: Any = None,
+                   timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.native_components import drop_files
+        return drop_files(self, css=css, paths=paths, frame=frame, timeout_ms=timeout_ms)
+
+    def observe_media(self, *, css: str, frame: Any = None) -> ActionResult:
+        from mino_scout.platform.web.native_components import observe_media
+        return observe_media(self, css=css, frame=frame)
+
+    def control_media(self, *, css: str, action: str, position: float | None = None,
+                      frame: Any = None, timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.native_components import control_media
+        return control_media(self, css=css, action=action, position=position,frame=frame,timeout_ms=timeout_ms)
+
+    def select_component(self, *, trigger_css: str, popup_css: str, option_css: str,
+                         value_css: str, expected_value: str, value_attribute: str = "",
+                         frame: Any = None, timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import select_component
+        return select_component(self, trigger_css=trigger_css, popup_css=popup_css, option_css=option_css,
+                                value_css=value_css, expected_value=expected_value,
+                                value_attribute=value_attribute, frame=frame, timeout_ms=timeout_ms)
+
+    def expand_tree(self, *, css: str, expanded: bool, toggle_css: str = "",
+                    frame: Any = None, timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import expand_tree
+        return expand_tree(self, css=css, expanded=expanded, toggle_css=toggle_css,
+                           frame=frame, timeout_ms=timeout_ms)
+
+    def fill_date(self, *, css: str, value: str, frame: Any = None, timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import fill_date
+        return fill_date(self, css=css, value=value, frame=frame, timeout_ms=timeout_ms)
+
+    def capture_component(self, *, css: str, baseline_path: str = "", frame: Any = None,
+                          timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import capture_component
+        return capture_component(self, css=css, baseline_path=baseline_path, frame=frame, timeout_ms=timeout_ms)
+
+    def observe_canvas(self, *, css: str, objects_attribute: str, expected_objects: list[dict[str, Any]],
+                       frame: Any = None) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import observe_canvas
+        return observe_canvas(self, css=css, objects_attribute=objects_attribute,
+                              expected_objects=expected_objects, frame=frame)
+
+    def observe_pdf(self, *, pdf_ref: str, expected_pages: dict[int, str], frame: Any = None,
+                    timeout_ms: int = 30000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import observe_pdf
+        return observe_pdf(self, pdf_ref=pdf_ref, expected_pages=expected_pages, frame=frame, timeout_ms=timeout_ms)
+
+    def choose_files(self, *, css: str, paths: list[str], frame: Any = None,
+                     timeout_ms: int = 10000) -> ActionResult:
+        from mino_scout.platform.web.component_contracts import choose_files
+        return choose_files(self, css=css, paths=paths, frame=frame, timeout_ms=timeout_ms)
+
+    def save_editor(self, *, save_css: str, response_url: str, request_json: dict[str, Any],
+                    expected_response: dict[str, Any], scope_css: str, adapter: str, expected_text: str,
+                    editor_ref: str = "", frame: Any = None, timeout_ms: int = 30000, request_method: str = "POST") -> ActionResult:
+        from mino_scout.platform.web.component_contracts import save_editor
+        return save_editor(self, save_css=save_css, response_url=response_url, request_json=request_json,
+                           expected_response=expected_response, scope_css=scope_css, adapter=adapter,
+                           expected_text=expected_text, editor_ref=editor_ref, frame=frame, timeout_ms=timeout_ms,
+                           request_method=request_method)
+
+    def edit_editor(self, *, scope_css: str, text: str, adapter: str,
+                    frame: Any = None, timeout_ms: int = 10000, editor_ref: str = "") -> ActionResult:
+        from mino_scout.platform.web.editor_adapter import edit_editor
+        return edit_editor(self, scope_css=scope_css, text=text, adapter=adapter,
+                           frame=frame, timeout_ms=timeout_ms, editor_ref=editor_ref)
+
+    def scan_collection(self, *, scope_css: str, row_css: str, expected_keys: list[str],
+                        key_attribute: str = "data-row-key", scroll_css: str = "",
+                        next_page_css: str = "", busy_css: str = "", revision_attribute: str = "",
+                        frame: Any = None, timeout_ms: int = 60000, settle_ms: int = 200,
+                        max_steps: int = 500, max_pages: int = 100) -> ActionResult:
+        from mino_scout.platform.web.collection_scan import scan_collection
+        return scan_collection(self, scope_css=scope_css, row_css=row_css, expected_keys=expected_keys,
+                               key_attribute=key_attribute, scroll_css=scroll_css, next_page_css=next_page_css,
+                               busy_css=busy_css, revision_attribute=revision_attribute, frame=frame,
+                               timeout_ms=timeout_ms, settle_ms=settle_ms, max_steps=max_steps, max_pages=max_pages)
+
+    def scroll_node(self, node: Any, delta_y: int, *, delta_x: int = 0) -> ActionResult:
+        params = self._node_params(node)
+        for value in (delta_y, delta_x):
+            if type(value) is not int or abs(value) > 100000:
+                raise ScriptAbort("滚动距离必须为 -100000..100000 的整数", reason_code="locator_invalid", status="blocked")
+        params.update(delta_y=delta_y, delta_x=delta_x)
+        return self._web("scroll", params)
+
+    def fill_node(self, node: Any, text: str, *, press_enter: bool = False) -> ActionResult:
+        """把 hierarchy 观察到的节点当输入框写入；<select> 走 select_option。"""
+        params = self._node_params(node)
+        params["text"] = str(text or "")
+        if press_enter:
+            params["press_enter"] = True
+        return self._web("input", params, text=str(text or ""))
 
     def observe(self, control: str = "", *, field: str = "visible", text: str = "") -> ActionResult:
         """Read an exact UI signal for a flow; unknown facts remain unknown, without assertions."""
@@ -1927,6 +2175,8 @@ class App:
         if not executor.supports(capability):
             raise ScriptAbort(f"{self._platform} 渠道不支持 {capability}", reason_code="declined")
         from mino_scout.runtime.execution_boundary import ui_write
+        if ui_write(capability):
+            self._guard_write_connection()
         self._begin_action(capability, params)
         params.pop('_business_control', None)
         if ui_write(capability):
@@ -1936,7 +2186,7 @@ class App:
                            executor_order=[_EXECUTOR[self._platform]], selected_impl={"executor": _EXECUTOR[self._platform]})
         started = time.perf_counter()
         router = getattr(self.core, "router", None)
-        shared = {"write_stopped": lambda: bool(self._case._latched_error)
+        shared = {"write_stopped": lambda: bool(self._case._latched_error or self._case._debug_write_error)
                   or (getattr(self.core, "_record_connection_changed", None) is not None
                       and self.core._record_connection_changed.is_set())
                   or (getattr(self.core, "_record_connection", None) is not None
@@ -1951,8 +2201,48 @@ class App:
                                                              shared=shared))
         elapsed = int((time.perf_counter() - started) * 1000)
         status = str(getattr(result.status, "value", result.status) or "fail")
-        action = ActionResult(ok=status == "pass", summary=str(result.summary or ""), status=status, data=_public(result.raw_response))
-        self._report(capability, action, str(result.executor_used or _EXECUTOR[self._platform]), elapsed, extra=extra)
+        raw = dict(result.raw_response or {})
+        native_image = raw.pop("native_capture", None)
+        image = None
+        if native_image is not None and self._platform in {"mac", "win"}:
+            from mino_scout.schemas import CapturedScreen
+            try:
+                image = CapturedScreen(**native_image)
+                if not image.ok or not image.has_image():
+                    raise ValueError("missing native image")
+            except Exception:
+                status = "blocked"
+                raw["reason_code"] = "native_capture_invalid"
+                raw["execution_control"] = {"stop_run": True, "reason_code": "native_capture_invalid",
+                                            "resource_isolated": False, "stop_confirmed": False}
+                image = None
+            else:
+                self._observation_id = "obs_" + uuid.uuid4().hex
+                extra = {**dict(extra or {}), "observation_id": self._observation_id,
+                         "capture_id": raw.get("capture_id"), "snapshot_id": raw.get("snapshot_id"),
+                         "target": raw.get("target"), "capture_scope": "window"}
+        action = ActionResult(ok=status == "pass", summary=str(result.summary or ""), status=status, data=_public(raw))
+        control = raw.get("execution_control") if isinstance(raw.get("execution_control"), dict) else {}
+        if not action.ok and (not allow_failed or control.get("stop_run")):
+            execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
+            reason = str(raw.get("reason_code") or execution.get("reason_code") or "action_failed")
+            self._case._latched_error = self._case._latched_error or ScriptAbort(
+                action.summary or "设备动作失败", reason_code=reason, status=status,
+                details={**control, "phase": "device", "execution_started": execution.get("execution_started", "unknown")})
+        try:
+            report = self._report(capability, action, str(result.executor_used or _EXECUTOR[self._platform]), elapsed,
+                                  image=image, extra=extra)
+        except Exception as exc:
+            if ui_write(capability):
+                self._case._latched_error = self._case._latched_error or ScriptAbort(
+                    "动作结果记录失败，禁止继续写入", reason_code="action_report_failed", status="blocked",
+                    details={"execution_started": (raw.get("execution") if isinstance(raw.get("execution"), dict) else {}).get("execution_started", "unknown"),
+                             "stop_run": True, "report_failed": True})
+                raise self._case._latched_error from exc
+            raise
+        if image is not None:
+            self._shot = image
+            self._artifact_id = str((report or {}).get("artifact_id") or "")
         if capability == "get_app_version" and action.ok:
             raw = action.data if isinstance(action.data, dict) else {}
             build = str(raw.get("version_name") or raw.get("version") or "").strip()
@@ -2181,7 +2471,7 @@ class App:
                 raise ScriptAbort("动态对象需要明确的单一节点定位", reason_code="data_binding_invalid", status="blocked")
             params["require_unique"] = True
             params["bound_selector"] = dict(selector)
-        for key in ("scope_css", "frame_selector", "shadow_host_css"):
+        for key in ("scope_css", "frame_selector", "frame_path", "frame_selectors", "shadow_host_css", "related_to_css", "relation"):
             if cell.get(key):
                 params[key] = cell[key]
         if extra and isinstance(params.get("target"), dict):
@@ -2362,7 +2652,8 @@ def _anchors_match(page: dict, text: str) -> bool:
 
 
 _LOCATOR_KEYS = ("resource_id", "text", "content_desc", "class", "role", "clickable", "editable",
-                 "enabled", "visible", "checked", "checked_known", "selected", "focused", "value", "sensitive")
+                 "enabled", "visible", "attached", "in_viewport", "occluded", "receives_events", "readonly", "scrollable", "business_key", "expanded", "coordinate_space_known", "checked", "checked_known", "selected", "focused", "value", "sensitive",
+                 "frame_path", "frame_url", "cross_origin", "node_ref", "snapshot_id")
 
 def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
     """界面树里写页面定位要用的字段。沿用本次 hierarchy 已经读到的节点，不另采一份。
@@ -2376,6 +2667,7 @@ def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     nodes: list[dict[str, Any]] = []
+    framed: list[dict[str, Any]] = []
     for node in raw:
         if not isinstance(node, dict):
             continue
@@ -2392,14 +2684,31 @@ def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
                 row[key] = value.strip()[:160]
             elif key == "value" and type(value) in {int, float}:
                 row[key] = value
+        if isinstance(node.get("related_targets"), list):
+            row["related_targets"] = node["related_targets"][:32]
+        if type(node.get("row_index")) is int:
+            row["row_index"] = node["row_index"]
+        selectors = node.get("frame_selectors")
+        if isinstance(selectors, (list, tuple)):
+            cleaned = [str(item).strip()[:200] for item in selectors if str(item).strip()]
+            if cleaned:
+                row["frame_selectors"] = cleaned[:8]
+        if isinstance(node.get("visible_bounds"), list):
+            row["visible_bounds"] = node["visible_bounds"]
         bounds = node.get("bounds")
         if isinstance(bounds, (list, tuple)) and len(bounds) == 4 and all(isinstance(n, (int, float)) for n in bounds):
             row["bounds"] = [int(n) for n in bounds]
         labeled = bool(row.get("resource_id") or row.get("text") or row.get("content_desc") or row.get("class"))
-        if labeled or row.get("clickable") or row.get("editable"):
+        if not (labeled or row.get("clickable") or row.get("editable")):
+            continue
+        if row.get("frame_selectors"):
+            # iframe 内控件单独留额度，避免被主文档节点挤掉。
+            if len(framed) < 80:
+                framed.append(row)
+            continue
+        if len(nodes) < 160:
             nodes.append(row)
-        if len(nodes) >= 160:
-            break
+    nodes.extend(framed)
     return nodes
 
 

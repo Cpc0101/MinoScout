@@ -247,8 +247,18 @@ def run(core, payload, store, stop):
             if details.get("execution_started") in {"no", "yes", "unknown"}:
                 outcome["execution_started"] = details["execution_started"]
             error = case._latched_error or exc
-            if getattr(error, "reason_code", "") == "write_outcome_unknown" or getattr(error, "details", {}).get("resource_isolated"):
-                case._debug_write_error = error
+            error_details = getattr(error, "details", {})
+            error_details = error_details if isinstance(error_details, dict) else {}
+            execution = error_details.get("execution")
+            execution = execution if isinstance(execution, dict) else {}
+            control = error_details.get("execution_control")
+            control = control if isinstance(control, dict) else {}
+            boundary = execution.get("execution_started", error_details.get("execution_started"))
+            if (getattr(error, "reason_code", "") == "write_outcome_unknown"
+                    or boundary == "unknown"
+                    or any(error_details.get(key) or control.get(key)
+                           for key in ("stop_run", "write_blocked", "resource_isolated"))):
+                case._debug_write_error = case._debug_write_error or error
                 outcome["execution_started"] = "unknown"
         finally:
             sys.settrace(old_trace)
@@ -266,4 +276,5 @@ def run(core, payload, store, stop):
             store.update_metadata(payload.task_id, payload.attempt_id, {
                 "debug_state": "write_stopped" if case._debug_write_error else "ready", "debug_last_command": receipt})
     return {"status": "cancelled", "reason_code": "debug_session_closed", "summary": "调试会话已结束；不产生正式测试结论",
-            "execution_started": "yes" if case.touched else "no", "resource_isolated": bool(case._debug_write_error)}
+            "execution_started": "unknown" if case._debug_write_error else "yes" if case.touched else "no",
+            "resource_isolated": bool(case._debug_write_error)}

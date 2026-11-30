@@ -8,7 +8,7 @@ def control_selector(app, control):
     from mino_scout.runtime.script_exec import ScriptAbort
     cell = app._control_cell(control)
     selector = cell.get("selector") or {}
-    selector = {**selector, **{key: cell[key] for key in ("scope_css", "frame_selector", "shadow_host_css", "require_unique") if key in cell}}
+    selector = {**selector, **{key: cell[key] for key in ("scope_css", "frame_selector", "frame_path", "frame_selectors", "shadow_host_css", "related_to_css", "relation", "require_unique") if key in cell}}
     return selector
 
 
@@ -53,6 +53,8 @@ def read_condition(app, kind, subject, control, ocr, region):
         data = app.hierarchy().data
         nodes = data.get("nodes", [])
         complete = not data.get("truncated", True)
+        if app._platform == "web":
+            complete = complete and data.get("complete") is True
         if control:
             if not data.get("structured"):
                 return None, {"reason": "structured_nodes_missing"}, False

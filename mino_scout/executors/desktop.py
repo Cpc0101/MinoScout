@@ -444,8 +444,9 @@ class DesktopRuntime:
         self._observations[run_id] = obs
         return dict(obs)
 
-    def action(self, capability: str, params: dict[str, Any], hint: dict[str, Any], run_id: str):
-        return self._submit(self._action, capability, params, hint, run_id,
+    def action(self, capability: str, params: dict[str, Any], hint: dict[str, Any], run_id: str, *,
+               guard=None, write_stopped=None):
+        return self._submit(self._action, capability, params, hint, run_id, guard, write_stopped,
                             timeout=25 if capability == "launch_app" else 15)
 
     def _launch_failure(self, message, result, hint, obs, *, stage, package, pid=0, diagnostics=None):
@@ -549,7 +550,7 @@ class DesktopRuntime:
             raise self._launch_failure("Cua 启动或激活被测应用失败，请查看分段诊断", result, hint, obs,
                                        stage=stage, package=package, pid=pid, diagnostics=diagnostics) from exc
 
-    def _action(self, capability, params, hint, run_id):
+    def _action(self, capability, params, hint, run_id, guard=None, write_stopped=None):
         if capability == "kill_app":
             capability = "close_app"
         self._check(hint, run_id, mutate=capability not in ("get_foreground_app", "close_app"))
@@ -603,6 +604,10 @@ class DesktopRuntime:
             write_clipboard(self, sdk, driver, run_id, text)
             return {"execution": {"execution_started": "yes", "phase": "completed", "source": "desktop.cua.v1"},
                     "summary": f"剪贴板写入 {len(text)} 字", "session_generation": hint.get("session_generation")}
+        if capability == "tap_element" and "native_dialog" in params:
+            from mino_scout.platform.native.dialogs import handle
+            return handle(self, sdk, driver, hint, run_id, params["native_dialog"],
+                          guard=guard, write_stopped=write_stopped)
         obs = self._observations.pop(run_id, None)
         if capability != "input_text":
             self._clear_focus(run_id)
@@ -819,7 +824,8 @@ class DesktopExecutor:
             if cap in _INSTALL_CAPS:
                 data = self._package(event, ctx)
             else:
-                data = get_desktop_runtime().action(cap, dict(event.params or {}), ctx.device.extra, ctx.run_id)
+                data = get_desktop_runtime().action(cap, dict(event.params or {}), ctx.device.extra, ctx.run_id,
+                    guard=ctx.shared.get("network_guard"), write_stopped=ctx.shared.get("write_stopped"))
                 effect = (data.get("cua_action") or {}).get("effect")
                 if effect == "refused":
                     status, error = EventStatus.BLOCKED, "桌面驱动拒绝操作，请查看 Session Log 中的动作证据"

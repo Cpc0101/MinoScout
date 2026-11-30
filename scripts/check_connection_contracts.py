@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import tempfile
 import threading
@@ -22,9 +23,9 @@ def admission():
     connected = threading.Event()
     case = SimpleNamespace(core=SimpleNamespace(_record_connection=connected), _seq=0,
         _debug_write_error=None, _latched_error=None, _recorder=SimpleNamespace(append=lambda *v: events.append(v)),
-        _source_ref='', _source_hash='', _step_id='', _role='do', _platform='android', _expected_build='', _observations={})
+        _source_ref='', _source_hash='', _step_id='', _role='do', _platform='android', _expected_build='', _observations={}, _recipe_inspecting=False)
     app = object.__new__(runtime.App)
-    app._case, app.key = case, 'offline'
+    app._case, app.key, app._platform = case, 'offline', 'android'
     app._web_identity = lambda: {}
     app._guard = lambda: None
     connected.set()
@@ -258,12 +259,22 @@ async def outbox(root):
 
 
 def main():
-    admission()
-    callbacks()
-    pipe_callbacks()
-    asyncio.run(transport_callbacks())
     with tempfile.TemporaryDirectory(prefix='scout-connection-smoke-') as root:
-        asyncio.run(outbox(Path(root)))
+        saved = {key: os.environ.get(key) for key in ('MINO_SCOUT_HOME', 'MINO_SCOUT_DEV_HOME')}
+        for key in saved:
+            os.environ[key] = root
+        try:
+            admission()
+            callbacks()
+            pipe_callbacks()
+            asyncio.run(transport_callbacks())
+            asyncio.run(outbox(Path(root)))
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     print('PASS: bounded pre-write admission, reconnect safe-fail, persistent binding fence, cancellation/deadline, unknown-write latch')
     print('PASS: callback transport/timeout/rejection distinction, single send, reply data merge')
     print('PASS: terminal outbox, stale/malformed ACK retention, valid ACK, isolation, rotating fairness')

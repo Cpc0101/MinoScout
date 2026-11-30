@@ -910,6 +910,7 @@ class PlaywrightHub:
         *,
         run_id: str = "",
         tab_index: int | None = None,
+        target_page: Any = None,
         url_contains: str = "",
         title_contains: str = "",
         actor: str = "",
@@ -925,8 +926,10 @@ class PlaywrightHub:
             if ctx is None:
                 raise RuntimeError("无浏览器上下文")
             pages = list(ctx.pages)
-            target = None
-            if tab_index is not None:
+            target = target_page if target_page in pages and not target_page.is_closed() else None
+            if target_page is not None and target is None:
+                raise RuntimeError("目标 Page 不属于当前有效上下文")
+            if target_page is None and tab_index is not None:
                 idx = int(tab_index)
                 if 0 <= idx < len(pages):
                     target = pages[idx]

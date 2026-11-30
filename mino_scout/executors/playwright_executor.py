@@ -18,10 +18,15 @@ from mino_scout.executors.base import (
     make_event_result,
 )
 from mino_scout.platform.web.playwright_hub import get_hub, goto_url, headed_from_hint, pick_goto_url
-from mino_scout.platform.web.playwright_context import resolve_locator_scope
+from mino_scout.platform.web.playwright_context import (
+    frame_chain_from_params,
+    resolve_frame,
+    resolve_locator_scope,
+)
 from mino_scout.platform.web.playwright_coords import resolve_viewport_xy, to_viewport_xy
 from mino_scout.platform.web.playwright_locators import (
     css_selector_from_params,
+    dispose_handle,
     exact_visible_pattern,
     locator_from_params,
     unique_exact_text,
@@ -1200,10 +1205,12 @@ class PlaywrightExecutor:
         if loc is None:
             css = css_selector_from_params(p)
             if css:
-                loc = resolve_locator_scope(page, p).locator(css).first
+                loc = resolve_locator_scope(page, p).locator(css)
             else:
-                loc = resolve_locator_scope(page, p).locator("input[type='file']").first
+                loc = resolve_locator_scope(page, p).locator("input[type='file']")
         try:
+            if int(loc.count()) != 1:
+                return self._fail(event, started_at, t0, "上传控件缺失或不唯一", execution_started="no")
             loc.set_input_files(files)
             return self._ok(event, started_at, t0, f"上传 {len(files)} 个文件", execution_started="yes")
         except Exception as exc:
@@ -1328,7 +1335,7 @@ class PlaywrightExecutor:
                 loc.wait_for(state="visible", timeout=timeout)
                 return self._ok(event, started_at, t0, "动态对象已出现", execution_started="no")
             if sel:
-                scope.locator(sel).first.wait_for(state="visible", timeout=timeout)
+                scope.locator(sel).wait_for(state="visible", timeout=timeout)
                 return self._ok(event, started_at, t0, f"已出现 {sel[:48]}", execution_started="no")
             state = str(p.get("load_state") or p.get("wait_until") or "domcontentloaded").strip()
             if state not in ("commit", "domcontentloaded", "load", "networkidle"):
@@ -1376,14 +1383,26 @@ class PlaywrightExecutor:
 
     def _tap_node(self, event, page, started_at, t0, params):
         """锚点命中则点击。没命中返回 None，由调用方按 Nexus 给的坐标执行。"""
+        scope = resolve_locator_scope(page, params)
         if params.get("node_ref"):
             handle = None
+            node_root = page
+            chain = frame_chain_from_params(params)
+            if chain:
+                node_root = resolve_frame(page, chain)
+                if node_root is None:
+                    return self._fail(
+                        event, started_at, t0,
+                        f"iframe 未找到: {' > '.join(chain)}",
+                        execution_started="no",
+                    )
             try:
-                handle = page.evaluate_handle("""p => {
+                handle = node_root.evaluate_handle("""p => {
                     const state=window.__minoObservation;
                     if (!state || state.snapshot!==p.snapshot_id) throw new Error('stale_observation');
                     const entry=state.elements.get(p.node_ref);
                     if (!entry || !entry.el.isConnected || entry.el.disabled || entry.el.getAttribute('aria-disabled')==='true') throw new Error('stale_node_ref');
+                    if (state.identityOf && JSON.stringify(state.identityOf(entry.el))!==JSON.stringify(entry.identity)) throw new Error('recycled_node_ref');
                     return entry.el;
                 }""", {"node_ref": params["node_ref"], "snapshot_id": params.get("snapshot_id")})
                 element = handle.as_element()
@@ -1392,16 +1411,11 @@ class PlaywrightExecutor:
                 # Trial uses Playwright actionability without sending the click.
                 element.click(trial=True, timeout=2000)
             except Exception as exc:
+                dispose_handle(handle)
                 return self._fail(
                     event, started_at, t0, f"观察节点预检失败: {type(exc).__name__}",
                     execution_started="no",
                 )
-            finally:
-                if handle is not None:
-                    try:
-                        handle.dispose()
-                    except Exception:
-                        pass
             try:
                 element.click(timeout=4000)
                 self._settle_page(page)
@@ -1419,10 +1433,16 @@ class PlaywrightExecutor:
                         "resource_isolated": True, "stop_confirmed": False,
                     }},
                 )
+            finally:
+                if handle is not None:
+                    try:
+                        handle.dispose()
+                    except Exception:
+                        pass
         name = _anchor_name(params)
         if not name:
             return None
-        loc, count = unique_exact_text(page, name)
+        loc, count = unique_exact_text(scope, name)
         if count > 1:
             return self._fail(
                 event, started_at, t0, f"文案「{name[:40]}」命中 {count} 处，无法唯一点击",
@@ -1458,10 +1478,11 @@ class PlaywrightExecutor:
     def _long_press(self, event: PlanEvent, page, started_at: str, t0: float) -> EventResult:
         params = event.params or {}
         if str(params.get("point_policy") or "").strip().lower() == "node":
+            scope = resolve_locator_scope(page, params)
             name = _anchor_name(params)
             box = None
             if name:
-                loc, hits = unique_exact_text(page, name)
+                loc, hits = unique_exact_text(scope, name)
                 if hits > 1:
                     return self._fail(event, started_at, t0, f"文案「{name[:40]}」命中 {hits} 处，无法唯一长按")
                 if loc is not None:
@@ -1514,14 +1535,26 @@ class PlaywrightExecutor:
         policy = str(params.get("point_policy") or "").strip().lower()
         if policy == "node":
             name = _anchor_name(params)
+            scope = resolve_locator_scope(page, params)
             loc = None
+            css = css_selector_from_params(params)
+            if css:
+                try:
+                    cand = scope.locator(css)
+                    count = int(cand.count())
+                    if count > 1:
+                        return self._fail(event, started_at, t0, "输入控件不唯一", execution_started="no")
+                    if count == 1:
+                        loc = cand
+                except Exception:
+                    loc = None
             pattern = exact_visible_pattern(name)
-            if pattern is not None:
+            if loc is None and pattern is not None:
                 try:
                     for cand in (
-                        page.get_by_role("textbox", name=pattern),
-                        page.get_by_label(pattern),
-                        page.get_by_placeholder(pattern),
+                        scope.get_by_role("textbox", name=pattern),
+                        scope.get_by_label(pattern),
+                        scope.get_by_placeholder(pattern),
                     ):
                         if int(cand.count()) == 1:
                             loc = cand

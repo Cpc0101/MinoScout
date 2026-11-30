@@ -56,6 +56,58 @@ def css_selector_from_params(params: dict[str, Any] | None) -> str:
     return ""
 
 
+_NODE_REF_JS = """p => {
+    const state = window.__minoObservation;
+    if (!state || state.snapshot !== p.snapshot_id) throw new Error('stale_observation');
+    const entry = state.elements.get(p.node_ref);
+    if (!entry || !entry.el.isConnected) throw new Error('stale_node_ref');
+    if (state.identityOf && JSON.stringify(state.identityOf(entry.el))!==JSON.stringify(entry.identity)) throw new Error('recycled_node_ref');
+    return entry.el;
+}"""
+
+
+def resolve_node_element(page: Any, params: dict[str, Any] | None) -> tuple[Any | None, Any | None, str]:
+    """按 observation 的 node_ref/snapshot_id 取回元素。返回 (element, handle, error)。"""
+    from mino_scout.platform.web.playwright_context import frame_chain_from_params, resolve_frame
+
+    p = _p(params)
+    root = page
+    chain = frame_chain_from_params(p)
+    if chain:
+        root = resolve_frame(page, chain)
+        if root is None:
+            return None, None, "frame_missing"
+    handle = None
+    try:
+        handle = root.evaluate_handle(_NODE_REF_JS, {
+            "node_ref": p.get("node_ref"), "snapshot_id": p.get("snapshot_id"),
+        })
+        element = handle.as_element() if handle is not None else None
+    except Exception as exc:
+        if handle is not None:
+            try:
+                handle.dispose()
+            except Exception:
+                pass
+        return None, None, f"stale_node_ref:{type(exc).__name__}"
+    if element is None:
+        try:
+            handle.dispose()
+        except Exception:
+            pass
+        return None, None, "stale_node_ref"
+    return element, handle, ""
+
+
+def dispose_handle(handle: Any) -> None:
+    if handle is None:
+        return
+    try:
+        handle.dispose()
+    except Exception:
+        pass
+
+
 def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str = "") -> Any | None:
     """按 css → testid → 文案角色链解析第一个可用 locator。"""
     p = _p(params)
@@ -80,12 +132,12 @@ def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str =
             raise ScriptAbort("动态对象有多个候选", reason_code="locator_ambiguous", status="blocked")
         return loc if count == 1 else None
     if css:
-        try:
-            loc = scope.locator(css)
-            if loc.count() > 0:
-                return loc.first
-        except Exception:
-            pass
+        from mino_scout.runtime.script_exec import ScriptAbort
+        loc = scope.locator(css)
+        count = int(loc.count())
+        if count > 1:
+            raise ScriptAbort("定位命中多个控件", reason_code="locator_ambiguous", status="blocked")
+        return loc if count == 1 else None
     label = normalize_visible_text(str(name or "") or str(p.get("selector_text") or p.get("text") or ""))
     pattern = exact_visible_pattern(label)
     if pattern is None:

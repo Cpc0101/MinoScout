@@ -19,6 +19,19 @@ from mino_scout.runtime.records import RecordStore, Recorder, identifier, scrub
 from mino_scout.server_comm import protocol as P
 
 
+_WEB_LANE_WAIT_DEFAULT = 30.0
+
+
+def _lane_wait_sec() -> float:
+    """How long a script submission may queue for a shared Web lane."""
+    raw = str(os.environ.get("MINO_WEB_LANE_WAIT_SEC", "") or "").strip()
+    try:
+        value = float(raw) if raw else _WEB_LANE_WAIT_DEFAULT
+    except ValueError:
+        value = _WEB_LANE_WAIT_DEFAULT
+    return max(0.0, min(300.0, value))
+
+
 def bind(core, owner: str, origin: str):
     """Called only after REGISTERED authentication, never from an RPC owner field."""
     owner = str(owner or "").strip()
@@ -93,6 +106,7 @@ class ScriptRecords:
         self.core, self.store, self.owner, self.profile = core, store, owner, profile
         self.lock = threading.RLock()
         self.jobs: dict[str, dict] = {}
+        self._admitting: dict[str, str] = {}
         self.closed = False
         self.store.recover()
         self._postrun_stop = threading.Event()
@@ -212,7 +226,7 @@ class ScriptRecords:
                 with self.lock:
                     return debug_commands.submit(self.store, task_id, attempt_id,
                         {**params, "kind": capability.split(".")[1]},
-                        accept_new=attempt_id in self.jobs and not self.closed)
+                        accept_new=self.jobs.get(attempt_id, {}).get("task_id") == task_id and not self.closed)
             if capability == "debug.close":
                 return self.read("record.cancel", params)
             raise ValueError("debug_operation_unknown")
@@ -228,7 +242,7 @@ class ScriptRecords:
             result = self.store.cancel(task_id, attempt_id)
             with self.lock:
                 job = self.jobs.get(attempt_id)
-                if job:
+                if job and job["task_id"] == task_id:
                     job["stop"].set()
             return result
         raise ValueError("record_operation_unknown")
@@ -256,7 +270,7 @@ class ScriptRecords:
             meta = self.store.metadata(task_id, attempt_id)
             generation = self.core.binding_guard.process_generation
             original_generation = str(meta.get("scout_process_generation") or "")
-            active = attempt_id in self.jobs
+            active = self.jobs.get(attempt_id, {}).get("task_id") == task_id
             lane_active = self.core._web_v5.lane_index(attempt_id) is not None
             same_process = (original_generation == generation
                             and summary.get("execution_stopped") is True
@@ -303,6 +317,40 @@ class ScriptRecords:
                 "reason_code": "web_lane_stopped" if confirmed else "stop_evidence_required",
             }}
 
+    def _claim_web_lane(self, payload, timeout):
+        """Wait for a lane outside ``self.lock``; callers keep admission brief."""
+        lane_key = payload.attempt_id or payload.session_id
+        wait = _lane_wait_sec()
+        deadline = time.monotonic() + min(wait, float(timeout)) if wait > 0 else None
+        claim_state = self.core._web_v5.claim_external_state(
+            lane_key, run_id=payload.run_id, kind="script", deadline=deadline
+        )
+        if claim_state == "quarantined":
+            summary = self.store.finish(payload.task_id, payload.attempt_id, {
+                "status": "blocked", "reason_code": "lane_quarantined",
+                "summary": "Web lane 已隔离", "execution_started": "no",
+                "failure_stage": "admission", "resource_isolated": True,
+            })
+            return claim_state, None, summary
+        if claim_state not in {"created", "reused"}:
+            summary = self.store.finish(payload.task_id, payload.attempt_id, {
+                "status": "blocked", "reason_code": "resource_busy",
+                "summary": f"Web lane 已满（已等待 {wait:g}s）", "execution_started": "no",
+                "failure_stage": "admission", "resource_isolated": False,
+            })
+            return claim_state, None, summary
+        lane_index = self.core._web_v5.lane_index(lane_key)
+        if lane_index is None:
+            if claim_state == "created":
+                self.core._web_v5.release_external(lane_key)
+            summary = self.store.finish(payload.task_id, payload.attempt_id, {
+                "status": "blocked", "reason_code": "lane_index_unavailable",
+                "summary": "Web lane 索引不可用", "execution_started": "no",
+                "failure_stage": "admission", "resource_isolated": False,
+            })
+            return claim_state, None, summary
+        return claim_state, lane_index, None
+
     def submit(self, req):
         from mino_scout.server_comm.script_dispatch import _payload
         payload = _payload(req)
@@ -337,62 +385,71 @@ class ScriptRecords:
             summary, created = self.store.create(payload.task_id, payload.attempt_id, metadata, digest)
             if not created:
                 return summary
+            active_owner = self.jobs.get(payload.attempt_id, {}).get("task_id") or self._admitting.get(payload.attempt_id)
+            if active_owner and active_owner != payload.task_id:
+                return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked",
+                    "reason_code": "attempt_identity_conflict", "summary": "执行标识已被其他任务占用",
+                    "execution_started": "no", "failure_stage": "admission"})
             conflicts = [job for job in self.jobs.values() if job["sn"] == payload.sn]
             if getattr(self.core, "_update_busy", False) or (payload.platform != "web" and conflicts):
                 return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked", "reason_code": "resource_busy",
                     "summary": "目标设备已有执行或节点正在更新", "execution_started": "no", "failure_stage": "admission"})
 
-            lane_key = ""
-            lane_index = None
-            claim_state = ""
-            if payload.platform == "web":
-                lane_key = payload.attempt_id or payload.session_id
-                claim_state = self.core._web_v5.claim_external_state(
-                    lane_key, run_id=payload.run_id, kind="script"
-                )
-                if claim_state == "quarantined":
-                    return self.store.finish(payload.task_id, payload.attempt_id, {
-                        "status": "blocked", "reason_code": "lane_quarantined",
-                        "summary": "Web lane 已隔离", "execution_started": "no",
-                        "failure_stage": "admission", "resource_isolated": True,
-                    })
-                if claim_state not in {"created", "reused"}:
-                    return self.store.finish(payload.task_id, payload.attempt_id, {
-                        "status": "blocked", "reason_code": "resource_busy",
-                        "summary": "Web lane 已满", "execution_started": "no",
-                        "failure_stage": "admission", "resource_isolated": False,
-                    })
-                lane_index = self.core._web_v5.lane_index(lane_key)
-                if lane_index is None:
-                    if claim_state == "created":
-                        self.core._web_v5.release_external(lane_key)
-                    return self.store.finish(payload.task_id, payload.attempt_id, {
-                        "status": "blocked", "reason_code": "lane_index_unavailable",
-                        "summary": "Web lane 索引不可用", "execution_started": "no",
-                        "failure_stage": "admission", "resource_isolated": False,
-                    })
+            self._admitting[payload.attempt_id] = payload.task_id
+        try:
+            return self._launch_admitted(req, payload, timeout, summary)
+        finally:
+            with self.lock:
+                if self._admitting.get(payload.attempt_id) == payload.task_id:
+                    self._admitting.pop(payload.attempt_id, None)
 
+    def _launch_admitted(self, req, payload, timeout, summary):
+        lane_key = ""
+        lane_index = None
+        claim_state = ""
+        if payload.platform == "web":
+            lane_key = payload.attempt_id or payload.session_id
+            claim_state, lane_index, refused = self._claim_web_lane(payload, timeout)
+            if refused is not None:
+                return refused
+        with self.lock:
+            current = self.store.status(payload.task_id, payload.attempt_id)
+            active = self.jobs.get(payload.attempt_id)
+            reason = ("record_unavailable" if self.closed else
+                      "cancelled" if current.get("cancel_requested") else
+                      "attempt_identity_conflict" if active else
+                      "resource_busy" if getattr(self.core, "_update_busy", False)
+                      or (payload.platform != "web" and any(job["sn"] == payload.sn for job in self.jobs.values())) else "")
+            if reason or current.get("sealed"):
+                if lane_key and claim_state == "created":
+                    self.core._web_v5.release_external(lane_key)
+                if current.get("sealed"):
+                    return current
+                return self.store.finish(payload.task_id, payload.attempt_id, {
+                    "status": "cancelled" if reason == "cancelled" else "blocked", "reason_code": reason,
+                    "summary": "执行前准入已失效", "execution_started": "no", "failure_stage": "admission"})
             hint = dict(req.device_hint or {})
             if lane_key:
                 hint.update(_scout_lane_claimed=lane_key, _scout_lane_index=lane_index)
             worker_req = replace(req, device_hint=hint)
-            ctx = multiprocessing.get_context("spawn")
-            stop = ctx.Event()
-            connected = ctx.Event()
-            connected.set()
-            connection_changed = ctx.Event()
-            launch = ctx.Event()
-            parent_pipe, child_pipe = ctx.Pipe()
-            process = ctx.Process(target=_worker, args=(str(self.store.root), asdict(payload), asdict(worker_req), child_pipe, stop, connected, connection_changed, launch), daemon=True,
-                                  name="scout-script-" + payload.attempt_id[:16])
-            job = {"task_id": payload.task_id, "attempt_id": payload.attempt_id, "run_id": payload.run_id,
-                   "sn": payload.sn, "platform": payload.platform, "execution_kind": payload.execution_kind,
-                   "stop": stop, "connected": connected, "connection_changed": connection_changed,
-                   "launch": launch, "process": process, "lane_key": lane_key,
-                   "lane_index": lane_index, "claim_state": claim_state}
-            # Process.start drops its args; named semaphores must survive child unpickling.
-            self.jobs[payload.attempt_id] = job
+            process = parent_pipe = child_pipe = None
             try:
+                ctx = multiprocessing.get_context("spawn")
+                stop = ctx.Event()
+                connected = ctx.Event()
+                connected.set()
+                connection_changed = ctx.Event()
+                launch = ctx.Event()
+                parent_pipe, child_pipe = ctx.Pipe()
+                process = ctx.Process(target=_worker, args=(str(self.store.root), asdict(payload), asdict(worker_req), child_pipe, stop, connected, connection_changed, launch), daemon=True,
+                                      name="scout-script-" + payload.attempt_id[:16])
+                job = {"task_id": payload.task_id, "attempt_id": payload.attempt_id, "run_id": payload.run_id,
+                       "sn": payload.sn, "platform": payload.platform, "execution_kind": payload.execution_kind,
+                       "stop": stop, "connected": connected, "connection_changed": connection_changed,
+                       "launch": launch, "process": process, "lane_key": lane_key,
+                       "lane_index": lane_index, "claim_state": claim_state}
+                # Process.start drops its args; named semaphores must survive child unpickling.
+                self.jobs[payload.attempt_id] = job
                 process.start()
                 child_pipe.close()
                 from mino_scout.runtime.worker_stop import WorkerTree
@@ -405,9 +462,10 @@ class ScriptRecords:
                 worker.start()
             except Exception as exc:
                 self.jobs.pop(payload.attempt_id, None)
-                parent_pipe.close()
-                child_pipe.close()
-                started = process.pid is not None
+                for endpoint in (parent_pipe, child_pipe):
+                    if endpoint is not None:
+                        endpoint.close()
+                started = process is not None and process.pid is not None
                 if started:
                     _terminate(process)
                 if lane_key and claim_state == "created":

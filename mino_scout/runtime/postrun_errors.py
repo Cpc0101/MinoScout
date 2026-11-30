@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-from mino_scout.runtime.asset_cache import AssetCache
+from mino_scout.runtime.asset_cache import AssetCache, AssetTransferError
 
 
 def save(owner, task_id, attempt_id, operation, reason):
@@ -15,5 +15,5 @@ def save(owner, task_id, attempt_id, operation, reason):
         with path.open('w') as file:
             json.dump({'task_id': task_id, 'attempt_id': attempt_id, 'operation': operation, 'reason_code': reason}, file)
         os.chmod(path, 0o600)
-    except OSError:
+    except (OSError, AssetTransferError, TypeError, ValueError):
         pass
