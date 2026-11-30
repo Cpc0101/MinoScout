@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable, Optional
 
 from mino_scout.executors.base import DeviceRef, ExecutorContext
@@ -607,18 +607,36 @@ def _execute_hooks(root: Path, script_path: str, case: "Case", *, source_files=N
 
 
 class AppRef:
-    """case.config.<KEY> 的值。只表示 config.yaml 里的一个应用，不能自己构造。"""
+    """case.config.<KEY> 的值。只表示 config.yaml 里的一个应用，不能自己构造。
 
-    __slots__ = ("key", "app_id", "platform", "package", "url", "otp_code")
+    fixtures 是环境差异的唯一落点（商品 id、场景 id、运营配置 id 等）。
+    脚本跨环境复用同一份源码，只允许从这里取环境相关数据；缺失即报错，
+    不允许回退到别的环境的硬编码值。
+    """
+
+    __slots__ = ("key", "app_id", "platform", "package", "url", "otp_code", "fixtures")
 
     def __init__(self, key: str, platform: str, package: str, url: str, app_id: str = "",
-                 otp_code: str = ""):
+                 otp_code: str = "", fixtures: dict | None = None):
         self.key = key
         self.app_id = app_id
         self.platform = platform
         self.package = package
         self.url = url
         self.otp_code = otp_code
+        self.fixtures = MappingProxyType(dict(fixtures or {}))
+
+    def fixture(self, name: str):
+        """按名字取环境 fixture；没有就中止，不猜。"""
+        key = str(name)
+        try:
+            return self.fixtures[key]
+        except KeyError:
+            raise ScriptAbort(
+                f"config.yaml 的 {self.key}.fixtures 缺少 {key}：环境相关数据必须显式配置，"
+                f"脚本不会回退到其他环境的值",
+                reason_code="fixture_missing",
+            ) from None
 
 
 def _otp_code_of(row: dict) -> str:
@@ -627,6 +645,56 @@ def _otp_code_of(row: dict) -> str:
     if not isinstance(otp, dict):
         return ""
     return str(otp.get("code") or "").strip()
+
+
+def _fixtures_of(*rows: dict) -> dict:
+    """合并应用级与环境级 fixtures，环境级覆盖同名键。"""
+    merged: dict = {}
+    for row in rows:
+        fixtures = row.get("fixtures")
+        if isinstance(fixtures, dict):
+            merged.update({str(k): v for k, v in fixtures.items()})
+    return merged
+
+
+_IDENTITY_FIELDS = ("package", "bundle_id", "bundle", "url")
+
+
+def app_identity_missing(platform: str, row: dict) -> str:
+    """平台必需的应用身份字段；缺失时返回字段名，调用方必须求助而不是猜。
+
+    URL 只在 Web 上是身份；package/bundle_id 在多端上互为兼容写法。
+    """
+    plat = str(platform or "").strip().lower()
+    def has(name: str) -> bool:
+        return bool(str(row.get(name) or "").strip())
+    if plat == "web" and not has("url"):
+        return "url"
+    if plat == "android" and not (has("package") or has("bundle_id") or has("bundle")):
+        return "package"
+    if plat == "ios" and not (has("bundle_id") or has("package") or has("bundle")):
+        return "bundle_id"
+    return ""
+
+
+def resolve_app_env(row: dict, env: str) -> tuple[dict, dict]:
+    """应用级配置是默认值，envs.<env> 只在真正不同时覆盖。
+
+    返回 (merged, meta)。meta["layers"] 标出身份字段来自哪一层，
+    meta["env_block"] 表示该环境是否有独立配置块。缺 env 块不是错误：
+    包名/URL 等身份默认继承应用级；fixtures 同样继承，环境级同名键覆盖。
+    """
+    base = {k: v for k, v in row.items() if k != "envs"} if isinstance(row, dict) else {}
+    picked: dict = {}
+    envs = row.get("envs") if isinstance(row, dict) else None
+    if isinstance(envs, dict) and isinstance(envs.get(env), dict):
+        picked = envs[env]
+    merged = {**base, **picked}
+    merged["fixtures"] = _fixtures_of(base, picked)
+    layers = ["app"]
+    if any(field in picked for field in _IDENTITY_FIELDS + ("platform",)):
+        layers.append("env")
+    return merged, {"layers": layers, "env_block": bool(picked)}
 
 
 def _load_apps(root: Path) -> tuple[dict | None, str]:
@@ -645,32 +713,26 @@ def _load_apps(root: Path) -> tuple[dict | None, str]:
 
 
 class _Config:
-    """config.yaml 的 apps。行里有 envs 时按本次运行的环境取一份。"""
+    """config.yaml 的 apps。应用级身份默认继承，envs.<env> 只覆盖差异。"""
 
     def __init__(self, apps: Any, env: str, problem: str = ""):
         self._apps: dict[str, AppRef] = {}
-        self._missing_env: dict[str, str] = {}
         self._problem = problem
         if not isinstance(apps, dict):
             return
         for key, row in apps.items():
             if not isinstance(row, dict):
                 continue
-            envs = row.get("envs")
-            if isinstance(envs, dict):
-                picked = envs.get(env)
-                if not isinstance(picked, dict):
-                    self._missing_env[str(key)] = env
-                    continue
-                row = {**{k: v for k, v in row.items() if k != "envs"}, **picked}
-            package = str(row.get("package") or row.get("bundle_id") or row.get("bundle") or "")
+            merged, _meta = resolve_app_env(row, env)
+            package = str(merged.get("package") or merged.get("bundle_id") or merged.get("bundle") or "")
             self._apps[str(key)] = AppRef(
                 str(key),
-                str(row.get("platform") or ""),
+                str(merged.get("platform") or ""),
                 package,
-                str(row.get("url") or ""),
-                str(row.get("app_id") or ""),
-                _otp_code_of(row),
+                str(merged.get("url") or ""),
+                str(merged.get("app_id") or ""),
+                _otp_code_of(merged),
+                merged.get("fixtures") or {},
             )
 
     def __getattr__(self, name: str) -> AppRef:
@@ -680,8 +742,6 @@ class _Config:
             raise ScriptAbort(self._problem, reason_code="config_missing")
         ref = self._apps.get(name)
         if ref is None:
-            if name in self._missing_env:
-                raise ScriptAbort(f"config.yaml 里 {name} 没有 env={self._missing_env[name] or '(未指定)'} 的配置", reason_code="config_missing")
             raise ScriptAbort(f"config.yaml 的 apps 里没有 {name}", reason_code="config_missing")
         return ref
 
@@ -797,6 +857,16 @@ class _Nexus:
         from mino_scout.server_comm.callbacks import note
 
         return note(self._case, *messages, **fields)
+
+    def blocked(self, message: str, *, reason_code: str = "prerequisite_unavailable",
+                details: dict | None = None) -> None:
+        """前置不成立时显式中止：结果是 blocked，不是 pass，也不是 fail。"""
+        raise ScriptAbort(
+            str(message or "前置条件不成立"),
+            reason_code=str(reason_code or "prerequisite_unavailable"),
+            status="blocked",
+            details=details,
+        )
 
     def fail(self, message: str) -> None:
         from mino_scout.platform.scout.run import fail
@@ -1045,6 +1115,15 @@ class Case:
             raise ScriptAbort("case.init 只接受 case.config.<KEY>", reason_code="config_invalid")
         if ref.platform != self._platform:
             raise ScriptAbort(f"应用 {ref.key} 是 {ref.platform}，本次运行是 {self._platform}", reason_code="platform_mismatch")
+        missing = app_identity_missing(ref.platform, {"package": ref.package, "url": ref.url})
+        if missing:
+            env = self.env or "(未指定)"
+            raise ScriptAbort(
+                f"config.yaml 的应用 {ref.key}（platform={ref.platform}）在 env={env} 下没有 {missing}；"
+                f"应用级身份默认继承，只有该环境确实不同时才在 apps.{ref.key}.envs.{env} 覆盖。"
+                "请在改变配置前向用户确认这个环境的真实值，不要猜",
+                reason_code="config_missing", status="blocked",
+            )
         if self._execution_contract and ref.key == self.app_key and ref.package != self._execution_contract['target']['package']:
             raise ScriptAbort('脚本配置与冻结目标包不一致', reason_code='execution_contract_mismatch', status='blocked')
         resolution = ""

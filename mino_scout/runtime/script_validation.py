@@ -298,6 +298,8 @@ def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases
         missing = set(ids) - seen
         if missing:
             add(path, 1, "source_unmapped", "Source items have no static implementation mapping: " + ", ".join(sorted(missing)), "warning" if dynamic else "error")
+    from mino_scout.runtime.requirement_scope import validate_requirement_scope
+    findings.extend(validate_requirement_scope(root, trees))
     if require_cases and case_count == 0:
         findings.append(("tests", 0, "cases_missing", "No case scripts were found; passing static configuration checks does not mean testing is complete", "error"))
     return findings

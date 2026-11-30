@@ -152,7 +152,12 @@ def _sheet_rows(identity, spreadsheet, sheet_id, cell_range):
         table.append(values)
     while table and not any(str(cell).strip() for cell in table[-1]):
         table.pop()
-    return table
+    # The CLI knows which cells Feishu actually answered. Keeping it lets callers
+    # detect a configuration that only covers part of the sheet before execution.
+    return {"table": table,
+            "requested_range": cell_range,
+            "actual_range": str(block.get("actual_range") or block.get("range") or cell_range),
+            "row_count": len(table)}
 
 
 def _read_sheets_cli(params):
@@ -195,7 +200,10 @@ def _read_sheets_cli(params):
     snapshots = [_sheet_rows(identity, spreadsheet, sheet_id, cell_range) for _attempt in range(2)]
     if snapshots[0] != snapshots[1]:
         raise ValueError("source_sheets_changed_during_read")
-    return {"complete": True, "table": snapshots[1], "sheet_id": sheet_id, "consistency": "conservative_double_read"}
+    last = snapshots[1]
+    return {"complete": True, "table": last["table"], "sheet_id": sheet_id,
+            "requested_range": last["requested_range"], "actual_range": last["actual_range"],
+            "row_count": last["row_count"], "consistency": "conservative_double_read"}
 
 
 def _wiki_spreadsheet(access_token, wiki_token):
@@ -280,7 +288,10 @@ def read_sheets(node_id, params):
         snapshots.append(value_range["values"])
     if snapshots[0] != snapshots[1]:
         raise ValueError("source_sheets_changed_during_read")
-    return {"complete": True, "table": snapshots[1], "sheet_id": sheet_id, "consistency": "conservative_double_read"}
+    return {"complete": True, "table": snapshots[1], "sheet_id": sheet_id,
+            "requested_range": cell_range,
+            "actual_range": str(value_range.get("range") or cell_range),
+            "row_count": len(snapshots[1]), "consistency": "conservative_double_read"}
 
 
 def dispatch(core, request):

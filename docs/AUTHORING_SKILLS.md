@@ -42,7 +42,7 @@ CLAUDE.md 边界：Scout 不碰数据库、不调 Nexus 内部、不读能力目
 
 | 路径 | 放什么 |
 |---|---|
-| `config.yaml` | 被测应用清单：key、平台、各环境的包名 / bundle id / URL |
+| `config.yaml` | 被测应用清单：key、平台；应用身份（package / bundle id / URL）为 app 级默认，`envs.<env>` 只覆盖真实差异 |
 | `pages/<APP_KEY>/<page>.yaml` | 页面、锚点、控件、各渠道 locator；一个应用一个目录 |
 | `tests/<需求ID>/<case_id>.py` | 用例 `run(case)` |
 | `flows/` | 业务流程，函数接收 `app`，可复用 |
@@ -57,16 +57,21 @@ CLAUDE.md 边界：Scout 不碰数据库、不调 Nexus 内部、不读能力目
 apps:
   camera:
     platform: android
+    package: com.example.a          # 默认身份，所有环境继承
+    fixtures:
+      locale: zh-CN                # app 级默认值
     envs:
       test:
-        package: com.example.a.test
-      prod: {package: com.example.a}
+        package: com.example.a.test # 只有该环境确实不同才覆盖
+        fixtures: {locale: en}
   camera_ios:
     platform: ios
     bundle_id: com.example.a
 ```
 
-脚本仓认 **key**（`camera`），不要求也不依赖 `app_id` / `project_id`。环境名与 Nexus 项目环境一致。Scout 在拉下来的仓库根读它；`device_hint["env"]` 决定取哪份 `envs`，`device_hint["app_key"]`（由 Nexus 按清单回填）对应当前应用 key；`app_id` 仍可能下发，仅作兼容。缺文件、缺应用或缺环境 → `config_missing`。账号由 Nexus 号池经 `case.nexus.account()` 租用；登录方式、验证码策略、Gmail 收件箱和手机号/Gmail 别名序号放在 Nexus 项目环境配置中，不写脚本仓。号池无匹配账号时 Nexus 自动新增；取码见 `case.scout.otp`。`otp.code` 仅为旧仓库兼容。
+缺 `envs.<env>` 块不是错误：身份和 fixtures 直接继承 app 级。只有环境真实不同时才写覆盖字段。
+
+脚本仓认 **key**（`camera`），不要求也不依赖 `app_id` / `project_id`。环境名与 Nexus 项目环境一致。Scout 在拉下来的仓库根读它；`device_hint["env"]` 选中 `envs.<env>` 覆盖层，再与 app 级合并，`device_hint["app_key"]`（由 Nexus 按清单回填）对应当前应用 key；`app_id` 仍可能下发，仅作兼容。缺文件、缺应用，或平台必需身份（web 的 url、android 的 package、ios 的 bundle_id）缺失 → `config_missing`；缺 `envs.<env>` 块本身会继承 app 级，不是错误。账号由 Nexus 号池经 `case.nexus.account()` 租用；登录方式、验证码策略、Gmail 收件箱和手机号/Gmail 别名序号放在 Nexus 项目环境配置中，不写脚本仓。号池无匹配账号时 Nexus 自动新增；取码见 `case.scout.otp`。`otp.code` 仅为旧仓库兼容。
 
 ---
 
@@ -116,12 +121,43 @@ Scout 对 `do("标题")` 回调传 `title`（传整数时仍传 `number`）。Ne
 
 ---
 
+## 4.1 跨环境复用预检：`mino-scout reuse-plan`
+
+一套脚本跑所有环境，环境差异只在 `config.yaml`。换环境前先跑复用预检，它在租设备、下发 `script.run` 之前就返回 blocker，不会再出现挂机两小时后才发现跑的和测试环境差一大截。
+
+```
+mino-scout reuse-plan --env pre --requirement <REQ> --source-receipt <read.json> [--scope smoke --select C1,C2]
+```
+
+它只读 `config.yaml`、回执 JSON 和 AST，不读飞书、不碰设备。返回 `ok` / `blockers` / `questions` / `next_action`（`provide_source` / `ask_user` / `fix_config` / `fix_script` / `run`）。
+
+检查项：
+
+| code | 含义 |
+|---|---|
+| `source_scope_unverified` | 没给 `--source-receipt`；脚本条数和表格行数不能证明范围。`next_action=provide_source`，不算通过 |
+| `source_cases_unimplemented` | 权威全集（回执 `units`）里有用例没有脚本；`45 of 80` 会直接列出缺的 35 条，full 范围不放行 |
+| `source_cases_not_in_source` | 脚本声明的 `case_id` 不在权威全集里 |
+| `source_range_too_small` | `CASE_SOURCE.range` 的行数装不下权威全集，应放宽 range 而不是缩范围 |
+| `source_selection_required` / `_outside_source` / `_unimplemented` | smoke 必须显式 `--select`；选中项必须在全集里且有脚本，不能拿 31 条当 80 条 |
+| `source_receipt_requirement_mismatch` / `_sheet_mismatch` | 回执不是这个需求 / 这张表 |
+| `identity_missing` | 平台必需身份（web `url`、android `package`、ios `bundle_id`）缺失；`ask_user` + 精确的 `apps.<key>.envs.<env>.<field>` |
+| `fixture_missing` | 目标环境解析不到某个 fixture，含经 `flows/` helper 间接取的值；`ask_user` + `apps.<key>.envs.<env>.fixtures.<name>`，并列出用到它的脚本 |
+| `fixture_dynamic` | fixture 名静态不可确定，必须改成字面量或登记 |
+| `requirement_env_fork` / `env_branch` | 脚本被复制到别目录或按环境名分支，违规 |
+
+**唯一用例源**：权威范围和哈希只认 `case_source_read` 回执（`read_id` / `content_hash` / `units`）。`CASE_SOURCE.content_sha256` 是飞书原始表哈希，跟 Nexus 的 digest 不是同一个域，`reuse-plan` 不会拿它冒充权威哈希。没有回执就给 `provide_source`，让 agent 去读原文，而不是拿现状当全集。
+
+**身份继承**：应用身份和 fixtures 默认取 app 级；`envs.<env>` 只写真实差异。缺 `envs.<env>` 块本身不是错误，直接继承。缺的账号、权限、fixture 值由 blocker 转成 `ask_user` 的中文问题 —— 不猜、不回落到其它环境、不静默用 test 的值。
+
+---
+
 ## 5. 执行
 
 1. agent push 后 `case_run(case_id, sn, revision=<sha>)`（`revision` 可省，省略取分支最新）；
 2. Nexus 准入（设备、账号、租约）后，向设备所在 Scout 下发 `script.run`：`repo_url`（去内嵌凭据）、`branch`、`revision`、`script_path`（可空）、设备 `sn`，`device_hint` 带 `env`、`app_id` 和设备标识；
 3. Scout 用本机 git 拉取（缓存 bare 仓库 + `git archive` 出干净副本），在 `tests/**/<case_id>.py` 里找脚本，读 `config.yaml`，执行，并写一条 `checkout` 证据记录实际提交；
-4. 取不到：`repo_unavailable`（检查本机 git 凭据）、`revision_missing`（确认已 push，不回退分支最新）、`script_missing` / `script_ambiguous`、`config_missing`。
+4. 取不到：`repo_unavailable`（检查本机 git 凭据）、`revision_missing`（确认已 push，不回退分支最新）、`script_missing` / `script_ambiguous`、`config_missing`（缺文件/应用/平台必需身份；缺 env 块会继承，不报错）。
 
 任务级状态不新增值：`declined` / `skipped` 聚合为 `fail`，`cases[].status` 保留这两个值。Nexus 不保存 Git 令牌。
 

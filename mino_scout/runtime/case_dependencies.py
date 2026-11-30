@@ -59,6 +59,43 @@ def dependency_snapshot(files, script_path):
     return {name: files[name] for name in sorted(selected)}, hashes, digest
 
 
+def _requirement_of(script_path):
+    parts = PurePosixPath(script_path).parts
+    return parts[1] if len(parts) >= 3 and parts[0] == 'tests' else ''
+
+
+def _requirement_findings(files, requirement):
+    """Check the whole requirement, not just the dispatched script's dependencies.
+
+    Admission runs before any device action. A single script can be correct while
+    its sibling scripts read another sheet, another full-table hash, or fork the
+    same requirement into an environment-specific directory. Those failures are
+    only visible across the requirement's files.
+    """
+    import ast
+    import tempfile
+    from dataclasses import asdict
+    from pathlib import Path
+    from mino_scout.runtime.requirement_scope import validate_requirement_scope
+    prefix = f'tests/{requirement}/'
+    sources = {name: data for name, data in files.items()
+               if name.startswith(prefix) and name.endswith('.py') and not name.endswith('/__init__.py')}
+    if not sources:
+        return []
+    with tempfile.TemporaryDirectory(prefix='mino-requirement-') as folder:
+        snapshot = Path(folder)
+        trees = {}
+        for name, data in sources.items():
+            target = snapshot / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            try:
+                trees[target] = ast.parse(data.decode('utf-8'), filename=name)
+            except (SyntaxError, UnicodeError):
+                continue
+        return [asdict(h) for h in validate_requirement_scope(snapshot, trees, requirement=requirement)]
+
+
 def admission_check(root, script_path, *, files=None):
     import tempfile
     from dataclasses import asdict
@@ -75,5 +112,14 @@ def admission_check(root, script_path, *, files=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         findings = [asdict(h) for h in check_repo(snapshot, require_cases=True)]
+    requirement = _requirement_of(script_path)
+    if requirement:
+        seen = {(h['path'], h['line'], h['code'], h['text'], h['severity']) for h in findings}
+        for finding in _requirement_findings(files, requirement):
+            key = (finding['path'], finding['line'], finding['code'], finding['text'], finding['severity'])
+            if key not in seen:
+                seen.add(key)
+                findings.append(finding)
     return {'checker': 'scout_static.v1', 'scope_hash': digest, 'file_hashes': hashes,
+            'requirement': requirement,
             'passed': not any(h['severity'] != 'info' for h in findings), 'findings': findings[:100]}

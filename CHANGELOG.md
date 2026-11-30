@@ -1,3 +1,12 @@
+## 0.1.182 · 2026-11-30
+
+- 唯一用例源：`case_source_read` 回执是唯一权威全集，`reuse-plan` 比对回执 `units` 与脚本实现，45/80 直接列出缺的 35 条；smoke 只能缩小本次运行，不能缩小全集。
+- 跨环境复用预检：新增 `mino-scout reuse-plan --env <env> --requirement <REQ> --source-receipt <json>`，在租设备、下发 `script.run` 之前返回 identity / fixture / 未实现 / 环境分叉 blocker，`next_action` 明确 `provide_source` / `ask_user` / `fix_config` / `fix_script` / `run`。
+- 身份继承：`config.yaml` 应用级 package / bundle id / URL 为默认值，`envs.<env>` 只覆盖真实差异；缺 env 块不再报错。平台必需身份缺失时 `blocked` 并指向具体字段，不猜。
+- 环境差异只放 `fixtures`：`config.fixture(name)` 缺失即 `fixture_missing` 中止，不回落到其它环境；`reuse-plan` 可追踪经 `flows/` helper 间接取用的 fixture，并输出精确到 `apps.<key>.envs.<env>.fixtures.<name>` 的问题。
+- 原文范围校验：`CASE_SOURCE` 记录全表 `content_sha256`、实际 range 与行数，range 截断或原表变更报 `source_content_changed`；支持显式 `spreadsheet_token` 固定被读取的表。
+- 静态检查新增 `requirement_env_fork`、`case_duplicate_implementation`、`env_branch`、`source_identity_diverged` 等，跨环境复制脚本或按环境分支会被拒绝。
+
 ## 0.1.181 · 2026-11-29
 
 - 修复验证码进度心跳的时间边界：心跳按上次发布时刻排程，不再因 1.0s 最小间隔被丢弃并把首条进度推迟到 2s 后；macOS 打包自检改为等待心跳落盘而不是固定睡眠。
