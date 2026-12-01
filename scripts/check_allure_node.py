@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def serve(root, node, renderer):
     os.environ['MINO_SCOUT_DEV_HOME'] = str(root / 'config')
+    from environment_fixture import authenticate
+    authenticate('report-owner')
     from mino_scout.runtime.records import RecordStore, Recorder
     from mino_scout.runtime.allure_reports import AllureReports, _json, _sha
     from mino_scout.runtime.testing_settings import TestingSettings
@@ -85,6 +87,7 @@ def serve(root, node, renderer):
     else: raise AssertionError('legacy source without unit was fabricated')
     manager = ScriptRecords.__new__(ScriptRecords)
     manager.store, manager.owner = store, 'report-owner'
+    manager.origin = 'http://127.0.0.1:50101'
     print(json.dumps({'ready': True, 'summary': summary, 'metadata': store.metadata(payload.task_id, payload.attempt_id),
         'legacy_preserved': True, 'legacy_without_identity_rejected': True}), flush=True)
     try:

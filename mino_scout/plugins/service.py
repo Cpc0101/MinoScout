@@ -107,7 +107,16 @@ def handle_plugin_cap(core: Any, req: P.Execute, cap: str) -> EventResult:
             from mino_scout.plugins.state import _item
             if _item("cli", cap.rsplit(".", 1)[-1]).get("import_blocked"):
                 raise ValueError("导入配置已停用，请先安装插件并在配置页启用")
-        if cap in ("plugin.cli.feishu", "plugin.cli.meego") and (req.params or {}).get('action') == 'command':
+        if cap == 'plugin.mcp.figma':
+            from mino_scout.plugins.figma import read as figma_read
+            action = params.pop('action', 'read')
+            if action not in {'read', 'document_snapshot'}:
+                raise ValueError('figma_read_operation_invalid')
+            data = figma_read(core.node_id, params, full_snapshot=action == 'document_snapshot')
+        elif cap in ("plugin.cli.feishu", "plugin.cli.meego") and (req.params or {}).get('action') == 'capabilities':
+            from mino_scout.plugins.cli_knowledge import capabilities
+            data = capabilities(core.node_id, cap.rsplit('.', 1)[-1], params)
+        elif cap in ("plugin.cli.feishu", "plugin.cli.meego") and (req.params or {}).get('action') == 'command':
             from mino_scout.plugins.cli_bridge import call
             data = call(core.node_id, cap.rsplit('.', 1)[-1], dict(req.params or {}))
         elif cap == "plugin.cli.feishu":

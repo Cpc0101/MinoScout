@@ -29,7 +29,7 @@ def failure_receipt():
         (root / 'config.yaml').write_text(f'apps:\n  fixture:\n    platform: {platform}\n')
         store = RecordStore(Path(tmp) / 'records')
         core = SimpleNamespace(node_id='fixture', binding_guard=SimpleNamespace(process_generation='fixture'))
-        manager = records.ScriptRecords(core, store, 'fixture', 'fixture')
+        manager = records.ScriptRecords(core, store, 'fixture', 'fixture', origin='http://127.0.0.1:50101')
         payload = P.ScriptRun(run_id='failure', task_id='failure', session_id='failure', attempt_id='failure',
             case_id='fixture', sn='fixture', platform=platform, repo_url='', owner_user_id='fixture',
             execution_kind='debug', workspace=str(root))

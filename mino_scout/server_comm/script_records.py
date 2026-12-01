@@ -17,6 +17,7 @@ from pathlib import Path
 
 from mino_scout.runtime.records import RecordStore, Recorder, identifier, scrub
 from mino_scout.server_comm import protocol as P
+from mino_scout.runtime.storage_scope import manager_scope, binding
 
 
 _WEB_LANE_WAIT_DEFAULT = 30.0
@@ -37,7 +38,10 @@ def bind(core, owner: str, origin: str):
     owner = str(owner or "").strip()
     if not owner:
         raise PermissionError("record_owner_mismatch")
-    profile = hashlib.sha256(json.dumps([origin, owner]).encode()).hexdigest()
+    from mino_scout.config import nexus_origin
+    origin = nexus_origin(origin)
+    from mino_scout.config import nexus_ws_url
+    profile = hashlib.sha256(json.dumps([nexus_ws_url(origin), owner]).encode()).hexdigest()
     old = getattr(core, "_script_records", None)
     if old and old.profile == profile:
         return old
@@ -45,7 +49,7 @@ def bind(core, owner: str, origin: str):
         old.close()
     from mino_scout.config import config_dir
     manager = ScriptRecords(core, RecordStore(config_dir() / "accounts" / profile / "workspaces" / "execution",
-        legacy_root=config_dir() / "accounts" / profile / "records"), owner, profile)
+        legacy_root=config_dir() / "accounts" / profile / "records"), owner, profile, origin=origin)
     core._script_records = manager
     return manager
 
@@ -102,8 +106,10 @@ def run_legacy(core, req):
 
 
 class ScriptRecords:
-    def __init__(self, core, store, owner, profile):
+    def __init__(self, core, store, owner, profile, *, origin=None):
         self.core, self.store, self.owner, self.profile = core, store, owner, profile
+        from mino_scout.runtime.storage_scope import authenticated
+        self.origin = origin or authenticated(owner)[0]
         self.lock = threading.RLock()
         self.jobs: dict[str, dict] = {}
         self._admitting: dict[str, str] = {}
@@ -113,6 +119,7 @@ class ScriptRecords:
         self._postrun_worker = threading.Thread(target=self._postrun_loop, daemon=True, name="scout-defect-outbox")
         self._postrun_worker.start()
 
+    @manager_scope
     def _postrun_loop(self):
         from mino_scout.runtime.defect_writeback import DefectOutbox, recover_outbox
         from mino_scout.runtime.testing_settings import TestingSettings
@@ -131,6 +138,8 @@ class ScriptRecords:
     def _coordinate_defect(self, job, value, profile, *, op, issue):
         from mino_scout.runtime.defect_writeback import PublicationError, creation_destination
         from mino_scout.server_comm.nexus_link import validate_reply
+        if getattr(self, 'closed', False) or getattr(self.core, '_control_origin', self.origin) != self.origin:
+            raise PublicationError('defect_coordination_origin_changed', retry_after=20)
         call = getattr(self.core, 'nexus_call', None)
         if not callable(call):
             raise PublicationError('defect_coordination_unavailable', retry_after=20)
@@ -173,6 +182,7 @@ class ScriptRecords:
             raise PermissionError("record_owner_mismatch")
         return task_id, attempt_id
 
+    @manager_scope
     def read(self, capability, params):
         self._owner(params.get("owner_user_id"))
         if capability in {"testing.settings", "testing.configure"}:
@@ -362,6 +372,7 @@ class ScriptRecords:
             return claim_state, None, summary
         return claim_state, lane_index, None
 
+    @manager_scope
     def submit(self, req):
         from mino_scout.server_comm.script_dispatch import _payload
         payload = _payload(req)
@@ -452,7 +463,7 @@ class ScriptRecords:
                 connection_changed = ctx.Event()
                 launch = ctx.Event()
                 parent_pipe, child_pipe = ctx.Pipe()
-                process = ctx.Process(target=_worker, args=(str(self.store.root), asdict(payload), asdict(worker_req), child_pipe, stop, connected, connection_changed, launch), daemon=True,
+                process = ctx.Process(target=_worker, args=(str(self.store.root), asdict(payload), asdict(worker_req), child_pipe, stop, connected, connection_changed, launch, self.origin), daemon=True,
                                       name="scout-script-" + payload.attempt_id[:16])
                 job = {"task_id": payload.task_id, "attempt_id": payload.attempt_id, "run_id": payload.run_id,
                        "sn": payload.sn, "platform": payload.platform, "execution_kind": payload.execution_kind,
@@ -489,6 +500,7 @@ class ScriptRecords:
                     "resource_isolated": bool(started)})
         return summary
 
+    @manager_scope
     def _monitor(self, job, pipe, timeout):
         process = job["process"]
         debugging = job.get("execution_kind") == "debug"
@@ -691,7 +703,12 @@ def _terminate(process):
         return WorkerTree(process.pid).terminate(process)
 
 
-def _worker(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed, launch):
+def _worker(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed, launch, origin):
+    with binding(origin, payload_raw["owner_user_id"]):
+        return _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed, launch)
+
+
+def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed, launch):
     """Spawn entry point: module-level for frozen Windows/macOS launchers."""
     if not launch.wait(15):
         pipe.close()

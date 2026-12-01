@@ -42,6 +42,14 @@ def main():
         (req / 'local.py').write_text((req / 'A.py').read_text())
         pinned = subprocess.run([*result.args, '--pin-revision'], text=True, capture_output=True)
         assert pinned.returncode == 0 and json.loads(pinned.stdout)['script_revision'] == git('rev-parse', 'HEAD'), pinned
+        batch_args = ['batch' if arg == 'environment' else arg for arg in result.args]
+        unpinned = subprocess.run(batch_args, text=True, capture_output=True)
+        assert unpinned.returncode == 2 and 'reuse_plan_batch_requires_pinned_revision' in unpinned.stderr, unpinned
+        batch = subprocess.run([*batch_args, '--pin-revision'], text=True, capture_output=True)
+        assert batch.returncode == 0, batch.stderr + batch.stdout
+        batch_plan = json.loads(batch.stdout)
+        assert batch_plan['scope'] == 'batch' and batch_plan['script_revision'] == git('rev-parse', 'HEAD')
+        assert list(batch_plan['cases']) == ['A'] and batch_plan['source']['expected_units'] == ['A', 'B']
         (req / 'A.py').write_text('changed')
         dirty = subprocess.run([*result.args, '--pin-revision'], text=True, capture_output=True)
         assert dirty.returncode == 2 and 'reuse_plan_requires_clean_git_root' in dirty.stderr, dirty

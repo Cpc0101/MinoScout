@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import ipaddress
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,6 @@ def development() -> bool:
 
 
 LAN_HOST = "mino.local"
-DEFAULT_NEXUS_HTTP = f"http://{LAN_HOST}:50104"
-DEFAULT_NEXUS_WS = f"ws://{LAN_HOST}:50104/node"
 SCOUT_ID_LEN = 16
 
 
@@ -90,10 +89,14 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
 
 
 def set_nexus_url(url: str, path: Path | None = None) -> Path:
-    if development():
-        resolve_runtime(nexus=url, config={})
+    ws, _ = resolve_runtime(nexus=url, config={})
     cfg = load_config(path)
-    cfg["nexus_url"] = str(url or "").strip()
+    previous = nexus_ws_url(str(cfg.get("nexus_url") or ""))
+    if previous != ws:
+        for key in ("token", "token_nexus_url", "pending_install_token", "pending_nexus_url",
+                    "authenticated_owner_user_id", "authenticated_nexus_origin", "scout_id"):
+            cfg.pop(key, None)
+    cfg["nexus_url"] = nexus_origin(ws)
     return save_config(cfg, path)
 
 
@@ -187,46 +190,80 @@ def resolve_scout_id(*, override: str = "", persist: bool = True) -> str:
     return generated
 
 
-def nexus_ws_url(raw: str) -> str:
-    """Turn an HTTP origin or WS URL into the Nexus node endpoint."""
+def nexus_origin(raw: str) -> str:
+    """Canonical control-plane identity, independent of HTTP/WebSocket spelling."""
     value = str(raw or "").strip()
-    if not value:
-        return ""
-    value = value.rstrip("/")
-    if value.endswith("/node"):
-        root = value[: -len("/node")].rstrip("/")
-        suffix = "/node"
-    else:
-        root, suffix = value, "/node"
+    if not value or len(value) > 500 or any(c.isspace() or ord(c) < 32 for c in value):
+        raise ValueError("nexus_url_required_or_invalid")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        raise ValueError("nexus_url_invalid") from None
+    scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme, parsed.scheme)
+    if (scheme not in {"http", "https"} or not host or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.path not in {"", "/", "/node"}):
+        raise ValueError("nexus_url_invalid")
+    if scheme == "https" and port in {443, 8443} or scheme == "http" and port == 80:
+        port = None
+    if host in {"127.0.0.1", "localhost", "::1"} and port == 50101:
+        host = "127.0.0.1"
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    return f"{scheme}://{authority}"
 
-    if root.startswith("wss://") or root.startswith("ws://"):
-        return f"{root}{suffix}"
-    if root.startswith("https://"):
-        return f"wss://{root[len('https://'):]}{suffix}"
-    if root.startswith("http://"):
-        return f"ws://{root[len('http://'):]}{suffix}"
-    return f"ws://{root}{suffix}"
+
+def nexus_ws_url(raw: str) -> str:
+    if not str(raw or "").strip():
+        return ""
+    return nexus_origin(raw).replace("https://", "wss://").replace("http://", "ws://") + "/node"
 
 
 def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] | None = None) -> tuple[str, str]:
-    """Return `(ws_url, token)` with CLI flags winning over the config file."""
+    """Explicit destinations; persisted credentials cannot follow an origin override."""
     cfg = config if config is not None else load_config()
-    flag_nexus = str(nexus or "").strip()
-    flag_token = str(token or "").strip()
-    if flag_nexus:
-        ws = nexus_ws_url(flag_nexus)
-    else:
-        ws = nexus_ws_url(str(cfg.get("pending_nexus_url") or cfg.get("nexus_url") or ""))
-    if not ws:
-        ws = "ws://127.0.0.1:50101/node" if development() else DEFAULT_NEXUS_WS
+    pending = str(cfg.get("pending_nexus_url") or "").strip()
+    configured = pending or str(cfg.get("nexus_url") or "").strip()
+    destination = str(nexus or "").strip() or configured
+    if not destination:
+        if not development():
+            raise ValueError("nexus_url_required: 请通过云端安装请求绑定 Scout")
+        destination = "http://127.0.0.1:50101"
+    origin = nexus_origin(destination)
+    target = urlsplit(origin)
     if development():
-        target = urlsplit(ws)
-        if target.scheme not in {"ws", "wss"} or target.hostname not in {"127.0.0.1", "localhost", "::1"} or target.port != 50101:
+        if target.hostname != "127.0.0.1" or target.port != 50101:
             raise ValueError("开发 Scout 只能连接本机 Nexus :50101；请检查开发配置")
-    elif urlsplit(ws).port == 50101:
-        raise ValueError("正式 Scout 不能连接开发 Nexus :50101；请启动独立开发 Scout")
-    tok = flag_token or str(cfg.get("pending_install_token") or cfg.get("token") or "").strip()
-    return ws, tok
+    else:
+        if target.scheme != "https" or target.port is not None:
+            raise ValueError("正式 Scout 必须使用无开发端口的 HTTPS Nexus 入口")
+        host = target.hostname or ""
+        if host in {"localhost", "mino.local"} or host.endswith((".localhost", ".local")):
+            raise ValueError("正式 Scout 不能连接本机或内网发现入口")
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if "." not in host:
+                raise ValueError("正式 Scout 需要公网 Nexus 域名") from None
+        else:
+            if not address.is_global:
+                raise ValueError("正式 Scout 不能连接本机或私网 Nexus")
+    tok = str(token or "").strip()
+    if not tok:
+        pending_token = str(cfg.get("pending_install_token") or "").strip()
+        if pending_token:
+            if not pending or nexus_origin(pending) != origin:
+                raise ValueError("install_token_origin_mismatch")
+            tok = pending_token
+        else:
+            tok = str(cfg.get("token") or "").strip()
+            saved_origin = str(cfg.get("token_nexus_url") or cfg.get("nexus_url") or "").strip()
+            if tok and (not saved_origin or nexus_origin(saved_origin) != origin):
+                raise ValueError("node_token_origin_mismatch: 换服务必须重新绑定")
+    return nexus_ws_url(origin), tok
 
 
 def configure_proxy_bypass() -> None:

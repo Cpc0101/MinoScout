@@ -21,7 +21,7 @@ def main():
         return P.Result(run_id=request.run_id, step_idx=request.step_idx, status=P.EventStatus.PASS,
             data={'contract':'defect_creation.v1','claim_id':'a'*64,'can_create':not bool(issue),
                   'issue':issue,'state':'published' if issue else 'claimed'})
-    manager=ScriptRecords(SimpleNamespace(nexus_call=coordinate),RecordStore(Path(args.records)),args.owner,'isolated-daemon-verification')
+    manager=ScriptRecords(SimpleNamespace(nexus_call=coordinate),RecordStore(Path(args.records)),args.owner,'isolated-daemon-verification', origin='http://127.0.0.1:50101')
     try:
         deadline=time.monotonic()+15
         while time.monotonic()<deadline:

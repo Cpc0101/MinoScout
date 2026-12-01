@@ -23,6 +23,8 @@ def run():
     with tempfile.TemporaryDirectory(prefix='mino-defects-') as temp:
         root = Path(temp)
         os.environ['MINO_SCOUT_DEV_HOME'] = str(root / 'config')
+        from environment_fixture import authenticate
+        authenticate('owner')
         state = {provider: {'creates': 0, 'comments': [], 'attachments': [], 'fingerprint': '', 'fault': ''} for provider in ('jira', 'meego')}
         requests = []
         class Handler(http.server.BaseHTTPRequestHandler):

@@ -168,7 +168,7 @@ def cmd_configure(argv: list[str]) -> int:
         print(json.dumps({"ok": True, "source_root": str(root)}, ensure_ascii=False))
         return 0
     if not argv or argv[0] != "nexus-url":
-        print("用法: mino-scout configure nexus-url <http://host:port>", file=sys.stderr)
+        print("用法: mino-scout configure nexus-url <https://nexus-public-host>（开发入口仅用 http://127.0.0.1:50101）", file=sys.stderr)
         return 2
     if len(argv) < 2 or not str(argv[1]).strip():
         print("缺少 Nexus 地址", file=sys.stderr)

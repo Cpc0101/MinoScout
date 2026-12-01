@@ -133,6 +133,8 @@ def main():
         git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Disposable API fixture')
         revision = git('rev-parse', 'HEAD')
         owner = 'apifixtureowner'
+        from environment_fixture import authenticate
+        authenticate(owner)
         TestingSettings(owner).update({'api_profiles': {'service': {'base_url': url, 'auth': {'type': 'bearer', 'token': token}}}})
         if web:
             from mino_scout.executors.playwright_executor import PlaywrightExecutor

@@ -50,7 +50,7 @@ def main():
         profile={'provider':'jira','base_url':f'http://127.0.0.1:{server.server_port}','project_key':'X','enabled':True,'username':'fixture','token':'fixture-token','issue_type':'Bug'}
         assert creation_destination(profile)==creation_destination({**profile,'attachment_field':'other','template_id':123,'username':'different','token':'different'})
         def publisher(node):
-            manager=ScriptRecords.__new__(ScriptRecords)
+            manager=ScriptRecords.__new__(ScriptRecords); manager.origin='http://127.0.0.1:50101'
             def call(request,timeout):
                 if '--bridge' in sys.argv:
                     with bridge_lock:
@@ -67,6 +67,7 @@ def main():
                         'can_create':not claim['issue'] and claim['node']==node and claim['job']==params['job_id']}
                 return P.Result(run_id=request.run_id,step_idx=request.step_idx,status=P.EventStatus.PASS,data=result)
             manager.core=SimpleNamespace(nexus_call=call)
+            manager.origin='http://127.0.0.1:50101'
             return manager._coordinate_defect
         def create_box(node,fingerprint):
             box=DefectOutbox('owner',root=root/(node+fingerprint[:2]))
@@ -103,7 +104,7 @@ def main():
             assert state['creates']==2 and all(box.list('task')[0]['state']=='synced' for box in [a,b])
             # Production callback rejects missing acknowledgement before any provider create.
             c=create_box('nodec','c'*64)
-            manager=ScriptRecords.__new__(ScriptRecords);manager.core=SimpleNamespace(nexus_call=lambda *_:None)
+            manager=ScriptRecords.__new__(ScriptRecords); manager.origin='http://127.0.0.1:50101';manager.core=SimpleNamespace(nexus_call=lambda *_:None)
             c.flush({'jira':profile},coordinate=manager._coordinate_defect)
             assert c.list('task')[0]['reason']=='defect_coordination_unavailable' and state['creates']==2
             print(json.dumps({'ok':True,'created_issues':2,'checks':['concurrent_scout_roots','real_jira_http','lagging_search_index',

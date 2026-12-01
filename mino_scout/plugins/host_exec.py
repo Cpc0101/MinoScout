@@ -38,14 +38,14 @@ def _base_env() -> dict[str, str]:
     return {k: os.environ[k] for k in keep if os.environ.get(k)}
 
 
-def redact(text: str, secrets: list[str]) -> str:
+def redact(text: str, secrets: list[str], limit: int = _MAX_OUTPUT) -> str:
     out = str(text or "")
     for secret in secrets:
         token = str(secret or "")
         if len(token) >= 4:
             out = out.replace(token, "***")
-    if len(out) > _MAX_OUTPUT:
-        out = out[:_MAX_OUTPUT] + "\n…截断"
+    if len(out.encode('utf-8')) > limit:
+        out = out.encode('utf-8')[:limit].decode('utf-8', 'ignore') + "\n…截断"
     return out
 
 
@@ -73,7 +73,10 @@ def run_entry(
     kind: str,
     plugin_id: str,
     extra_env: dict[str, str] | None = None,
+    output_limit: int = _MAX_OUTPUT,
 ) -> dict[str, Any]:
+    if type(output_limit) is not int or not 1024 <= output_limit <= 200000:
+        raise HostExecError('output_limit_invalid')
     entry = _safe_entry(plugin_root, entry_name)
     if os.name != "nt":
         mode = entry.stat().st_mode
@@ -119,8 +122,10 @@ def run_entry(
     SLog.i(TAG, f"done {kind}/{plugin_id} {entry.name} code={proc.returncode} {elapsed}ms")
     return {
         "code": int(proc.returncode or 0),
-        "stdout": redact(out.decode("utf-8", "replace"), secrets),
-        "stderr": redact(err.decode("utf-8", "replace"), secrets),
+        "stdout": redact(out.decode("utf-8", "replace"), secrets, output_limit),
+        "stderr": redact(err.decode("utf-8", "replace"), secrets, output_limit),
+        'stdout_truncated': len(out) > output_limit,
+        'stderr_truncated': len(err) > output_limit,
         "elapsed_ms": elapsed,
     }
 

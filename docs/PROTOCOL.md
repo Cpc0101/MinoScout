@@ -16,8 +16,8 @@
 |---|---|
 | 传输 | WebSocket，文本帧，UTF-8 JSON，一帧一条消息 |
 | 方向 | **Scout 主动 dial Nexus**。Scout 永不监听对外端口 |
-| 端点 | `ws(s)://<nexus-host>:<port>/node` |
-| 单机默认 | `ws://mino.local:50104/node`（开发 `:50101`） |
+| 端点 | 正式 `wss://<nexus-public-host>/node`，由明确配置的公网 HTTPS origin 派生 |
+| 环境 | 正式无本机服务默认值；开发仅 `ws://127.0.0.1:50101/node`，配置、凭据与数据目录独立 |
 | 鉴权 | 首帧 `REGISTER` 携带 `token`（配对时由 Nexus 下发）。Nexus 校验失败即关闭连接，close code `1008` |
 | 重连 | Scout 侧指数退避（1s → 2s → 4s → … 上限 30s），无限重试 |
 | 心跳 | Scout 每 15s 发 `HEARTBEAT`；Nexus 45s 未收到视为节点掉线 |
@@ -1400,7 +1400,7 @@ actor、browser context 和 page/tab 在一条用例内隔离，不得跨用例�
 | `asset.complete` | asset_id/version | 已登记引用 |
 | `asset.download` | asset_id/version | ready 引用；Scout 再按 SHA-256 打开本机库 |
 
-Nexus 从仍有效的 admission 推导项目与执行身份，并把执行节点写入 `source.node_id`。客户端不能跨项目获取。响应不含传输 URL。三种位置分开：生成任务的文件在 `execution/<task_id>/attempts/<attempt>/output/`，`publish` 才复制到 `~/.mino/scout/assets/<账号>/library/<sha256>`；用例执行时 `fetch` 再复制到本次 `output/.assets/<asset_id>/v<version>/`。正文不进入事件、摘要或 Nexus。Scout 账号隔离库有配额；未完成登记的队列独立于 Git 工作区与安装目录，未确认不删除。prepare/reuse/resume 的选择属于 Agent，资源 ready 不是正式用例 PASS。复用必须回到持有该文件的同一台 Scout。
+Nexus 从仍有效的 admission 推导项目与执行身份，并把执行节点写入 `source.node_id`。客户端不能跨项目获取。响应不含传输 URL。三种位置分开：生成任务的文件在 `execution/<task_id>/attempts/<attempt>/output/`，`publish` 才复制到 `~/.mino/scout/assets/<服务origin与账号的命名空间>/library/<sha256>`；用例执行时 `fetch` 再复制到本次 `output/.assets/<asset_id>/v<version>/`。正文不进入事件、摘要或 Nexus。Scout 按已认证服务 origin 与账号隔离资源库和测试配置，有配额；切换服务不继承旧凭据或未分服务的历史配置，旧文件保留但不自动导入。未完成登记的队列独立于 Git 工作区与安装目录，未确认不删除。prepare/reuse/resume 的选择属于 Agent，资源 ready 不是正式用例 PASS。复用必须回到持有该文件的同一台 Scout。
 
 
 ## 正式脚本冻结与证据准入
@@ -1534,3 +1534,19 @@ Nexus 对显式阶段预算在业务派发前拒绝不支持节点（started=no�
 调试等待不支持明确返回 flow_wait_runtime_required，可改用只读 status；不能重提交片段。
 
 质量基线执行可携带 `case_execution.v1.quality`，包含 `baseline_id`、`baseline_hash`、`context_id`、`context_hash`、`case_revision_id`、`case_content_hash`；上下文未绑定时两个上下文字段均为空字符串。该对象纳入执行契约摘要，回执的契约摘要应与实际准入值一致。
+
+
+## 设计资料与 CLI 安装版本知识（2026-12-02）
+
+复用既有 EXECUTE/RESULT 与插件状态数组，不新增顶层协议字段。设计读取是账号归属已核验的宿主资料操作，不取得设备绑定执行资格，不生成运行断言或 PASS 证据。
+
+- `plugin.mcp.figma`：`action=read`（默认）或 `document_snapshot`；`operation=check|index|snapshot|images|comments|versions`。参数仅允许 `url/file_key/node_ids/version/offset/limit/section/cursor`。使用固定官方 HTTPS GET；`personal_access_token` 只在 Scout 私有凭据中，不出现在请求和资料快照中。该插件是 REST 适配，不执行外部 MCP JavaScript。
+- `index` 读取目录与实际版本；后续页沿该版本读取。`snapshot` 必须指定固定 version 与不超过20个根节点（支持链接的 node-id），最多5000节点、1.5 MB标准化正文；上游响应最多8 MB。回执 `complete/next_offset/total` 指当前section分页，`scope.complete=true/whole_file=false` 仅说明所选子树。
+- 标准化快照 `schema_version=1/kind=figma`，保留来源锚点、节点、显式交互、原型起点和缺口，规范 JSON SHA256 为 `content_hash`。交互 `evidence=design_declared/runtime_verified=false`；`business_rules=not_inferred/test_result=not_executed`。条件分支保留原始 actions；子树外目的地和未读取页面级起点是缺口，不推断实现行为。
+- 固定版本分节读取复用10分钟凭据隔离、哈希验证的节点缓存。`cache_hit` 不代表当前文件访问权限或运行事实；凭据变更切换缓存命名空间。图片是同版本 PNG 临时链接，不能作为永久证据URL。
+- comments/versions 当前列表不固定历史版本。versions 先完成本页 offset，再以 `next_cursor` 和 offset=0读下一上游页；`complete` 与 `upstream_complete/all_pages_complete` 分开，不跟随任意远端分页URL。失败以 `ok=false/status/reason_code/retryable/retry_after` 返回，鉴权、权限、缺失、版本冲突、限流及过大有不同原因。
+- `plugin.cli.feishu|meego` 增加 `action=capabilities/command=[...]`：从已安装 invoke 的 `--version` 和指定命令 `--help` 得到 `cli_version/command_supported/options/help/help_complete/schema_hash`。帮助读取不执行业务写、不自动安装或授权；文档引用的上游版本不能替代节点帮助。
+- CLI 调用仍使用 `command` 数组与 `options` 长参数映射。飞书业务资源允许校验后的官方 HTTPS `url` 及 `as=user|bot`，不允许自定义API origin、凭据参数或本地文件。桥接保留至48 KB JSON；进程输出截断必须返回 `cli_output_truncated`，不宣称读全。
+- REGISTER/HEARTBEAT 插件项声明 `mcp.figma.design_read_version=1`、`cli.feishu|meego.cli_knowledge_version=1`，Nexus仅保留相应插件的整数1。缺字段是未知，不能按 Scout 版本猜能力。
+
+Nexus导入验证哈希、file/version/root scope和来源节点锚点，将完整快照保存到既有不可变 DocumentRevision；request_id重放返回原修订，不再读取上游，参数变更拒绝。质量上下文冻结 `design_nodes/design_interactions/design_flows/design_gaps`；旧包不随文档更新变化。语义差异仅比较同一document/file/root scope，版本号变化本身不算业务变化，换范围是未知影响，不自动缩减执行用例。

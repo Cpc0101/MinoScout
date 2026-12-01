@@ -78,7 +78,7 @@ def _msg_id() -> str:
 
 
 def _apply_registered_credentials(reg: P.Registered, core: ScoutCore, transport: NodeTransport) -> None:
-    from mino_scout.config import load_config, sanitize_scout_id, save_config
+    from mino_scout.config import load_config, sanitize_scout_id, save_config, nexus_origin
 
     cfg = load_config()
     changed = False
@@ -93,13 +93,14 @@ def _apply_registered_credentials(reg: P.Registered, core: ScoutCore, transport:
     if new_tok:
         cfg["token"] = new_tok
         transport.token = new_tok
-        if cfg.get("pending_nexus_url"):
-            cfg["nexus_url"] = cfg["pending_nexus_url"]
+        cfg["nexus_url"] = nexus_origin(transport.nexus_url)
+        cfg["token_nexus_url"] = cfg["nexus_url"]
         cfg.pop("pending_install_token", None)
         cfg.pop("pending_nexus_url", None)
         changed = True
-    if changed:
-        save_config(cfg)
+    cfg["authenticated_nexus_origin"] = nexus_origin(transport.nexus_url)
+    cfg["authenticated_owner_user_id"] = reg.owner_user_id
+    save_config(cfg)
 
 
 def changed_devices(
@@ -390,6 +391,8 @@ class NodeTransport:
     async def _register(self) -> None:
         import platform
 
+        from mino_scout.config import nexus_origin
+        self.core._control_origin = nexus_origin(self.nexus_url)
         self.core._plugins_ready = False
         self.core._plugin_warning = ""
         self.core.binding_guard.set_connection("")
@@ -450,11 +453,8 @@ class NodeTransport:
                 cfg.pop("pending_install_token", None)
                 cfg.pop("pending_nexus_url", None)
                 save_config(cfg)
-                self.token = str(cfg.get("token") or "")
-                from mino_scout.config import resolve_runtime
-                self.nexus_url = resolve_runtime(nexus=str(cfg.get("nexus_url") or self.nexus_url), token=self.token)[0]
-                if not self.token:
-                    self.request_shutdown()
+                self.token = ""
+                self.request_shutdown()
             # 不要立刻重试 —— 退避由 run_forever 负责（协议 §4.2）
             raise RuntimeError(f"Nexus 拒绝注册: {reg.reason or '未给原因'}")
         if reg.platform_contract_version != 1 or type(reg.platform_contract_version) is not int:

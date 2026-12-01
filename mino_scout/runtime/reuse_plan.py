@@ -141,8 +141,8 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
     from mino_scout.runtime.script_exec import app_identity_missing
     from mino_scout.runtime.script_source import source_binding
 
-    if scope not in {"full", "smoke", "environment"}:
-        raise ValueError("scope must be full, smoke or environment")
+    if scope not in {"full", "smoke", "environment", "batch"}:
+        raise ValueError("scope must be full, smoke, environment or batch")
     receipt = normalize_receipt(source_receipt) if source_receipt is not None else None
     selected_units = sorted(set(selected or []))
 
@@ -210,7 +210,7 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
             for attr in _SOURCE_ATTRS:
                 declared.setdefault(attr, set()).add(str(binding.get(attr) or ""))
 
-    if scope == "environment":
+    if scope in {"environment", "batch"}:
         # Source metadata remains a full-requirement identity; only executable
         # roots are filtered. Referenced helpers are still traced recursively.
         cases = {cid: path for cid, path in cases.items() if cid in selected_units}
@@ -274,7 +274,7 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
         add("fixture_dynamic", f"{item} cannot be resolved statically; "
             "pass a literal fixture name or register the resolved value")
 
-    findings = validate_requirement_scope(root, requirement_trees if scope == "environment" else trees, requirement=requirement)
+    findings = validate_requirement_scope(root, requirement_trees if scope in {"environment", "batch"} else trees, requirement=requirement)
     for path, line, code, text, severity in findings:
         if severity == "info":
             continue
@@ -332,9 +332,9 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
                 f"CASE_SOURCE range {next(iter(declared.get('range', {''})))} holds {range_rows} rows "
                 f"but the locked source has {len(expected_units)} units; widen the range instead "
                 "of trimming the scope", action="fix_config")
-    if scope in {"smoke", "environment"} and not selected_units:
+    if scope in {"smoke", "environment", "batch"} and not selected_units:
         add("source_selection_required",
-            "--scope smoke/environment needs --select <case-id,...> so the smaller run is explicit, "
+            "--scope smoke/environment/batch needs --select <case-id,...> so the smaller run is explicit, "
             "not an implicit 31-of-80 plan", action="fix_config")
 
     questions: list[dict[str, str]] = []
@@ -426,9 +426,9 @@ def command(argv: list[str]) -> int:
     parser.add_argument("path", nargs="?", default=".")
     parser.add_argument("--env", required=True, help="target environment key, e.g. test, pre, prod")
     parser.add_argument("--requirement", default="", help="tests/<requirement> directory; defaults to every requirement")
-    parser.add_argument("--scope", choices=("full", "smoke", "environment"), default="full")
+    parser.add_argument("--scope", choices=("full", "smoke", "environment", "batch"), default="full")
     parser.add_argument("--select", action="append", default=[], metavar="CASE_ID[,CASE_ID]",
-                        help="explicit selection; required for smoke/environment scope")
+                        help="explicit selection; required for smoke/environment/batch scope")
     parser.add_argument("--source-receipt", default="", metavar="FILE",
                         help="JSON from case_source_read (or - for stdin); locks hash and expected_units")
     parser.add_argument("--pin-revision", action="store_true",
@@ -447,6 +447,8 @@ def command(argv: list[str]) -> int:
         return 2
     root = root.resolve()
     try:
+        if ns.scope == 'batch' and not ns.pin_revision:
+            raise ValueError('reuse_plan_batch_requires_pinned_revision')
         options = dict(requirement=ns.requirement or None, scope=ns.scope, source_receipt=receipt, selected=selected)
         if ns.pin_revision:
             revision = _clean_git_revision(root)

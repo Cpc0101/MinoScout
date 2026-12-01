@@ -74,7 +74,7 @@ def _result(source: str, *, data=None, content: str = '', dry_run: bool = False)
     return response
 
 
-def _arguments(params: dict) -> tuple[list[str], dict, str]:
+def _arguments(params: dict, plugin_id: str = '') -> tuple[list[str], dict, str]:
     command = params.get('command')
     options = params.get('options') or {}
     mode = params.get('mode')
@@ -93,6 +93,27 @@ def _arguments(params: dict) -> tuple[list[str], dict, str]:
     if any(re.search(r'(^|[._+-])(delete|remove|destroy|purge|erase|trash|revoke|drop|rm|batch-delete)([._+-]|$)', part, re.I) for part in command):
         raise PluginCallError('助手不提供删除操作')
     for key, value in options.items():
+        if key == 'url' and plugin_id == 'feishu':
+            if not isinstance(value, str):
+                raise PluginCallError('url 必须是飞书资源链接')
+            try:
+                parsed = urlsplit(value)
+                port = parsed.port
+            except ValueError as exc:
+                raise PluginCallError('url 不是有效的飞书资源链接') from exc
+            host = parsed.hostname or ''
+            if (parsed.scheme != 'https' or parsed.username or parsed.password
+                    or port not in (None, 443)
+                    or not any(host == domain or host.endswith('.' + domain) for domain in
+                               ('feishu.cn', 'larksuite.com', 'larkoffice.com'))
+                    or not re.match(r'^/(?:wiki|docx|docs|sheets|base)/[A-Za-z0-9_-]+(?:/|$)', parsed.path)
+                    or command[0] not in {'docs', 'wiki', 'sheets', 'drive', 'base'}):
+                raise PluginCallError('url 仅支持官方飞书资源 HTTPS 链接，不接受自定义服务地址')
+            continue
+        if key == 'as' and plugin_id == 'feishu':
+            if value not in ('user', 'bot'):
+                raise PluginCallError('as 仅支持 user 或 bot')
+            continue
         if not isinstance(key, str) or not _FLAG.fullmatch(key) or key in _BLOCKED_OPTIONS or key == 'path' or key.endswith(('-file', '-path', '-dir')):
             raise PluginCallError(f'不支持的 CLI 参数名：{key!r}；请使用具体长参数名，未执行操作')
         if key in _PAGING_OPTIONS and mode != 'read':
@@ -127,7 +148,7 @@ def _argv(command: list[str], options: dict) -> list[str]:
 def _native(node_id: str, plugin_id: str, command: list[str], options: dict, *, source_path: str = '') -> dict:
     root = plugin_dir('cli', plugin_id)
     extra = {}
-    argv = _argv(command, options)
+    argv = _argv(command, {k: v for k, v in options.items() if k != 'as'})
     if source_path:
         argv.insert(len(command), source_path)
     if plugin_id == 'feishu':
@@ -138,7 +159,7 @@ def _native(node_id: str, plugin_id: str, command: list[str], options: dict, *, 
         if command[0] not in ('help', 'schema', 'auth'):
             # 文档/表格等用户态命令用 user；IM 发送/会话命令必须用 bot。
             # 飞书的“自己给自己发私聊”在 user 身份下不成立，硬编码 user 会把主动推送卡死。
-            identity = 'bot' if command[0] == 'im' else 'user'
+            identity = options.get('as') or ('bot' if command[0] == 'im' else 'user')
             argv.append(f'--as={identity}')
     else:
         home = root / '.authorization'
@@ -151,10 +172,14 @@ def _native(node_id: str, plugin_id: str, command: list[str], options: dict, *, 
         extra['MEEGLE_HOST'] = host
     try:
         result = run_entry(root, 'invoke', argv, timeout_sec=90, node_id=node_id,
-                           kind='cli', plugin_id=plugin_id, extra_env=extra)
+                           kind='cli', plugin_id=plugin_id, extra_env=extra, output_limit=48000)
     except HostExecError as exc:
         raise PluginCallError(str(exc)) from exc
     content = str(result.get('stdout') or '')
+    if result.get('stdout_truncated'):
+        return {'ok': False, 'status': 422, 'reason_code': 'cli_output_truncated',
+                'summary': 'CLI 输出超过有界预算；缩小 range、页大小或所选字段后读取。不能把截断数据当全集。',
+                'complete': False, 'retryable': False}
     if result.get('code'):
         detail = str(result.get('stderr') or content or 'CLI 未返回成功结果')
         raise PluginCallError(detail)
@@ -291,7 +316,7 @@ def call(node_id: str, plugin_id: str, params: dict) -> dict:
     else:
         _need(node_id, 'cli', plugin_id, '请先在该 Scout 下载并配置对应 CLI')
     try:
-        command, options, mode = _arguments(params)
+        command, options, mode = _arguments(params, plugin_id)
     except PluginCallError as exc:
         return {'ok': False, 'status': 422, 'reason_code': 'cli_invalid_arguments',
                 'summary': str(exc), 'next_steps': ['检查 command 只包含命令名称，options 使用非空参数名；本次没有执行操作。']}

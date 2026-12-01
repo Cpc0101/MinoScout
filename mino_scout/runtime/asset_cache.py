@@ -37,7 +37,9 @@ class AssetCache:
             raise AssetTransferError("asset_owner_required")
         if type(quota_bytes) is not int or quota_bytes <= 0:
             raise AssetTransferError("asset_cache_quota_invalid")
-        self.root = Path(root or config_dir() / "assets") / hashlib.sha256(owner.encode()).hexdigest()
+        from mino_scout.runtime.storage_scope import storage_key
+        key = hashlib.sha256(owner.encode()).hexdigest() if root is not None else storage_key(owner)
+        self.root = Path(root or config_dir() / "assets") / key
         self.quota = quota_bytes
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         for name in ("library", "pending", "scratch"):

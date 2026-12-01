@@ -31,7 +31,7 @@ def run():
         store = RecordStore(base / 'records')
         core = SimpleNamespace(node_id='fixture', nexus_call=callback,
             binding_guard=SimpleNamespace(process_generation='fixture'))
-        manager = ScriptRecords(core, store, 'owner', 'fixture')
+        manager = ScriptRecords(core, store, 'owner', 'fixture', origin='http://127.0.0.1:50101')
         def start(ident):
             payload = P.ScriptRun(run_id=ident, task_id=ident, attempt_id=ident, session_id=ident,
                 case_id='debug', sn='fixture', platform=platform, repo_url='', owner_user_id='owner',

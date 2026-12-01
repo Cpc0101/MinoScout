@@ -24,6 +24,8 @@ def run(renderer):
     with tempfile.TemporaryDirectory(prefix='mino-capabilities-') as temporary:
         root = Path(temporary)
         os.environ['MINO_SCOUT_DEV_HOME'] = str(root / 'scout-config')
+        from environment_fixture import authenticate
+        authenticate('smoke-owner')
         repo = root / 'repo'; repo.mkdir()
         (repo / 'config.yaml').write_text('apps: {}\n')
         (repo / 'C1.py').write_text('def run(case):\n    pass\n')

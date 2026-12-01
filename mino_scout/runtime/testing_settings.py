@@ -16,7 +16,9 @@ class TestingSettings:
         from mino_scout.config import config_dir
         if not isinstance(owner, str) or not owner:
             raise PermissionError('testing_owner_required')
-        self.root = Path(root or config_dir() / 'testing') / hashlib.sha256(owner.encode()).hexdigest()
+        from mino_scout.runtime.storage_scope import storage_key
+        key = hashlib.sha256(owner.encode()).hexdigest() if root is not None else storage_key(owner)
+        self.root = Path(root or config_dir() / 'testing') / key
         self.path = self.root / 'settings.json'
 
     def get(self):

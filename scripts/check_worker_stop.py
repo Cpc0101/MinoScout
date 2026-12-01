@@ -81,7 +81,7 @@ def run(directory, browser=False, timeout=False):
             gate.wait(30)
             return None
         core.nexus_call = slow_callback
-        manager = ScriptRecords(core, store, 'owner', 'profile')
+        manager = ScriptRecords(core, store, 'owner', 'profile', origin='http://127.0.0.1:50101')
         # Initialization normally precedes accepting work; restore the fixture
         # after recover() deliberately seals an existing running attempt.
         store = RecordStore(directory / 'active')

@@ -44,7 +44,7 @@ def run() -> int:
                 return P.Result(run_id=request.run_id, status=P.EventStatus.PASS, data={'occupied': True})
             core = SimpleNamespace(node_id='worker-probe', nexus_call=callback,
                 binding_guard=SimpleNamespace(process_generation='probe-generation'))
-            manager = ScriptRecords(core, store, 'fixture-owner', 'fixture-profile')
+            manager = ScriptRecords(core, store, 'fixture-owner', 'fixture-profile', origin='http://127.0.0.1:50101')
             try:
                 for index in range(3):
                     ident = f'worker-probe-{index}'

@@ -39,6 +39,13 @@ def _f(key: str, label: str, placeholder: str = "", *, secret: bool = False,
 
 CATALOG: list[dict[str, Any]] = [
     {
+        'class': 'mcp',
+        'id': 'figma',
+        'label': 'Figma 只读 API',
+        'needs_install': False,
+        'fields': [_f('personal_access_token', 'Personal access token', '', secret=True)],
+    },
+    {
         "class": "cli",
         "id": "case_api",
         "label": "用例服务 API",
@@ -268,8 +275,12 @@ def status_list(node_id: str) -> list[dict[str, Any]]:
         }
         if row.get("label"):
             entry["label"] = str(row["label"])
+        if kind == 'cli' and pid in {'feishu', 'meego'}:
+            entry['cli_knowledge_version'] = 1
         if kind == 'cli' and pid == 'meego':
             entry['attachment_upload_version'] = 1
+        if kind == 'mcp' and pid == 'figma':
+            entry['design_read_version'] = 1
         out.append(entry)
     return out
 

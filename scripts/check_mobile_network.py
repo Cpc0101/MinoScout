@@ -113,6 +113,8 @@ def run(jdk=None, jars=None, swift=False):
     from mino_scout.server_comm.protocol import ScriptRun
     with tempfile.TemporaryDirectory(prefix='mino-mobile-network-') as temp:
         root = Path(temp); os.environ['MINO_SCOUT_DEV_HOME'] = str(root / 'config')
+        from environment_fixture import authenticate
+        authenticate('owner')
         sdk = root / 'sandbox'; sdk.mkdir()
         # A restarted app must not resurrect the previous worker's unrenewed fault file.
         stale = {'contract':'mobile_network_control.v1', 'application_id':'com.fixture', 'control_id':'abandoned',

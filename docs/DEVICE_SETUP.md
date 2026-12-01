@@ -57,9 +57,9 @@ playwright install chromium
 
 | 项 | 规定 |
 |---|---|
-| Scout → Nexus | 出向 WS。默认 `ws://mino.local:10104/node`（Nexus 启动时注册该名） |
+| Scout → Nexus | 出向 WSS。正式连接明确配置的公网 HTTPS origin 派生的 `/node`，例如 `wss://nexus.minocc.top/node`，无本机服务兜底 |
 | Scout 监听 | 无。Scout 只 dial 出去，不监听端口 |
-| 系统代理 | 必须绕过 `mino.local` 与 loopback。本仓 `configure_proxy_bypass` 写入 `no_proxy` |
+| 系统代理 | 开发连接绕过 loopback；正式公网连接不依赖 `mino.local` 或 mDNS |
 
 ## 6. 自检
 
@@ -118,9 +118,9 @@ macOS 会话探测读取系统返回的 `kCGSSessionUserIDKey`、`kCGSSessionOnC
 
 ## 正式与开发 Scout 身份（2026-10-18）
 
-源码运行固定使用 `~/.mino-dev/scout`、独立派生 Scout ID，仅连接本机 Nexus `:50101`；开发 Workbench 为 `:60101`。正式安装使用 `~/.mino/scout`，默认连接 `mino.local:50104`。不要复制正式 config/token/profile 到开发目录。
+源码运行固定使用 `~/.mino-dev/scout`、独立派生 Scout ID，仅连接本机 Nexus `:50101`；开发 Workbench 为 `:60101`。正式安装使用 `~/.mino/scout`，必须明确配置公网 HTTPS Nexus 地址，未配置时拒绝启动连接。不要复制正式 config/token/profile 到开发目录。
 
-`python -m mino_scout.cli identity` 只读显示当前入口的 environment、runtime_kind、config_dir、nexus_origin、scout_id、process_build 与 executable。源码/冻结包不单独决定正式/测试：冻结包连接本机 50101 也显示 development；非标准目标显示 custom，不能猜为正式。
+`python -m mino_scout.cli identity` 只读显示当前入口的 environment、runtime_kind、config_dir、nexus_origin、scout_id、process_build 与 executable。源码入口使用 development 配置；冻结安装入口使用 production 配置。开发只允许本机 50101，正式只允许公网 HTTPS；不能通过目标地址把正式入口改判为开发。
 
 `status.configured_identity` 描述本次查询入口，`status.running_identity` 来自正在运行进程自己写入的 sidecar。旧进程尚无该字段时显示空，不能用查询进程冒充其身份。身份不包含 token、URL 用户信息或 query。
 
