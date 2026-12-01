@@ -158,7 +158,7 @@ jobs:
           installer = next((temp/'package').glob('*/install.ps1'))
           home = temp/'home'
           home.mkdir()
-          (home/'config.json').write_text(json.dumps({'nexus_url':'http://127.0.0.1:50104','token':uuid.uuid4().hex}))
+          (home/'config.json').write_text(json.dumps({'nexus_url':'https://scout.invalid','token':uuid.uuid4().hex,'token_nexus_url':'https://scout.invalid'}))
           env = dict(os.environ, MINO_SCOUT_HOME=str(home))
           exe = home/'bin/mino-scout.exe'
           try:
