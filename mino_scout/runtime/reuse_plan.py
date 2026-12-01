@@ -20,7 +20,10 @@ import ast
 import argparse
 import json
 import re
+import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -405,6 +408,19 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
     }
 
 
+def _clean_git_revision(root: Path) -> str:
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=10).strip()
+    if (Path(git("rev-parse", "--show-toplevel")).resolve() != root
+            or git("status", "--porcelain=v1", "--untracked-files=all")):
+        raise ValueError("reuse_plan_requires_clean_git_root")
+    revision = git("rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision):
+        raise ValueError("reuse_plan_revision_invalid")
+    return revision
+
+
 def command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="mino-scout reuse-plan")
     parser.add_argument("path", nargs="?", default=".")
@@ -415,6 +431,8 @@ def command(argv: list[str]) -> int:
                         help="explicit selection; required for smoke/environment scope")
     parser.add_argument("--source-receipt", default="", metavar="FILE",
                         help="JSON from case_source_read (or - for stdin); locks hash and expected_units")
+    parser.add_argument("--pin-revision", action="store_true",
+                        help="bind the plan to the clean repository HEAD; required for a first legacy execute-only run")
     parser.add_argument("--json", action="store_true", help="print the machine-readable plan only")
     ns = parser.parse_args(argv)
     root = Path(ns.path).expanduser()
@@ -427,8 +445,26 @@ def command(argv: list[str]) -> int:
     except (OSError, ValueError) as exc:
         print(f"SOURCE RECEIPT INVALID: {exc}", file=sys.stderr)
         return 2
-    plan = build_plan(root.resolve(), ns.env, requirement=ns.requirement or None, scope=ns.scope,
-                      source_receipt=receipt, selected=selected)
+    root = root.resolve()
+    try:
+        options = dict(requirement=ns.requirement or None, scope=ns.scope, source_receipt=receipt, selected=selected)
+        if ns.pin_revision:
+            revision = _clean_git_revision(root)
+            with tempfile.TemporaryDirectory(prefix="mino-reuse-revision-") as folder, tempfile.TemporaryFile() as archive:
+                subprocess.run(["git", "-C", str(root), "archive", "--format=tar", revision],
+                               stdout=archive, stderr=subprocess.DEVNULL, check=True, timeout=30)
+                archive.seek(0)
+                with tarfile.open(fileobj=archive, mode="r:") as bundle:
+                    bundle.extractall(folder, filter="data")
+                plan = build_plan(Path(folder), ns.env, **options)
+            if _clean_git_revision(root) != revision:
+                raise ValueError("reuse_plan_revision_changed")
+            plan["script_revision"] = revision
+        else:
+            plan = build_plan(root, ns.env, **options)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        print(f"REUSE PLAN INVALID: {exc}", file=sys.stderr)
+        return 2
     if ns.json:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
     else:

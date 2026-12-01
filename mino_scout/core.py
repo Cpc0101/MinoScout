@@ -848,17 +848,20 @@ class ScoutCore:
             compress_ratio=compress,
             screenshot_params=params,
         )
-        status, fields = _screen_to_result(shot)
-        return make_event_result(
-            _event_from_execute(req),
-            status=status,
-            executor_used=str(fields.get("source") or "screen"),
-            started_at=now_iso(),
-            elapsed_ms=int(fields.get("elapsed_ms") or 0),
-            summary=str(fields.get("summary") or ""),
-            error=str(fields.get("error") or ""),
-            raw_response=fields,
-        )
+        try:
+            status, fields = _screen_to_result(shot)
+            return make_event_result(
+                _event_from_execute(req),
+                status=status,
+                executor_used=str(fields.get("source") or "screen"),
+                started_at=now_iso(),
+                elapsed_ms=int(fields.get("elapsed_ms") or 0),
+                summary=str(fields.get("summary") or ""),
+                error=str(fields.get("error") or ""),
+                raw_response=fields,
+            )
+        finally:
+            SCREEN.cleanup(shot)
 
     def _dispatch_hierarchy(self, req: P.Execute) -> EventResult:
         device = _device_from_execute(req, node_id=self.node_id)

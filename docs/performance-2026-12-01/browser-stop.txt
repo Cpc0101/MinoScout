@@ -1,0 +1,2 @@
+PASS: chromium cancel verified process stop, immutable UNKNOWN, same-generation recovery, next claim
+PASS: chromium timeout verified process stop, immutable UNKNOWN, same-generation recovery, next claim

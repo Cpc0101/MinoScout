@@ -1,0 +1,76 @@
+{
+  "summary_scan": {
+    "history_events": 30000,
+    "before": {
+      "calls": 20,
+      "cpu_ms": 104.736,
+      "query_plan": [
+        "SEARCH events USING INDEX sqlite_autoindex_events_1 (attempt_id=?)"
+      ],
+      "assertions": {
+        "total": 3,
+        "pass": 1,
+        "fail": 1,
+        "unknown": 1
+      }
+    },
+    "after": {
+      "calls": 20,
+      "cpu_ms": 0.254,
+      "query_plan": [
+        "SEARCH events USING INDEX events_by_type (attempt_id=? AND type=?)"
+      ],
+      "assertions": {
+        "total": 3,
+        "pass": 1,
+        "fail": 1,
+        "unknown": 1
+      }
+    }
+  },
+  "screenshot_cleanup": {
+    "scratch_files_remaining": 0,
+    "durable_artifact_preserved": true,
+    "checks": [
+      "script_success",
+      "script_persistence_error",
+      "script_blank",
+      "core_success",
+      "core_blank"
+    ]
+  },
+  "before_inspection": {
+    "captures": 5,
+    "recursive_scans": 30,
+    "known_processes": 6,
+    "wall_ms": 135.56,
+    "cpu_ms": 133.262
+  },
+  "before_pages": {
+    "retained_closed_pages": 2000,
+    "observer_pages": 2001,
+    "observer_labels": 2001,
+    "unique_tab_labels": 2000,
+    "cpu_ms": 13.864
+  },
+  "after_inspection": {
+    "captures": 5,
+    "recursive_scans": 5,
+    "known_processes": 6,
+    "wall_ms": 20.076,
+    "cpu_ms": 20.01
+  },
+  "after_pages": {
+    "retained_closed_pages": 0,
+    "observer_pages": 1,
+    "observer_labels": 1,
+    "unique_tab_labels": 2000,
+    "cpu_ms": 6.306
+  },
+  "forced_stop_confirmed": true,
+  "browser_pages": {
+    "closed_tabs": 100,
+    "retained_tabs": 0,
+    "browser_version": "151.0.7922.34"
+  }
+}

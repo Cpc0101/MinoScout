@@ -114,8 +114,13 @@ def status(store, task, attempt, request_id=""):
 def take(store, task, attempt):
     with store._db(task) as db:
         _table(db)
+        query = "SELECT * FROM debug_commands WHERE attempt_id=? AND state='queued' ORDER BY created_at LIMIT 1"
+        if not db.execute(query, (attempt,)).fetchone():
+            return None
+        # The read probe takes no writer lock; reselect after acquiring it so
+        # another worker or cancellation cannot consume the same command.
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM debug_commands WHERE attempt_id=? AND state='queued' ORDER BY created_at LIMIT 1", (attempt,)).fetchone()
+        row = db.execute(query, (attempt,)).fetchone()
         if not row:
             return None
         started = time.time()

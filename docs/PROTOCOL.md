@@ -1514,7 +1514,7 @@ Allure库渲染采用allure_library.v2报告绑定：自包含HTML在封存前�
 
 `ScriptRun.phase_budgets` 为可选 `dict[str,int]`，空值不发；最多64个阶段，名字匹配 `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}`，预算1–86400秒。与 `execution_timeout_sec` 独立，阶段预算不得延长单例硬截止。新字段必须两端同步部署；旧Scout不保证支持阶段预算和新增读取能力。
 
-`record.wait` / `debug.wait` 使用既有EXECUTE/RESULT信封，只读，不提交新执行。身份仍强制task/session/attempt/认证owner。参数 `after_version>=0`，`wait_timeout_sec=0..30`；debug可按 `client_request_id` 选原片段。变化或终态返回 `next_version/changed/wait_timed_out`，超时不取消，不解除写停止闩。当前实现为服务端有界读取等待（Scout100ms、Nexus task250ms），不是完整推送事件总线。传输预算为等待预算+5秒，MCP40秒。未来游标拒绝。debug准入尚未完成时只返回starting，不伪造执行回执。
+`record.wait` / `debug.wait` 使用既有EXECUTE/RESULT信封，只读，不提交新执行。身份仍强制task/session/attempt/认证owner。参数 `after_version>=0`，`wait_timeout_sec=0..30`；debug可按 `client_request_id` 选原片段。默认变化或终态返回 `next_version/changed/wait_timed_out`；debug 传 `terminal_only=true` 时必须指定 `client_request_id`，仅原命令终态、会话封存或超时返回，普通日志不提前唤醒。该模式可在超时回执同时报告 `changed=true` 和 `wait_timed_out=true`。旧 Scout 未识别该模式且命令未结束时，Nexus 返回 `debug_terminal_wait_unsupported`。超时不取消，不解除写停止闩。当前实现为服务端有界读取等待（Scout100ms、Nexus task250ms），不是完整推送事件总线。传输预算为等待预算+5秒，MCP40秒。未来游标拒绝。debug准入尚未完成时只返回starting，不伪造执行回执。
 
 Scout `flow/phase` 事件投影到 `record.sync.phases`：name/logical_key/state/reason_code/error_class、起止与耗时、request/observation/artifact引用；业务对象输出只留Scout证据。completed/reconciled是阶段证据，不是正式测试通过。逻辑键不含attempt，包含输入/矩阵行ID/应用/环境/目标/账号/来源/脚本版本；历史阶段必须未隔离且旧执行已停止（浏览器不可仍开启），再以本次真实读断言核验对象；前置与对账探针使用现有只读检查边界，禁止在探针里发送写动作。未证实未知写禁止重放；不自动解除资源隔离。阶段最多返回64条最新记录，完整历史用events/artifact。
 

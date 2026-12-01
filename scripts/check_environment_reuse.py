@@ -33,7 +33,19 @@ def main():
         result=subprocess.run([sys.executable,'-m','mino_scout.cli','reuse-plan',str(root),'--env','pre','--requirement','REQ','--scope','environment','--select','A','--source-receipt',str(file),'--json'],text=True,capture_output=True)
         assert result.returncode==0,result.stderr+result.stdout
         payload=json.loads(result.stdout);assert payload['ok'] and payload['selected']==['A']
-        print('PASS: 6 environment-reuse checks, including real CLI; no target execution')
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+        git('init', '-q')
+        (root / '.gitignore').write_text('tests/REQ/local.py\n')
+        git('add', '.')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+        (req / 'local.py').write_text((req / 'A.py').read_text())
+        pinned = subprocess.run([*result.args, '--pin-revision'], text=True, capture_output=True)
+        assert pinned.returncode == 0 and json.loads(pinned.stdout)['script_revision'] == git('rev-parse', 'HEAD'), pinned
+        (req / 'A.py').write_text('changed')
+        dirty = subprocess.run([*result.args, '--pin-revision'], text=True, capture_output=True)
+        assert dirty.returncode == 2 and 'reuse_plan_requires_clean_git_root' in dirty.stderr, dirty
+        print('PASS: environment-reuse CLI and fixed SHA; dirty workspace rejected; no target execution')
 
 if __name__=='__main__':
     main()

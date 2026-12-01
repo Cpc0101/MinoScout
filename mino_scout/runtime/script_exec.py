@@ -1868,17 +1868,20 @@ class App:
             compress_ratio=ratio,
             screenshot_params=params,
         )
-        self._shot = shot
-        self._observation_id = "obs_" + uuid.uuid4().hex
-        ok = bool(shot.has_image())
-        result = ActionResult(ok=ok, summary="已截图" if ok else (shot.error or "没有截到图"), status="pass" if ok else "fail",
-                               data={"width": int(shot.width or 0), "height": int(shot.height or 0)})
-        body = self._report("screenshot", result, str(shot.source or _EXECUTOR.get(self._platform) or "screen"), int(shot.elapsed_ms or 0), image=shot if ok else None,
-                            extra={"observation_id": self._observation_id, "full_page": bool(params.get("full_page"))})
-        self._artifact_id = str(body.get("artifact_id") or "")
-        if not ok:
-            raise ScriptAbort(result.summary or "没有截到图", reason_code="script_failed")
-        return result
+        try:
+            self._shot = shot
+            self._observation_id = "obs_" + uuid.uuid4().hex
+            ok = bool(shot.has_image())
+            result = ActionResult(ok=ok, summary="已截图" if ok else (shot.error or "没有截到图"), status="pass" if ok else "fail",
+                                   data={"width": int(shot.width or 0), "height": int(shot.height or 0)})
+            body = self._report("screenshot", result, str(shot.source or _EXECUTOR.get(self._platform) or "screen"), int(shot.elapsed_ms or 0), image=shot if ok else None,
+                                extra={"observation_id": self._observation_id, "full_page": bool(params.get("full_page"))})
+            self._artifact_id = str(body.get("artifact_id") or "")
+            if not ok:
+                raise ScriptAbort(result.summary or "没有截到图", reason_code="script_failed")
+            return result
+        finally:
+            SCREEN.cleanup(shot)
 
     def sample(self, duration_ms: int, interval_ms: int = 300) -> dict[str, Any]:
         from mino_scout.platform.scout.run import sample

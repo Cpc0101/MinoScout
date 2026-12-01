@@ -1,4 +1,4 @@
-"""Real spawned API workers, loopback HTTP, immutable source and local evidence."""
+"""Real API workers with loopback HTTP; the private dispatch fixture also supports Web."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -16,7 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='mino-api-target-') as temporary:
+    web = '--web' in sys.argv and '--serve' in sys.argv
+    platform = 'web' if web else 'api'
+    executor_id = 'playwright' if web else 'api'
+    with tempfile.TemporaryDirectory(prefix='mino-dispatch-target-') as temporary:
         base = Path(temporary).resolve()
         os.environ['MINO_SCOUT_DEV_HOME'] = str(base / 'scout')
         from mino_scout.config import config_dir, save_config
@@ -32,12 +35,24 @@ def main():
         from mino_scout.server_comm import protocol as P
         from mino_scout.server_comm.script_records import ScriptRecords
         from mino_scout.runtime.script_check import check_repo
-        counts = {'health': 0, 'submit': 0, 'lost': 0, 'auth': 0}
+        counts = {'health': 0, 'submit': 0, 'lost': 0, 'auth': 0, 'web_open': 0}
         token = 'fixture-private-token'
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
             def do_GET(self):
+                if web:
+                    if self.path != '/':
+                        self.send_error(404)
+                        return
+                    counts['web_open'] += 1
+                    content = b'<h1>Team fixture</h1><p>READY</p><p>Role: owner</p>'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.send_header('Content-Length', str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
                 counts['health'] += 1
                 self.reply({'ready': True})
             def do_POST(self):
@@ -64,8 +79,11 @@ def main():
         repo = base / 'repo'
         scripts = repo / 'tests/API'
         scripts.mkdir(parents=True)
-        (repo / 'config.yaml').write_text(f'apps:\n  service:\n    platform: api\n    app_id: api-app\n    url: {url}\n')
+        (repo / 'config.yaml').write_text(f'apps:\n  service:\n    platform: {platform}\n    app_id: api-app\n    url: {url}\n')
         source = {'case_id': 'C1', 'preconditions': 'P1: Service is ready', 'steps': 'S1: Submit the input', 'expectations': 'E1: Response number matches the input'}
+        if web:
+            source = {'case_id': 'C1', 'preconditions': '', 'steps': 'S1: Open the team page',
+                      'expectations': 'E1: READY is displayed'}
         from mino_scout.plugins.state import plugin_dir
         plugin = plugin_dir('cli', 'feishu')
         assert plugin.resolve().is_relative_to(base)
@@ -95,6 +113,17 @@ def main():
     with case.nexus.check('Read result', source_ref='E1'):
         response.expect.json_field('number', case.data.get('number'))
 '''
+        if web:
+            header = header.replace('api.request', 'launch_app')
+            body = '''def run(case):
+    app = case.init(case.config.service)
+    with case.nexus.prep('Public fixture page; no account or preparation required'):
+        pass
+    with case.nexus.do('Open team page', source_ref='S1'):
+        app.launch()
+    with case.nexus.check('Read readiness', source_ref='E1'):
+        case.nexus.assert_equal(app.observe(field='text_present', text='READY'), True)
+'''
         (scripts / 'C1.py').write_text(header + body)
         findings = check_repo(repo, require_cases=True)
         assert not [f for f in findings if f.severity != 'info'], [str(f) for f in findings]
@@ -105,17 +134,23 @@ def main():
         revision = git('rev-parse', 'HEAD')
         owner = 'apifixtureowner'
         TestingSettings(owner).update({'api_profiles': {'service': {'base_url': url, 'auth': {'type': 'bearer', 'token': token}}}})
-        core = ScoutCore({'api': ApiExecutor()}, node_id='apifixture')
-        # Only the API executor is installed in the admission core. No desktop discovery.
+        if web:
+            from mino_scout.executors.playwright_executor import PlaywrightExecutor
+            executor = PlaywrightExecutor()
+        else:
+            executor = ApiExecutor()
+        core = ScoutCore({executor_id: executor}, node_id='apifixture')
         manifests = core.discover_devices()
-        assert len(manifests) == 1 and manifests[0].platform == 'api'
-        assert manifests[0].sn == 'apiapifixture'
-        assert DeviceRef('apiapifixture', platform='api').compatible_executors == frozenset({'api'})
-        device_identity({k: v for k, v in asdict(manifests[0]).items() if k != 'os' or v}, node_id=core.node_id, host={'os': 'mac'})
+        assert len(manifests) == 1 and manifests[0].platform == platform
+        sn = manifests[0].sn
+        device_identity({k: v for k, v in asdict(manifests[0]).items() if not k == 'os' or v},
+                        node_id=core.node_id, host={'os': 'mac'})
         runtime_capabilities_contract(runtime_input_capabilities(), system='mac')
-        for capability in ('screenshot', 'hierarchy', 'tap_xy', 'launch_app', 'v5.observe'):
-            rejected = core.execute(P.Execute(run_id='no-ui', step_idx=-1, sn='apiapifixture', platform='api', capability_id=capability))
-            assert rejected.raw_response['execution']['reason_code'] == 'api_ui_forbidden'
+        if not web:
+            assert sn == 'apiapifixture' and DeviceRef(sn, platform='api').compatible_executors == frozenset({'api'})
+            for capability in ('screenshot', 'hierarchy', 'tap_xy', 'launch_app', 'v5.observe'):
+                rejected = core.execute(P.Execute(run_id='no-ui', step_idx=-1, sn=sn, platform='api', capability_id=capability))
+                assert rejected.raw_response['execution']['reason_code'] == 'api_ui_forbidden'
         store = RecordStore(base / 'records')
         calls = []
         def nexus_call(request, timeout):
@@ -158,9 +193,13 @@ def main():
         try:
             if '--serve' in sys.argv:
                 from api_bridge_fixture import serve
+                verification = ({'review_ref': 'fixture-reviewed', 'items': [{'id': 'E1', 'source_ref': 'E1',
+                    'text': 'READY is displayed', 'object': {'app_key': 'service', 'control': '', 'field': 'text_present', 'text': 'READY'},
+                    'triggers': [{'source_ref': 'S1', 'app_key': 'service', 'capability': 'launch_app', 'control': ''}],
+                    'knowledge_refs': []}]} if web else payload('fixture', 1).execution_contract['verification_plan'])
                 serve(core, manager, {'repo': str(repo), 'revision': revision, 'url': url, 'source': source,
                     'owner': owner, 'devices': [asdict(device) for device in manifests], 'capabilities': runtime_input_capabilities(),
-                    'verification_plan': payload('fixture', 1).execution_contract['verification_plan']}, counts)
+                    'verification_plan': verification}, counts)
                 return
             for name, number in [('first', 3), ('second', 9)]:
                 p = payload(name, number)

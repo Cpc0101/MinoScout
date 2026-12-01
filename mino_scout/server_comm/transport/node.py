@@ -145,17 +145,13 @@ class NodeTransport:
         self._intentional_stop = False
         self._seen_register = False
         self._last_devices: dict[str, P.DeviceManifest] = {}
-        # 设备发现是阻塞 IO（adb / devicectl 单台最慢可到 20s+）。它绝不能跑在
-        # 心跳路径上：心跳只带上一轮缓存，发现放独立单线程后台任务，超时就放弃
-        # 本轮结果。单线程 + 任务去重保证卡住的探针不会越堆越多。
+        # 心跳先发缓存。正常只占用一个探针线程，第二个仅供看门狗恢复；
+        # 两个都未返回时不再提交，否则超时只会把工作堆积在线程池队列里。
         self._device_refresh_task: Optional[asyncio.Task] = None
-        self._device_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scout-device-probe")
-        # run_in_executor 的超时只放弃等待，不会打断仍卡在 adb/devicectl 里的线程。
-        # 单独标记「底层探针仍在跑」，否则每次心跳都会再排一个任务，队列越积越长。
-        self._device_probe_inflight = False
-        # 探针开始时刻与代次：卡死看门狗换池后，旧探针的完成回调不能清新探针的状态。
+        self._device_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scout-device-probe")
+        self._device_probe_inflight: asyncio.Future | None = None
+        self._overdue_device_probe: asyncio.Future | None = None
         self._device_probe_started_at = 0.0
-        self._device_probe_token = 0
         # 还没确认送达的设备变化。心跳发送成功后清空，失败就留到下一拍重发。
         self._pending_device_delta: list[P.DeviceManifest] = []
         self._delta_generation = 0
@@ -670,8 +666,8 @@ class NodeTransport:
         return max(20.0, float(self.heartbeat_sec) * 3.0)
 
     def _device_probe_watchdog(self) -> float:
-        # 线程内的 adb/devicectl 自己都有超时；到这个量级仍不返回就是真卡死了。
-        # 换掉线程池恢复设备表刷新，避免一次卡死让设备状态永久停更。
+        # 给 adb/devicectl 自身超时留出余量，再使用备用线程。
+        # 是否真卡死无法从等待时长判定；旧探针返回前仍占用一个槽位。
         return max(90.0, 4.0 * self._device_probe_timeout())
 
     def _heartbeat_send_timeout(self) -> float:
@@ -762,31 +758,29 @@ class NodeTransport:
     def _start_device_refresh(self) -> None:
         if not self._seen_register:
             return
-        if self._device_probe_inflight:
-            stuck = time.monotonic() - self._device_probe_started_at
-            if stuck <= self._device_probe_watchdog():
-                return
-            SLog.w(TAG, f"设备探针卡死 {stuck:.0f}s，重建探针线程池")
-            self._retire_device_pool()
         running = self._device_refresh_task
         if running is not None and not running.done():
             return
+        probe = self._device_probe_inflight
+        if probe is not None:
+            stuck = time.monotonic() - self._device_probe_started_at
+            if self._overdue_device_probe is not None or stuck <= self._device_probe_watchdog():
+                return
+            SLog.w(TAG, f"设备探针 {stuck:.0f}s 未返回，启用备用探针")
+            self._overdue_device_probe = probe
+            self._device_probe_inflight = None
         task = asyncio.create_task(self._device_refresh())
         self._device_refresh_task = task
         task.add_done_callback(self._device_refresh_done)
 
-    def _retire_device_pool(self) -> None:
-        old = self._device_pool
-        self._device_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scout-device-probe")
-        # 旧线程之后返回时，它的完成回调会带着旧 token，不能清新探针的 inflight。
-        self._device_probe_token += 1
-        self._device_probe_inflight = False
-        self._device_probe_started_at = 0.0
-        old.shutdown(wait=False, cancel_futures=True)
-
-    def _device_probe_done(self, token: int) -> None:
-        if token == self._device_probe_token:
-            self._device_probe_inflight = False
+    def _device_probe_done(self, probe: asyncio.Future) -> None:
+        # 超时或断线只取消等待；探针完成后按身份释放槽位，丢弃晚到结果。
+        if probe is self._device_probe_inflight:
+            self._device_probe_inflight = None
+        elif probe is self._overdue_device_probe:
+            self._overdue_device_probe = None
+        if not probe.cancelled():
+            probe.exception()  # 等待已退出时也要取走晚到异常。
 
     def _device_refresh_done(self, task: asyncio.Task) -> None:
         if self._device_refresh_task is task:
@@ -843,14 +837,12 @@ class NodeTransport:
     async def _device_refresh(self) -> None:
         """后台重探设备；超时只丢本轮结果，心跳照常发。"""
         loop = asyncio.get_running_loop()
-        if self._device_probe_inflight:
+        if self._device_probe_inflight is not None:
             return
-        self._device_probe_inflight = True
-        self._device_probe_started_at = time.monotonic()
-        self._device_probe_token += 1
-        token = self._device_probe_token
         probe = loop.run_in_executor(self._device_pool, self.core.discover_devices)
-        probe.add_done_callback(lambda _fut, token=token: self._device_probe_done(token))
+        self._device_probe_inflight = probe
+        self._device_probe_started_at = time.monotonic()
+        probe.add_done_callback(self._device_probe_done)
         try:
             devices = await asyncio.wait_for(
                 asyncio.shield(probe), timeout=self._device_probe_timeout(),

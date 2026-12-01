@@ -1,0 +1,3 @@
+usage: profile_resources.py [-h] [--duration DURATION] [--interval INTERVAL]
+                            --output OUTPUT
+profile_resources.py: error: duration must be finite and positive; interval must be finite and >= 1 second

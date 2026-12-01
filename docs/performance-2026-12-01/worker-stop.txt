@@ -1,0 +1,2 @@
+PASS: native child cancel verified process stop, immutable UNKNOWN, same-generation recovery, next claim
+PASS: native child timeout verified process stop, immutable UNKNOWN, same-generation recovery, next claim

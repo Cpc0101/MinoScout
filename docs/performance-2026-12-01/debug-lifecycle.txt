@@ -1,0 +1,2 @@
+PASS: original command terminal wait ignores 120 ordinary events; legacy cursor wait still wakes
+PASS: session vs fragment clocks; historical request vs active command; output isolation; hard timeout; running/queued cancellation; retained quarantine

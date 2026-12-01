@@ -215,7 +215,8 @@ class ScriptRecords:
                 raise ValueError("debug_session_required")
             if capability == "debug.wait":
                 return self.store.wait(task_id, attempt_id, after_version=params.get("after_version", 0),
-                    timeout_sec=params.get("wait_timeout_sec", 20), request_id=params.get("client_request_id", ""))
+                    timeout_sec=params.get("wait_timeout_sec", 20), request_id=params.get("client_request_id", ""),
+                    terminal_only=params.get("terminal_only", False))
             if capability == "debug.status":
                 from mino_scout.runtime.debug_checkpoints import progress
                 return {**debug_commands.status(self.store, task_id, attempt_id, params.get("client_request_id", "")),
@@ -499,6 +500,7 @@ class ScriptRecords:
         from mino_scout.runtime.worker_stop import WorkerTree
         tree = job.get("tree") or WorkerTree(process.pid, contain=True)
         stop_proof = None
+        next_capture_at = 0.0
         replies = queue.SimpleQueue()
         callback_thread = None
 
@@ -514,7 +516,11 @@ class ScriptRecords:
 
         try:
             while process.is_alive():
-                tree.capture()
+                # Process discovery has a separate cadence from the 100ms
+                # cancellation/IPC checks. terminate() always captures afresh.
+                if time.monotonic() >= next_capture_at:
+                    tree.capture()
+                    next_capture_at = time.monotonic() + 0.5
                 try:
                     readable = pipe.poll(0.1)
                 except (EOFError, OSError):

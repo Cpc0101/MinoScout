@@ -1,0 +1,36 @@
+{
+  "before_inspection": {
+    "captures": 5,
+    "recursive_scans": 30,
+    "known_processes": 6,
+    "wall_ms": 138.556,
+    "cpu_ms": 136.979
+  },
+  "before_pages": {
+    "retained_closed_pages": 2000,
+    "observer_pages": 2001,
+    "observer_labels": 2001,
+    "unique_tab_labels": 2000,
+    "cpu_ms": 11.059
+  },
+  "after_inspection": {
+    "captures": 5,
+    "recursive_scans": 5,
+    "known_processes": 6,
+    "wall_ms": 19.935,
+    "cpu_ms": 19.868
+  },
+  "after_pages": {
+    "retained_closed_pages": 0,
+    "observer_pages": 1,
+    "observer_labels": 1,
+    "unique_tab_labels": 2000,
+    "cpu_ms": 4.577
+  },
+  "forced_stop_confirmed": true,
+  "browser_pages": {
+    "closed_tabs": 100,
+    "retained_tabs": 0,
+    "browser_version": "151.0.7922.34"
+  }
+}

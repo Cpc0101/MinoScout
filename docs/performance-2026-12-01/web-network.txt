@@ -1,0 +1,1 @@
+{"ok": true, "backend": "real_chromium_cdp", "browser_version": "151.0.7922.34", "http_requests": 5, "checks": ["original_executor_dispatch", "registered_response", "real_http", "read_only_status_json", "actual_download_latency", "actual_upload", "offline_navigator_readback", "offline_no_http_sent", "frozen_fault_assertions", "finally_restore", "bounded_redacted_events"]}

@@ -1,4 +1,4 @@
-"""Private duplex pipe adapter for a real API Scout core and transport summary loop."""
+"""Private duplex pipe adapter for a real Scout core and transport summary loop."""
 from __future__ import annotations
 import asyncio
 from dataclasses import asdict

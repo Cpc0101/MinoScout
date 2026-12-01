@@ -82,6 +82,14 @@ def shot_is_blank(shot: Any, *, white_threshold: float = 244.0, std_threshold: f
         arr = np.asarray(shot)
         if arr.size == 0:
             return True
+        # uint8 sums fit exactly in float64 at this size; leave a margin for
+        # the original per-pixel channel averaging at threshold boundaries.
+        if (arr.dtype == np.uint8 and arr.size <= 2**32
+                and (arr.ndim == 2 or arr.ndim == 3 and arr.shape[2] in (3, 4))
+                and isinstance(white_threshold, (int, float))):
+            brightness = float(arr.mean())
+            if 18.0 + 1e-6 < brightness < white_threshold - 1e-6:
+                return False
         gray = arr.mean(axis=2) if arr.ndim == 3 else arr.astype(float)
         mean = float(gray.mean())
         std = float(gray.std())

@@ -1,0 +1,4 @@
+PASS: formal hooks, actual observations, static admission, failed assertions, real debug queue, full lifecycle checkpoint and cleanup preservation
+PASS: OTP subject/body confirmation, year rejection, deduplication, MIME/HTML, ambiguity, attachments, pagination
+PASS: checkpoint progress excludes legacy validation and changed workspace
+PASS: OTP request boundary, account/session isolation, single use, expiry, mailbox reset/reconnect, fixed-code compatibility and legacy redaction

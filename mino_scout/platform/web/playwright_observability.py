@@ -192,6 +192,8 @@ class WebObservability:
         self._requests = OrderedDict()
         self._pages = []
         self._page_labels = {}
+        self._page_handlers = {}
+        self._page_sequence = 0
         self.dropped_errors = 0
         self.dropped_responses = 0
         self.sink_failures = 0
@@ -208,12 +210,29 @@ class WebObservability:
         self.attach_page(page)
 
     def attach_page(self, page) -> None:
-        if page in self._pages:
+        if page in self._page_handlers:
             return
+        self._page_sequence += 1
         self._pages.append(page)
-        self._page_labels[id(page)] = self.identity.get("page_id", "main") if len(self._pages) == 1 else f"tab_{len(self._pages)}"
-        page.on("pageerror", lambda error: self._on_page_error(error, page))
-        page.on("console", lambda message: self._on_console(message, page))
+        self._page_labels[id(page)] = (self.identity.get("page_id", "main")
+                                      if self._page_sequence == 1 else f"tab_{self._page_sequence}")
+        handlers = {
+            "pageerror": lambda error: self._on_page_error(error, page),
+            "console": lambda message: self._on_console(message, page),
+            "close": lambda *_: self._detach_page(page),
+        }
+        self._page_handlers[page] = handlers
+        for event, callback in handlers.items():
+            page.on(event, callback)
+
+    def _detach_page(self, page) -> None:
+        handlers = self._page_handlers.pop(page, None)
+        if handlers is None:
+            return
+        self._pages.remove(page)
+        self._page_labels.pop(id(page), None)
+        for event, callback in handlers.items():
+            page.remove_listener(event, callback)
 
     def _emit(self, kind: str, data: dict) -> None:
         if self.evidence_sink is not None:

@@ -105,14 +105,20 @@ class WorkerTree:
                 self._remember(root)
                 if os.name != 'nt' and os.getpgid(self.pid) == self.pid:
                     self.group = self.pid
-            # Remembered children can still fork after their parent is reaped.
+            # A recursive scan already includes every reachable descendant.
+            # Reparented survivors remain roots; forced shutdown rescans each
+            # remembered parent while writers are being frozen.
+            covered = set()
             for identity in list(self.identities.values()):
+                if not include_group and identity['pid'] in covered:
+                    continue
                 try:
                     parent = _live(identity)
                     if parent is not None:
                         for child in parent.children(recursive=True):
                             try:
                                 self._remember(child)
+                                covered.add(child.pid)
                             except psutil.NoSuchProcess:
                                 continue
                 except psutil.NoSuchProcess:

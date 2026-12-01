@@ -1,0 +1,119 @@
+{
+  "scope": "offline contracts, fake channels, temporary records and local Git only",
+  "checks": [
+    {
+      "scenario": "legitimate observed assertion and action",
+      "status": "passed",
+      "observed_status": "pass",
+      "reason": ""
+    },
+    {
+      "scenario": "genuine assertion failure",
+      "status": "passed",
+      "observed_status": "fail",
+      "reason": "assertion_failed"
+    },
+    {
+      "scenario": "empty contract",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "execution_contract_required"
+    },
+    {
+      "scenario": "variable-made actual rejected",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "observation_required"
+    },
+    {
+      "scenario": "constant assertion static gate",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "script_admission_failed"
+    },
+    {
+      "scenario": "empty source step",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "action_coverage_missing"
+    },
+    {
+      "scenario": "missing action mapping",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "action_mapping_missing"
+    },
+    {
+      "scenario": "source drift",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "source_text_mismatch"
+    },
+    {
+      "scenario": "compound assertion requires atom",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "obligation_required"
+    },
+    {
+      "scenario": "missing compound atom",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "source_coverage_missing"
+    },
+    {
+      "scenario": "all compound atoms",
+      "status": "passed",
+      "observed_status": "pass",
+      "reason": ""
+    },
+    {
+      "scenario": "required memory mapping",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "knowledge_mapping_missing"
+    },
+    {
+      "scenario": "required memory applied",
+      "status": "passed",
+      "observed_status": "pass",
+      "reason": ""
+    },
+    {
+      "scenario": "wrong build before business write",
+      "status": "passed",
+      "observed_status": "blocked",
+      "reason": "tested_build_mismatch"
+    },
+    {
+      "scenario": "correct build",
+      "status": "passed",
+      "observed_status": "pass",
+      "reason": ""
+    },
+    {
+      "scenario": "mutation ignored and stale observations rejected",
+      "status": "passed"
+    },
+    {
+      "scenario": "network receipts frozen, missing/unknown facts and invented actual rejected",
+      "status": "passed"
+    },
+    {
+      "scenario": "documented public observations allowed; private Scout imports rejected",
+      "status": "passed"
+    },
+    {
+      "scenario": "strict format and significant price/discount symbols",
+      "status": "passed"
+    },
+    {
+      "scenario": "independent case does not stale checkpoint; shared dependency does",
+      "status": "passed"
+    },
+    {
+      "scenario": "branch move retains fixed SHA",
+      "status": "passed"
+    }
+  ]
+}

@@ -123,6 +123,7 @@ class RecordStore:
                     attempt_id TEXT NOT NULL, seq INTEGER NOT NULL, timestamp REAL NOT NULL,
                     type TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(attempt_id,seq)
                 );
+                CREATE INDEX IF NOT EXISTS events_by_type ON events(attempt_id,type,seq);
                 CREATE TABLE IF NOT EXISTS artifacts (
                     artifact_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
                     mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, filename TEXT NOT NULL
@@ -241,10 +242,20 @@ class RecordStore:
             db.execute("BEGIN")
             return self._summary(db, task_id, self._row(db, attempt_id))
 
-    def wait(self, task_id, attempt_id, *, after_version=0, timeout_sec=20, request_id=""):
+    def cancelled(self, task_id, attempt_id):
+        with self._db(task_id) as db:
+            row = db.execute("SELECT cancel_requested FROM attempts WHERE attempt_id=?",
+                             (identifier(attempt_id),)).fetchone()
+            if row is None:
+                raise FileNotFoundError("record_missing")
+            return bool(row["cancel_requested"])
+
+    def wait(self, task_id, attempt_id, *, after_version=0, timeout_sec=20, request_id="", terminal_only=False):
         import math
         if type(after_version) is not int or after_version < 0 or type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or not 0 <= timeout_sec <= 30:
             raise ValueError("record_wait_invalid")
+        if type(terminal_only) is not bool or terminal_only and not request_id:
+            raise ValueError("debug_terminal_wait_requires_request")
         end = time.monotonic() + timeout_sec
         while True:
             if request_id:
@@ -259,9 +270,11 @@ class RecordStore:
                 raise ValueError("record_wait_cursor_ahead")
             completed = result["sealed"] or bool(command and command["state"] == "completed")
             changed = result["summary_version"] > after_version
-            if completed or changed or time.monotonic() >= end:
-                return {**result, "changed": changed, "wait_timed_out": not (completed or changed),
-                        "next_version": result["summary_version"]}
+            ready = completed or (changed and not terminal_only)
+            if ready or time.monotonic() >= end:
+                return {**result, "changed": changed, "wait_timed_out": not ready,
+                        "next_version": result["summary_version"],
+                        **({"terminal_only": True} if terminal_only else {})}
             # Reads close their SQLite snapshot before waiting for the next commit.
             time.sleep(min(0.1, max(0, end - time.monotonic())))
 
@@ -528,4 +541,4 @@ class Recorder:
         return self.store.artifact(self.task_id, self.attempt_id, base64.b64decode(encoded, validate=True), mime)
 
     def cancelled(self):
-        return self.store.status(self.task_id, self.attempt_id)["cancel_requested"]
+        return self.store.cancelled(self.task_id, self.attempt_id)
