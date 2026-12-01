@@ -138,8 +138,8 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
     from mino_scout.runtime.script_exec import app_identity_missing
     from mino_scout.runtime.script_source import source_binding
 
-    if scope not in {"full", "smoke"}:
-        raise ValueError("scope must be full or smoke")
+    if scope not in {"full", "smoke", "environment"}:
+        raise ValueError("scope must be full, smoke or environment")
     receipt = normalize_receipt(source_receipt) if source_receipt is not None else None
     selected_units = sorted(set(selected or []))
 
@@ -207,6 +207,13 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
             for attr in _SOURCE_ATTRS:
                 declared.setdefault(attr, set()).add(str(binding.get(attr) or ""))
 
+    if scope == "environment":
+        # Source metadata remains a full-requirement identity; only executable
+        # roots are filtered. Referenced helpers are still traced recursively.
+        cases = {cid: path for cid, path in cases.items() if cid in selected_units}
+        selected_paths = {root / path for path in cases.values()}
+        requirement_trees = {path: tree for path, tree in requirement_trees.items() if path in selected_paths}
+
     # Helper functions resolve fixtures through config.fixture(name); trace the
     # whole repo so a script that names only "product_fdm" as an argument is
     # still checked against the target environment. ``trace.users`` keeps the
@@ -264,7 +271,7 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
         add("fixture_dynamic", f"{item} cannot be resolved statically; "
             "pass a literal fixture name or register the resolved value")
 
-    findings = validate_requirement_scope(root, trees, requirement=requirement)
+    findings = validate_requirement_scope(root, requirement_trees if scope == "environment" else trees, requirement=requirement)
     for path, line, code, text, severity in findings:
         if severity == "info":
             continue
@@ -322,9 +329,9 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
                 f"CASE_SOURCE range {next(iter(declared.get('range', {''})))} holds {range_rows} rows "
                 f"but the locked source has {len(expected_units)} units; widen the range instead "
                 "of trimming the scope", action="fix_config")
-    if scope == "smoke" and not selected_units:
+    if scope in {"smoke", "environment"} and not selected_units:
         add("source_selection_required",
-            "--scope smoke needs --select <case-id,...> so the smaller run is explicit, "
+            "--scope smoke/environment needs --select <case-id,...> so the smaller run is explicit, "
             "not an implicit 31-of-80 plan", action="fix_config")
 
     questions: list[dict[str, str]] = []
@@ -403,9 +410,9 @@ def command(argv: list[str]) -> int:
     parser.add_argument("path", nargs="?", default=".")
     parser.add_argument("--env", required=True, help="target environment key, e.g. test, pre, prod")
     parser.add_argument("--requirement", default="", help="tests/<requirement> directory; defaults to every requirement")
-    parser.add_argument("--scope", choices=("full", "smoke"), default="full")
+    parser.add_argument("--scope", choices=("full", "smoke", "environment"), default="full")
     parser.add_argument("--select", action="append", default=[], metavar="CASE_ID[,CASE_ID]",
-                        help="smoke selection; required when --scope smoke")
+                        help="explicit selection; required for smoke/environment scope")
     parser.add_argument("--source-receipt", default="", metavar="FILE",
                         help="JSON from case_source_read (or - for stdin); locks hash and expected_units")
     parser.add_argument("--json", action="store_true", help="print the machine-readable plan only")
