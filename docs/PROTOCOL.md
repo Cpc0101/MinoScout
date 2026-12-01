@@ -1532,3 +1532,5 @@ shared_require、debug.wait、record.wait、record.network。仅声明当前实�
 Nexus 对显式阶段预算在业务派发前拒绝不支持节点（started=no）；不静默丢预算，
 不重试业务写。旧节点仍可执行不带阶段预算的既有合同。网络读取不支持返回409，
 调试等待不支持明确返回 flow_wait_runtime_required，可改用只读 status；不能重提交片段。
+
+质量基线执行可携带 `case_execution.v1.quality`，包含 `baseline_id`、`baseline_hash`、`context_id`、`context_hash`、`case_revision_id`、`case_content_hash`；上下文未绑定时两个上下文字段均为空字符串。该对象纳入执行契约摘要，回执的契约摘要应与实际准入值一致。

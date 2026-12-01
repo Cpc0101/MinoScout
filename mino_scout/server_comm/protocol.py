@@ -679,8 +679,19 @@ def validate_case_execution_contract(value):
         return {}
     fields = {"contract", "workflow_id", "source_read_id", "source_content_hash", "source_text", "source_text_hash",
               "script_commit", "target", "inputs_hash", "environment_hash", "knowledge"}
-    if not isinstance(value, dict) or set(value) - {'verification_plan', 'resume_origin'} != fields or value.get("contract") != "case_execution.v1":
+    if not isinstance(value, dict) or set(value) - {'verification_plan', 'resume_origin', 'quality'} != fields or value.get("contract") != "case_execution.v1":
         raise ValueError("case_execution_contract_invalid")
+    if 'quality' in value:
+        quality = value['quality']
+        if (not isinstance(quality, dict) or set(quality) != {'baseline_id', 'baseline_hash',
+                'context_id', 'context_hash', 'case_revision_id', 'case_content_hash'}
+                or any(not isinstance(v, str) or len(v) > 200 for v in quality.values())
+                or not quality['baseline_id'] or not quality['case_revision_id']
+                or any(not re.fullmatch(r'[0-9a-f]{64}', quality[k])
+                       for k in ('baseline_hash', 'case_content_hash'))
+                or bool(quality['context_id']) != bool(quality['context_hash'])
+                or quality['context_hash'] and not re.fullmatch(r'[0-9a-f]{64}', quality['context_hash'])):
+            raise ValueError('case_execution_quality_invalid')
     if not isinstance(value['script_commit'], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value['script_commit']):
         raise ValueError("formal_script_commit_required")
     for key in ("source_text_hash", "inputs_hash", "environment_hash"):
