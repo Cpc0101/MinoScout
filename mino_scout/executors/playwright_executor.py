@@ -1186,7 +1186,9 @@ class PlaywrightExecutor:
             )
             return self._ok(event, started_at, t0, f"新开 Tab {str(page.url or '')[:80]}", execution_started="yes")
         except Exception as exc:
-            return self._fail(event, started_at, t0, f"新开 Tab 失败: {exc}")
+            result = self._fail(event, started_at, t0, f"新开 Tab 失败: {exc}")
+            result.raw_response["executor_failure"] = _script_failure(exc, phase="open_tab")
+            return result
 
     def _upload_file(self, event: PlanEvent, page, started_at: str, t0: float) -> EventResult:
         p = event.params or {}

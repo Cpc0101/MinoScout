@@ -50,6 +50,7 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
                 or result.get("assertions", 0) < 1
                 or result.get("case_lifecycle_completed") is not True
                 or result.get("source_coverage", {}).get("missing")
+                or result.get("inconclusive_steps")
                 or result.get("write_stopped")):
             raise ValueError("checkpoint_matching_execution_required")
     receipt = {"checkpoint_id": command["request_id"], "task_id": task, "session_id": attempt,

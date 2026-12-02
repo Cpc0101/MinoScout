@@ -16,6 +16,7 @@ from mino_scout.tools.update.http_fetch import download_file, fetch_json
 from mino_scout.tools.update.install_plan import parse_layers_txt, plan_scout_update
 from mino_scout.tools.keep_alive.log import SLog
 from mino_scout.tools.update import update_progress as UP
+from mino_scout.tools.update.version_order import compare_versions
 
 TAG = "SelfUpdate"
 
@@ -94,12 +95,20 @@ def check_update(*, manifest_url: str = "") -> dict[str, Any]:
     release_tag = str(manifest.get("release_tag") or item.get("release_tag") or "").strip()
     if not release_tag and latest:
         release_tag = "v" + latest
-    available = plan.get("mode") != "up-to-date"
+    ordering = compare_versions(current, latest)
+    relation = {None: 'unknown', -1: 'upgrade', 0: 'same', 1: 'local_ahead'}[ordering]
+    available = ordering in (-1, 0) and plan.get("mode") != "up-to-date"
+    if ordering is None or ordering > 0:
+        plan = {'mode': relation, 'reason': 'version_comparison_unknown' if ordering is None
+                else 'remote_release_older_than_installed', 'bytes': 0, 'steps': []}
     return {
         "ok": True,
         "update_available": bool(available),
         "current": current,
         "latest": latest,
+        "version_relation": relation,
+        "downgrade_available": ordering == 1,
+        "state": 'unknown' if ordering is None else 'update_available' if available else 'current',
         "build_id": build_id,
         "release_tag": release_tag,
         "mode": str(plan.get("mode") or ""),
@@ -107,7 +116,7 @@ def check_update(*, manifest_url: str = "") -> dict[str, Any]:
         "bytes": int(plan.get("bytes") or 0),
         "layers": [str(step.get("layer") or "") for step in plan.get("steps") or []],
         "manifest_url": url,
-        "requires_confirmation": True,
+        "requires_confirmation": bool(available),
     }
 
 
@@ -250,6 +259,11 @@ def run_update(*, manifest_url: str = "", inplace: bool | None = None) -> dict[s
     UP.emit("plan", label="读取 manifest", percent=5)
     manifest = fetch_json(url)
     item = pick_manifest_item(manifest)
+    from mino_scout.tools.update.app_version import read_app_semver
+    ordering = compare_versions(read_app_semver(), item.get('version') or manifest.get('version'))
+    if ordering is None or ordering > 0:
+        raise RuntimeError('version_comparison_unknown' if ordering is None else
+                           'remote_release_older_than_installed; use an explicitly audited fixed rollback')
     installed = installed_layers(prefix)
     plan = plan_scout_update(item, installed, bin_dir=bin_dir if bin_dir.is_dir() else None)
 

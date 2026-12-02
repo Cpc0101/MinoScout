@@ -35,33 +35,49 @@ def _identity(account, field):
     return value
 
 
-def _verify_identity(app, control, value, timeout_ms, *, ready=False):
-    """Exact identity match; preparation checks never count as business assertions."""
-    from mino_scout.platform.web.script import observe_control
+def _selector(app, control):
     if not isinstance(control, str) or not control:
         raise _abort("需要指定显示账号身份的控件", "web_auth_identity_control_required")
     from mino_scout.runtime.deterministic import control_selector
+    if app._control_cell(control).get("selectors"):
+        raise _abort("认证校验需要冻结的精确定位", "web_auth_identity_control_invalid")
     selector = control_selector(app, control)
     if selector.get("kind") not in {"css", "test_id", "role"}:
         raise _abort("身份校验需要确定性 Web 定位", "web_auth_identity_control_invalid")
+    if selector.get("name_regex") or selector.get("candidates"):
+        raise _abort("认证校验需要冻结的精确定位", "web_auth_identity_control_invalid")
+    return selector
+
+
+def _verify_identity(app, control, value, timeout_ms, *, ready=False):
+    """Exact identity match; preparation checks never count as business assertions."""
+    from mino_scout.platform.web.script import observe_control
+    selector = _selector(app, control)
     end = time.monotonic() + timeout_ms / 1000
     while True:
         app._guard()
         observation = observe_control(app, selector)
         nodes = observation.get("nodes") or []
-        if observation.get("count") == 1 and len(nodes) == 1 and nodes[0].get("visible") and (ready or
+        unique = (observation.get("complete", True) is True and observation.get("count") == 1
+                  and len(nodes) == 1 and nodes[0].get("visible") is True)
+        if unique and (ready or
             str(nodes[0].get("text") or "").strip() == value or str(nodes[0].get("value") or "") == value):
             return
         if time.monotonic() >= end:
-            if ready:
-                raise _abort("目标页控件未就绪", "web_entry_not_ready")
-            raise _abort("恢复后的账号身份未通过校验", "web_auth_identity_mismatch")
+            has_identity = unique and (str(nodes[0].get("text") or "").strip()
+                                       or str(nodes[0].get("value") or ""))
+            code = "web_entry_not_ready" if ready else (
+                "web_auth_identity_mismatch" if has_identity else "web_auth_identity_unverified")
+            error = _abort("目标页控件未就绪" if ready else "恢复后的账号身份未通过校验", code)
+            error.details = {"observation_complete": observation.get("complete", True) is True,
+                             "matched_count": observation.get("count"), "unique_visible": unique}
+            raise error
         from mino_scout.platform.web.playwright_hub import get_hub
         identity = app.identity
         get_hub().current_page(
             app._sn, run_id=app.run_id, actor=identity.get("actor", ""),
             context_id=identity.get("context_id", ""), page_id=identity.get("page_id", ""),
-        ).wait_for_timeout(100)
+        ).wait_for_timeout(min(100, max(1, int((end - time.monotonic()) * 1000))))
 
 
 def _timeout(value):
@@ -102,48 +118,72 @@ def launch(app, uri, account, auth, identity_control, identity_field, ready_cont
     value = _identity(account, identity_field)
     if not identity_control or not ready_control:
         raise _abort("认证启动需要 identity_control 和 ready_control", "web_auth_entry_checks_required")
-    # Validate controls before changing browser state.
-    app._control_cell(identity_control)
-    app._control_cell(ready_control)
-    snapshot = app._callback("script.callback", {"op": "web_auth_get", **lease}, 15)
-    state = snapshot.get("state")
-    if state != "available":
-        raise _abort(f"认证快照{ {'missing': '未准备', 'expired': '已过期', 'invalidated': '已失效'}.get(state, '不可用') }", "web_auth_" + str(state or "unavailable"))
-    credential = snapshot.get("credential") or {}
-    if credential.get("identity_field") != identity_field or credential.get("identity_value") != value:
-        raise _abort("认证快照与指定账号身份不一致", "web_auth_identity_mismatch")
-    register_secrets(credential)
-    params["credential"] = credential
-    params["fresh_context"] = True
-    app._device("launch_app", params)
+    stage, snapshot = "controls", {}
+    identity_verified, ready_verified = False, False
     try:
+        _selector(app, identity_control)
+        _selector(app, ready_control)
+        stage = "snapshot"
+        snapshot = app._callback("script.callback", {"op": "web_auth_get", **lease}, 15)
+        state = snapshot.get("state")
+        if state != "available":
+            raise _abort(f"认证快照{ {'missing': '未准备', 'expired': '已过期', 'invalidated': '已失效'}.get(state, '不可用') }", "web_auth_" + str(state or "unavailable"))
+        credential = snapshot.get("credential") or {}
+        if credential.get("identity_field") != identity_field or credential.get("identity_value") != value:
+            raise _abort("认证快照与指定账号身份不一致", "web_auth_identity_mismatch")
+        register_secrets(credential)
+        params["credential"] = credential
+        params["fresh_context"] = True
+        stage = "launch"
+        app._device("launch_app", params)
+        stage = "identity"
         _verify_identity(app, identity_control, value, timeout_ms)
+        identity_verified = True
+        stage = "readiness"
+        _verify_identity(app, ready_control, "", timeout_ms, ready=True)
+        ready_verified = True
+        stage = "entry"
+        from mino_scout.platform.web.playwright_hub import get_hub
+        identity = app.identity
+        actual_url = get_hub().current_page(
+            app._sn, run_id=app.run_id, actor=identity.get("actor", ""),
+            context_id=identity.get("context_id", ""), page_id=identity.get("page_id", ""),
+        ).url
+        if origin(actual_url) != origin(url):
+            raise _abort("目标页跳转到其他环境", "web_uri_origin_mismatch")
+        if not same_entry_url(actual_url, url):
+            raise _abort("当前 URI 与指定用例入口不一致", "web_entry_uri_mismatch")
+        return _report(app, "web_auth_restore", started, {"account_id": account.id, "revision": snapshot["revision"],
+            "requested_url": url, "actual_url": actual_url, "identity_verified": True, "ready_control": ready_control})
     except Exception as exc:
         from mino_scout.runtime.script_exec import ScriptAbort
-        # Cancellation, locator errors, and transport faults are not proof of expired auth.
-        if isinstance(exc, ScriptAbort) and exc.reason_code == "web_auth_identity_mismatch":
-            app._callback("script.callback", {"op": "web_auth_invalidate", **lease, "revision": snapshot["revision"]}, 15)
-            _report_failure(app, started, snapshot, exc.reason_code)
+        reason = exc.reason_code if isinstance(exc, ScriptAbort) else "web_auth_preparation_error"
+        diagnostics = {"stage": stage, "reason_code": reason, "revision": snapshot.get("revision"),
+                       "identity_verified": identity_verified, "ready_verified": ready_verified,
+                       "business_verified": False}
+        if isinstance(exc, ScriptAbort):
+            exc.details["auth_preparation"] = diagnostics
+        # Missing/ambiguous controls, transport faults and cancellation do not prove stale auth.
+        if stage == "identity" and reason == "web_auth_identity_mismatch":
+            try:
+                app._callback("script.callback", {"op": "web_auth_invalidate", **lease,
+                                                   "revision": snapshot["revision"]}, 15)
+                diagnostics["invalidation"] = "completed"
+            except Exception:
+                diagnostics["invalidation"] = "unconfirmed"
+        try:
+            _report_failure(app, started, diagnostics)
+        except Exception:
+            # Reporting must not replace the original execution/unknown-write error.
+            if isinstance(exc, ScriptAbort):
+                exc.details["auth_preparation"]["diagnostic_recorded"] = False
         raise
-    _verify_identity(app, ready_control, "", timeout_ms, ready=True)
-    from mino_scout.platform.web.playwright_hub import get_hub
-    identity = app.identity
-    actual_url = get_hub().current_page(
-        app._sn, run_id=app.run_id, actor=identity.get("actor", ""),
-        context_id=identity.get("context_id", ""), page_id=identity.get("page_id", ""),
-    ).url
-    if origin(actual_url) != origin(url):
-        raise _abort("目标页跳转到其他环境", "web_uri_origin_mismatch")
-    if not same_entry_url(actual_url, url):
-        raise _abort("当前 URI 与指定用例入口不一致", "web_entry_uri_mismatch")
-    return _report(app, "web_auth_restore", started, {"account_id": account.id, "revision": snapshot["revision"],
-        "requested_url": url, "actual_url": actual_url, "identity_verified": True, "ready_control": ready_control})
 
 
-def _report_failure(app, started, snapshot, reason):
+def _report_failure(app, started, diagnostics):
     from mino_scout.runtime.script_exec import ActionResult
     app._report("web_auth_restore", ActionResult(ok=False, status="blocked", summary="认证准备未通过",
-        data={"revision": snapshot.get("revision"), "reason_code": reason}), "playwright", int((time.monotonic() - started) * 1000))
+        data=diagnostics), "playwright", int((time.monotonic() - started) * 1000))
 
 
 def register_secrets(value):

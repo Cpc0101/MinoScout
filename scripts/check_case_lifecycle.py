@@ -180,6 +180,34 @@ def runtime_smoke(base):
             assert result['status']=='failed' and notes(store,payload)[-1]=='project_post',result
             _,result=execute(good)
             assert result['status']=='completed',result
+            # The production debug worker automatically budgets read-only fragments;
+            # changing source bytes or request IDs is not fresh UI evidence.
+            def fragment(index):
+                request='probe-' + str(index)
+                debug_commands.submit(store,payload.task_id,payload.attempt_id,{'client_request_id':request,
+                    'code':"RUN_PURPOSE = 'authoring'\nMODEL_POLICY = {'mode': 'off'}\napp.hierarchy()\n# " + str(index)})
+                return wait_for(lambda:debug_commands.current(store,payload.task_id,payload.attempt_id,request),
+                    lambda r:r and r['state']=='completed')['result']
+            for index in range(4):
+                result=fragment(index)
+                assert result['status']==('blocked' if index==3 else 'completed'),result
+            assert result['reason_code']=='investigation_no_progress',result
+            def write_fragment(request):
+                before=len(channel.writes)
+                debug_commands.submit(store,payload.task_id,payload.attempt_id,{'client_request_id':request,
+                    'code':"RUN_PURPOSE = 'authoring'\nMODEL_POLICY = {'mode':'off'}\napp.launch()"})
+                result=wait_for(lambda:debug_commands.current(store,payload.task_id,payload.attempt_id,request),
+                    lambda r:r and r['state']=='completed')['result']
+                return before,result
+            before,result=write_fragment('blocked-write')
+            assert result['reason_code']=='investigation_no_progress' and result['execution_started']=='no',result
+            assert len(channel.writes)==before, 'No-progress cannot start another write on the same path'
+            core._hierarchy_fields=lambda *args,**kw: (P.EventStatus.PASS,
+                {'nodes':[{'text':'CHANGED','visible':True}], 'observation':{'truncated':False}})
+            result=fragment(4)
+            assert result['status']=='completed',result
+            before,result=write_fragment('fresh-write')
+            assert result['status']=='completed' and len(channel.writes)>before,result
         finally:
             stop.set();thread.join(timeout=10);os.chdir(old_cwd)
         assert not thread.is_alive() and not errors,errors
@@ -187,7 +215,7 @@ def runtime_smoke(base):
         data=root/('fixture.'+extension);data.write_text('first')
         before=source_snapshot(root)[2];data.write_text('second')
         assert before!=source_snapshot(root)[2]
-    print('PASS: formal hooks, actual observations, static admission, failed assertions, real debug queue, full lifecycle checkpoint and cleanup preservation')
+    print('PASS: formal hooks, actual observations, static admission, failed assertions, real debug queue, full lifecycle checkpoint, cleanup preservation and automatic repeated-fragment stop/recovery')
 
 
 def mail_smoke():

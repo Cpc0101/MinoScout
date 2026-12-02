@@ -1,7 +1,7 @@
 """Compact business projection. Raw events remain diagnostic evidence."""
 from __future__ import annotations
 
-_AUTOMATION = {"locator_missing", "control_unknown", "locator_not_found", "locator_ambiguous", "method_unknown",
+_AUTOMATION = {"investigation_no_progress", "inconclusive", "locator_exploration_denied", "authoring_requires_debug", "assertion_downgrade_denied", "workspace_version_conflict", "locator_missing", "control_unknown", "locator_not_found", "locator_ambiguous", "method_unknown",
                "script_failed", "action_mapping_missing", "action_mapping_invalid", "action_coverage_missing", "step_empty", "obligation_required", "obligation_invalid", "observation_required", "observation_stale",
                "observation_value_mismatch", "knowledge_mapping_missing", "knowledge_mapping_invalid", "knowledge_coverage_missing",
                "execution_contract_required", "execution_contract_invalid", "execution_contract_mismatch", "script_admission_failed", "check_empty", "check_page_only", "assertion_missing", "model_policy_denied", "model_policy_invalid",
@@ -55,7 +55,7 @@ def _describe(row):
 
 
 def attribution(status, reason):
-    if reason in {"data_missing", "fact_unavailable", "prerequisite_unavailable", "resource_account_missing", "resource_busy", "otp_requires_human", "otp_environment_unavailable", "nexus_rejected", "nexus_unreachable", "tested_build_mismatch", "tested_build_unverified"}:
+    if reason in {"environment_precondition_failed", "shared_precondition_blocked", "shared_precondition_wait_timeout", "phase_timeout", "data_missing", "fact_unavailable", "prerequisite_unavailable", "resource_account_missing", "resource_busy", "otp_requires_human", "otp_environment_unavailable", "nexus_rejected", "nexus_unreachable", "tested_build_mismatch", "tested_build_unverified"}:
         return "blocked"
     if reason in _AUTOMATION:
         return "automation"
@@ -76,10 +76,10 @@ def build_report(meta, outcome, events):
         observed = [(seq, row) for seq, row in assertions if row.get("source_ref") == ref]
         # A later passing page assertion must never hide an earlier business failure.
         failed = [(seq, row) for seq, row in observed if row.get("status") == "fail"]
-        unknown = [(seq, row) for seq, row in observed if row.get("status") not in {"pass", "fail", "accepted"}]
+        unknown = [(seq, row) for seq, row in observed if row.get("status") not in {"pass", "fail"}]
         chosen = (failed or unknown or observed)
         seq, row = chosen[0] if failed or unknown else chosen[-1] if chosen else (0, {})
-        status = "pass" if row.get("status") == "accepted" else row.get("status", "not_run") if not observed or row.get("status") in {"pass", "fail", "unknown", "accepted"} else "unknown"
+        status = "unknown" if row.get("status") == "accepted" else row.get("status", "not_run") if not observed or row.get("status") in {"pass", "fail", "unknown"} else "unknown"
         reason = str(row.get("reason_code") or ("assertion_failed" if status == "fail" else ""))
         descriptions = [_describe(value) for _, value in failed + unknown + [pair for pair in observed if pair[1].get("status") == "pass"]]
         expected_text = "\n".join(value[0] for value in descriptions) if descriptions else _short(clause.get("text"))
@@ -127,11 +127,13 @@ def build_report(meta, outcome, events):
     failure = {"source_ref": failure_ref, "title": str(outcome.get("failure_title") or "")[:300],
                "actual": _short(outcome.get("summary")), "event_seq": failures[0][0] if failures else 0}
     auxiliary = [row for _, row in assertions if row.get("source_ref") not in {str(c.get("id") or "") for c in expectations}]
-    auxiliary_counts = {"total": len(auxiliary), "pass": sum(r.get("status") in {"pass", "accepted"} for r in auxiliary),
+    auxiliary_counts = {"total": len(auxiliary), "pass": sum(r.get("status") == "pass" for r in auxiliary),
                         "fail": sum(r.get("status") == "fail" for r in auxiliary),
-                        "unknown": sum(r.get("status") not in {"pass", "fail", "accepted"} for r in auxiliary)}
+                        "unknown": sum(r.get("status") not in {"pass", "fail"} for r in auxiliary)}
     purpose = "preparation" if (meta.get("source_context") or {}).get("purpose") == "prepare" else meta.get("run_purpose", "unclassified")
     return {"version": 1, "run_purpose": purpose, "counts": counts,
+            "inconclusive_steps": list(outcome.get("inconclusive_steps") or [])[:100],
+            "candidate_matches": sum(row.get("status") == "accepted" for _, row in assertions),
             "auxiliary_assertions": auxiliary_counts,
             "context": {key: str(meta.get(key) or "") for key in ("task_id", "session_id", "attempt_id", "case_id", "node_id", "revision", "script_path", "source_hash", "contract_hash", "source_text_hash")},
             "items": entries[:50], "items_truncated": len(entries) > 50,

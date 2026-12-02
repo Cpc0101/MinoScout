@@ -25,5 +25,15 @@ def bind_assertion(case, obligation, observation, checker, evidence):
     declared = set(case._knowledge_mapping.get(case._source_ref, []))
     if not set(item['knowledge_refs']) <= declared:
         raise ScriptAbort('校验点缺关键知识映射', reason_code='verification_knowledge_missing', status='blocked')
+    context = (observation or {}).get('calibration_scope')
+    if context is None and isinstance(evidence.get('actual'), dict):
+        context = evidence['actual'].get('calibration_scope')
+    calibration = {}
+    if context is not None:
+        keys = {'path_id', 'uncertainty', 'app_id', 'platform', 'environment', 'surface', 'build', 'role', 'tenant', 'locale', 'feature_flags_hash', 'inputs_hash'}
+        if (not isinstance(context, dict) or set(context) != keys
+                or any(not isinstance(v, str) or (k != 'surface' and not v) or len(v) > 256 for k, v in context.items())):
+            raise ScriptAbort('校准条件观察不完整', reason_code='observation_insufficient', status='blocked')
+        calibration = {'calibration_scope': deepcopy(context)}
     return {'verification_binding': {'plan_hash': execution_digest(plan), 'object': deepcopy(obj),
-            'triggers': matched, 'observation_serial': observation['serial']}, 'knowledge_refs': item['knowledge_refs']}
+            'triggers': matched, 'observation_serial': observation['serial'], **calibration}, 'knowledge_refs': item['knowledge_refs']}

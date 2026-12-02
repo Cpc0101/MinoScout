@@ -108,6 +108,19 @@ def dispose_handle(handle: Any) -> None:
         pass
 
 
+def role_pattern(params):
+    regex = params.get("role_name_regex")
+    if regex is None:
+        return exact_visible_pattern(str(params.get("role_name") or ""))
+    from mino_scout.runtime.script_exec import ScriptAbort
+    if not isinstance(regex, str) or not regex or len(regex) > 256:
+        raise ScriptAbort("role_name_regex 无效", reason_code="locator_invalid", status="blocked")
+    try:
+        return re.compile(regex)
+    except re.error as exc:
+        raise ScriptAbort("role_name_regex 无效", reason_code="locator_invalid", status="blocked") from exc
+
+
 def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str = "") -> Any | None:
     """按 css → testid → 文案角色链解析第一个可用 locator。"""
     p = _p(params)
@@ -118,7 +131,7 @@ def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str =
         if css:
             loc = scope.locator(css)
         elif p.get("role"):
-            pattern = exact_visible_pattern(str(p.get("role_name") or ""))
+            pattern = role_pattern(p)
             if pattern is None:
                 raise ScriptAbort("动态对象缺少明确文案", reason_code="locator_missing", status="blocked")
             loc = scope.get_by_role(str(p["role"]), name=pattern)

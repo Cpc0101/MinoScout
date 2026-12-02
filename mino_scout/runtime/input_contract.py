@@ -69,7 +69,8 @@ def runtime_input_capabilities() -> list[dict[str, Any]]:
                      'observation_bound_assertion', 'atomic_expectations', 'reviewed_knowledge']})
     rows.append({"id": "case.flow", "executor": "core", "platform_scope": "all", "platforms": [],
                  "contract_version": 1, "features": ["phase_budgets", "readonly_reconcile",
-                     "shared_require", "debug.wait", "record.wait", "record.network"]})
+                     "shared_require", "debug.wait", "record.wait", "record.network",
+                     "investigation_progress", "automatic_fragment_progress", "calibration_context"]})
     from mino_scout.tools.update.app_version import process_build_identity
     for row in rows:
         row["build"] = process_build_identity()

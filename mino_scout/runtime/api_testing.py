@@ -240,6 +240,17 @@ class CaseApi:
         if writing and getattr(case, '_recipe_inspecting', False):
             _abort(case, 'recipe_inspection_wrote', '配方 inspect 禁止 HTTP 写请求')
         if writing:
+            latched = getattr(case, '_debug_write_error', None) or case._latched_error
+            if latched:
+                raise latched
+            if case.authoring:
+                from mino_scout.runtime.investigation_progress import context_key
+                progress = getattr(case, '_investigation_progress_blocks', {}).get(context_key(case, identity={}))
+                if progress:
+                    from mino_scout.runtime.script_exec import ScriptAbort
+                    raise ScriptAbort('当前调查路径没有新事实，先读取或继续独立路径',
+                        reason_code='investigation_no_progress', status='blocked',
+                        details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
             connected = getattr(case.core, '_record_connection', None)
             if connected is not None and not connected.is_set():
                 _abort(case, 'nexus_unreachable', 'API 写请求前必须确认执行连接')

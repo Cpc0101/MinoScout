@@ -171,6 +171,14 @@ class RecordStore:
         seq = row["seq"] + 1
         db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (attempt_id, seq, time.time(), event_type, _json(data)))
         db.execute("UPDATE attempts SET seq=?,summary_version=summary_version+1 WHERE attempt_id=?", (seq, attempt_id))
+        if event_type == 'tool/result':
+            metadata = json.loads(row['metadata'])
+            if not metadata.get('first_unknown_write'):
+                from mino_scout.runtime.write_failure_origin import origin
+                first = origin(event_type, data, seq, metadata)
+                if first:
+                    metadata['first_unknown_write'] = first
+                    db.execute('UPDATE attempts SET metadata=? WHERE attempt_id=?', (_json(metadata), attempt_id))
         if event_type.startswith("network/") and data.get("request_id"):
             from mino_scout.runtime.network_records import update
             update(db, attempt_id, seq, data)
@@ -215,7 +223,7 @@ class RecordStore:
                 "detail_availability": "available", "failure_stage": meta.get("failure_stage", ""),
                 "elapsed_ms": int(max(0, (row["finished_at"] or time.time()) - row["started_at"]) * 1000) if row["started_at"] else 0,
                 "run_purpose": meta.get("run_purpose", "unclassified"),
-                **{k: meta[k] for k in ("execution_kind", "workspace", "execution_workspace", "source_workspace", "output_workspace", "debug_state", "debug_last_command", "workspace_hash", "debug_origin", "debug_origin_matched") if k in meta},
+                **{k: meta[k] for k in ("execution_kind", "workspace", "execution_workspace", "source_workspace", "output_workspace", "debug_state", "debug_last_command", "workspace_hash", "debug_origin", "debug_origin_matched", "first_unknown_write") if k in meta},
                 "execution_started": meta.get("execution_started", "unknown" if meta.get("execution_kind") == "debug" else "no"),
                 **{key: meta[key] for key in ("execution_stopped", "browser_closed", "scout_process_generation") if key in meta},
                 **({"otp_wait": meta["otp_wait"]} if "otp_wait" in meta else {}),
@@ -289,6 +297,9 @@ class RecordStore:
             if row["state"] in TERMINAL:
                 raise ValueError("record_sealed")
             meta = json.loads(row["metadata"])
+            if (meta.get('first_unknown_write') and 'first_unknown_write' in changes
+                    and changes['first_unknown_write'] != meta['first_unknown_write']):
+                raise ValueError('write_failure_origin_immutable')
             meta.update(scrub(changes))
             db.execute("UPDATE attempts SET metadata=? WHERE attempt_id=?", (_json(meta), attempt_id))
             self._append(db, attempt_id, "run/snapshot", changes)
@@ -533,7 +544,13 @@ class Recorder:
         encoded = _json(data).encode()
         if len(encoded) > 262144:
             artifact = self.store.artifact(self.task_id, self.attempt_id, encoded, "application/json")
-            data = {key: data[key] for key in ("action_seq", "effect_class", "capability_id", "status", "source_ref", "source_hash", "step_id", "observation_id", "assertion_id", "checker", "app") if key in data}
+            from mino_scout.runtime.write_failure_origin import origin
+            first = origin(event_type, data, 0, {})
+            data = {key: data[key] for key in ("action_seq", "effect_class", "capability_id", "status", "source_ref", "source_hash", "step_id", "observation_id", "assertion_id", "checker", "app", "reason_code", "elapsed_ms") if key in data}
+            if first:
+                data['data'] = {'execution': {k: first[k] for k in ('execution_started', 'reason_code', 'phase')}}
+                if first.get('executor_failure'):
+                    data['data']['executor_failure'] = first['executor_failure']
             data.update(artifact, detail_in_artifact=True)
         return self.store.append(self.task_id, self.attempt_id, event_type, data)
 

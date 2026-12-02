@@ -90,7 +90,7 @@ def check():
         platform="web", target_package=base, username="fixture-user")
     required_capabilities = []
     case = SimpleNamespace(_platform="web", app_id="app-a", _accounts_by_slot={"default": account},
-                           _sn="webfixture", run_id="fixture", _latched_error=None)
+                           _sn="webfixture", run_id="fixture", _latched_error=None, authoring=False)
     case._require_web_capability = required_capabilities.append
     app = App.__new__(App)
     app._case, app._url, app._package, app._web_resolution = case, base, base, ""

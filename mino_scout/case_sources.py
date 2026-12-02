@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import zipfile
@@ -23,6 +24,14 @@ def _column_index(cell):
     if index > 256:
         raise ValueError("source_column_limit_exceeded")
     return index - 1
+
+
+def _column_name(index):
+    value, name = index + 1, ''
+    while value:
+        value, digit = divmod(value - 1, 26)
+        name = chr(ord('A') + digit) + name
+    return name
 
 
 def xlsx_table(content, worksheet):
@@ -129,35 +138,75 @@ def _cli_data(args):
 
 
 def _sheet_rows(identity, spreadsheet, sheet_id, cell_range):
-    data = _cli_data(["sheets", "+cells-get", "--as", identity, "--spreadsheet-token", spreadsheet,
-        "--sheet-id", sheet_id, "--range", cell_range, "--format", "json"])
-    ranges = data.get("ranges") if isinstance(data, dict) else None
-    if not isinstance(data, dict) or data.get("has_more") is True or not isinstance(ranges, list) or len(ranges) != 1 or not isinstance(ranges[0], dict):
-        raise ValueError("source_sheets_incomplete")
-    block = ranges[0]
-    if block.get("truncated") is True or not isinstance(block.get("cells"), list):
-        raise ValueError("source_sheets_incomplete")
+    cell_range = _bounded_range(cell_range)
+    match = re.fullmatch(r'([A-Z]+)([1-9][0-9]*):([A-Z]+)([1-9][0-9]*)', cell_range)
+    left, top, right, bottom = match[1], int(match[2]), match[3], int(match[4])
+    width = _column_index(right + '1') - _column_index(left + '1') + 1
     table = []
-    for row in block["cells"]:
-        if not isinstance(row, list) or len(table) >= MAX_ROWS:
-            raise ValueError("source_table_size_invalid")
-        values = []
-        for cell in row:
-            value = cell.get("value") if isinstance(cell, dict) else ""
-            if value is None:
-                value = ""
-            elif not isinstance(value, (str, int, float, bool)):
-                value = str(value)
-            values.append(value)
-        table.append(values)
+    provider_revision, revision_seen = None, False
+
+    def page(start, end):
+        nonlocal provider_revision, revision_seen
+        requested = f'{left}{start}:{right}{end}'
+        data = _cli_data(["sheets", "+cells-get", "--as", identity, "--spreadsheet-token", spreadsheet,
+            "--sheet-id", sheet_id, "--range", requested, "--include", "value", "--format", "json"])
+        blocks = data.get('ranges') if isinstance(data, dict) else None
+        if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
+            raise ValueError('source_sheets_incomplete')
+        block = blocks[0]
+        actual = str(block.get('actual_range') or block.get('range') or '').replace('$', '')
+        if '!' in actual:
+            tab, actual = actual.rsplit('!', 1)
+            if tab.strip("'") != sheet_id:
+                raise ValueError('source_sheet_identity_invalid')
+        if start == end and left == right and actual == f'{left}{start}':
+            actual = requested
+        if data.get('has_more') is True or block.get('truncated') is True or actual != requested:
+            if start == end:
+                raise ValueError('source_sheets_incomplete')
+            middle = (start + end) // 2
+            return page(start, middle) + page(middle + 1, end)
+        cells = block.get('cells')
+        if not isinstance(cells, list) or len(cells) != end - start + 1:
+            raise ValueError('source_sheets_incomplete')
+        row_indices, col_indices = block.get('row_indices'), block.get('col_indices')
+        expected_rows = list(range(start, end + 1))
+        first_col = _column_index(left + '1')
+        expected_cols = [_column_name(first_col + offset) for offset in range(width)]
+        if (not isinstance(row_indices, list) or any(type(i) is not int for i in row_indices)
+                or row_indices != expected_rows or col_indices != expected_cols):
+            raise ValueError('source_sheet_coordinates_invalid')
+        revision = data.get('revision')
+        if revision is not None and not (type(revision) is int and revision >= 0
+                or isinstance(revision, str) and 0 < len(revision) <= 128):
+            raise ValueError('source_sheet_revision_invalid')
+        if revision_seen and revision != provider_revision:
+            raise ValueError('source_sheets_changed_during_read')
+        provider_revision, revision_seen = revision, True
+        rows = []
+        for row in cells:
+            if not isinstance(row, list) or len(row) != width or any(not isinstance(c, dict) for c in row):
+                raise ValueError('source_sheets_incomplete')
+            values = []
+            for cell in row:
+                value = cell.get('value')
+                values.append('' if value is None else value if isinstance(value, (str, int, float, bool))
+                              else str(value))
+            rows.append(values)
+        return rows
+
+    # Keep styles/formulas out of case text and preserve blank rows between pages.
+    size = 0
+    for start in range(top, bottom + 1, 64):
+        rows = page(start, min(start + 63, bottom))
+        size += len(json.dumps(rows, ensure_ascii=False).encode('utf-8'))
+        if size > MAX_BYTES:
+            raise ValueError('source_file_size_invalid')
+        table.extend(rows)
     while table and not any(str(cell).strip() for cell in table[-1]):
         table.pop()
-    # The CLI knows which cells Feishu actually answered. Keeping it lets callers
-    # detect a configuration that only covers part of the sheet before execution.
-    return {"table": table,
-            "requested_range": cell_range,
-            "actual_range": str(block.get("actual_range") or block.get("range") or cell_range),
-            "row_count": len(table)}
+    return {'table': table, 'requested_range': cell_range,
+            'actual_range': cell_range, 'row_count': len(table), 'provider_revision': provider_revision}
 
 
 def _read_sheets_cli(params):
@@ -203,7 +252,8 @@ def _read_sheets_cli(params):
     last = snapshots[1]
     return {"complete": True, "table": last["table"], "sheet_id": sheet_id,
             "requested_range": last["requested_range"], "actual_range": last["actual_range"],
-            "row_count": last["row_count"], "consistency": "conservative_double_read"}
+        "row_count": last["row_count"], "provider_revision": last["provider_revision"],
+        "consistency": "conservative_double_read"}
 
 
 def _wiki_spreadsheet(access_token, wiki_token):

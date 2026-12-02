@@ -1167,6 +1167,10 @@ REGISTER / HEARTBEAT 增加 `record_api_version`（缺省 0；支持此节的节
 
 assertions 的规范计数为 total/pass/fail/unknown；接收端兼容旧 assertions/passed/failed/inconclusive，不能过滤掉规范计数。摘要可带 test_report（version=1）：run_purpose=authoring|verification|regression|preparation|unclassified、按原文预期聚合的 counts(total/pass/fail/unknown/not_run)、有界 items(source_ref/title/status/expected/actual/checker/event_seq/artifact_id/reason_code/attribution)、items_truncated、总归因与 reason_code、可选 context(task_id/session_id/attempt_id/case_id/node_id/revision/script_path/source_hash)、auxiliary_assertions(total/pass/fail/unknown)、failure(source_ref/title/actual/event_seq)、model_usage(calls/llm_calls/vlm_calls/elapsed_ms/total_tokens/usage_complete)。缺 token 用量为 null；断言数量不等于预期或用例数量。suspected_product 只表示业务差异待归因。索引最多 100 项，Scout 当前最多展开 50 项；完整事件仍在执行节点。没有该字段的历史记录保留原有读取，不凭已加载的一页推断完整结论。
 
+#### 原未知写引用
+
+执行摘要可带 `first_unknown_write`，由原 `tool/result` 在事件同一事务首次登记，保存 event_seq/action_seq/capability_id/request_id/reason_code/execution_started/phase/elapsed_ms/source_ref/source_hash；可附仅枚举类别的 executor_failure.v1（contract/phase/category）。后续片段和封存不覆盖；字段缺失的旧记录不伪造、不补写历史。它是原事件定位索引，不是业务判定、写结果已知、停止证明或释放授权。导航异常类别只作诊断，未知写三值边界与隔离规则不变，异常正文/输入不进入类别索引。
+
 ### 摘要确认与恢复
 
 Scout 通过新的 EXECUTE `record.sync` 发送摘要（params 直接为摘要）。Nexus 校验已持久化的任务/attempt/节点/用户归属，持久更新后返回 data `{attempt_id, ack_version}`。summary_version 单调递增，旧版本不能覆盖新版本，终态之后仍接受合法补报。执行终态和待补报消息在本地同一事务落盘；Scout 重连使用新信封补报，不能把旧连接 RESULT 直接重放。ACK 仅表示索引已保存，不表示明细已备份上云。
@@ -1568,3 +1572,29 @@ Nexus 对显式阶段预算在业务派发前拒绝不支持节点（started=no�
 - REGISTER/HEARTBEAT 插件项声明 `mcp.figma.design_read_version=1`、`cli.feishu|meego.cli_knowledge_version=1`，Nexus仅保留相应插件的整数1。缺字段是未知，不能按 Scout 版本猜能力。
 
 Nexus导入验证哈希、file/version/root scope和来源节点锚点，将完整快照保存到既有不可变 DocumentRevision；request_id重放返回原修订，不再读取上游，参数变更拒绝。质量上下文冻结 `design_nodes/design_interactions/design_flows/design_gaps`；旧包不随文档更新变化。语义差异仅比较同一document/file/root scope，版本号变化本身不算业务变化，换范围是未知影响，不自动缩减执行用例。
+
+
+## 编写探索与正式组件冻结（2026-12-02）
+
+不新增顶层协议字段。探索权限来自 debug execution lane，不来自脚本自行声明 RUN_PURPOSE。只有 debug/authoring 且无正式 execution_contract 时可记录非断言 inconclusive 并继续独立探针；未知写、取消、预算和断言失败仍保留原错误。正式下发 authoring 探针在设备动作前 blocked/authoring_requires_debug。
+
+正式脚本使用随 script_commit 冻结并经 Scout 证据验证的单一定位。role name_regex 或备用 selectors 的候选探索在正式执行中 blocked/locator_exploration_denied；零／多命中不自动挑选或坐标降级。inconclusive 正式调用记录后锁定 blocked；check 不能降级。回执与 test_report 带有界 inconclusive_steps（步骤、source_ref、原因、证据字段），不计原文覆盖或 path_validated，也不能产生业务 PASS。旧节点未知该能力，不按版本猜测已经支持。
+
+## 来源／运行校准与候选统计（2026-12-02）
+
+复用既有workflow SQL state、HTTP/MCP、Scout assertion/result，不新增设备协议顶层字段。
+test_report 可选非负整数 candidate_matches；accepted 非业务通过，纳入unknown，不计pass。候选数独立展示，旧报告缺字段表示未提供。正式PASS仍需封存原始业务证据，不得以候选或页面到达替代。
+新workflow init time_budget_policy=hard（默认）；既有无字段workflow沿advisory，策略锁定。hard拒绝超预算新start，不取消已派发任务，不阻止read/finish/未知写只读核对。
+start 可选 investigation_scope，固定公共路径、待确认事实、完整目标/角色/租户/语言/开关与输入；scope_hash由服务端生成。同scope跨用例共享调查预算和重复阻塞，不传播业务判定或自动skip。
+POST /assistant/workflows/{workflow_id}/calibration 保存原scope内CAS校准；calibration_id/request_id/expected_revision确保幂等。kind/status/source_ref/expected/actual/scope/mapping/evidence保留双层事实。verified需同目标/输入/提交的正式回执、对应控件trigger及含calibration_scope的实际readback。批准例外只保存外部决策reference和到期，不改源文。calibrations section有界分页，preview不代表完整。
+Scout case.flow.progress(name, observation, max_no_progress=2)仅authoring，消耗新鲜注册的结构化业务事实，连续相同事实熔断investigation_no_progress；未知写仍优先停止，正式不允许调用此探索API。
+
+### 校准调查能力与来源依赖
+
+Scout `case.flow` 的 additive features 新增 `investigation_progress`、`automatic_fragment_progress`、`calibration_context`；record API v1 不能替代具体能力声明。debug worker 自动按原生结构化读取事实对连续片段做无进展检测，忽略请求ID、代码字节、截图及节点临时引用，不在单次有界业务等待中提前熔断。重复三次无新增事实后返回 blocked/investigation_no_progress；新事实可恢复调查，正式执行、真实业务失败、未知写、取消、静态准入失败不被转成通过。
+
+`case.flow.calibration_context(observation,path_id=...,uncertainty=...,role=...,tenant=...,locale=...,feature_flags=...)` 不改变业务观察值；各条件必须绑定同应用身份的真实新鲜读取，功能开关为完整对象或列表。目标来自正式契约，构建来自实际读取，输入哈希来自封存输入。`verification_binding.calibration_scope` 可由该绑定产生，不要求把条件塞进业务 actual。条件过期、身份／构建／输入不匹配仍拒绝。映射校准依旧要求正式冻结触发动作和业务读回。
+
+校准复用只复制 candidate 和来源定位，不继承正式回执；依赖变更、来源撤销、批准有效期均不修改原文、范围、历史报告或资源隔离。已登记设计／产品文档新修订与封存脚本新提交可触发重验；外部尚未读取的数据不声称已自动监听。人工例外批准必须普通交互会话，Agent 的外部批准reference不是内部批准证据。比较样本和路径验证均不是业务通过。
+
+无进展预算耗尽后，同调查路径的新UI/API写操作在准入前拒绝；只读新事实片段可以恢复该路径，独立源条款不被全局阻断。真实失败保留原状态并附调查耗尽诊断。已锁定的未知写或断言失败也禁止后续API写请求，不能靠捕获异常恢复写入。

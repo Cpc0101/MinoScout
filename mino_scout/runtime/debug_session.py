@@ -83,6 +83,15 @@ class FragmentStop:
         return self.cancelled
 
 
+def check_workspace_version(expected, current):
+    if expected and expected != current:
+        raise runtime.ScriptAbort(
+            "workspace_version_conflict; current_workspace_hash=" + current,
+            reason_code="workspace_version_conflict", status="blocked",
+            details={"expected_workspace_hash": expected, "current_workspace_hash": current,
+                     "phase": "snapshot", "execution_started": "no"})
+
+
 def run(core, payload, store, stop):
     root = authoring_workspace(payload.workspace, store.root)
     work = attempt_workspace(store, payload.task_id, payload.attempt_id)
@@ -93,6 +102,8 @@ def run(core, payload, store, stop):
     os.chdir(output)
     recorder = core._recording
     case = runtime.Case(core, payload, root, deadline=0, stop=stop, debug_source="RUN_PURPOSE = 'authoring'\n")
+    from mino_scout.runtime.investigation_progress import FragmentProgress
+    progress = FragmentProgress()
     namespace = {"case": case, "__name__": "__mino_debug__"}
     if not case.app_key or case.app_key not in case.config._apps:
         raise ValueError("debug_app_key_missing")
@@ -120,10 +131,12 @@ def run(core, payload, store, stop):
         case.stop = FragmentStop(stop, store, payload.task_id, payload.attempt_id, request)
         case.deadline = time.monotonic() + max(0, command["started_at"] + command["timeout_sec"] - time.time())
         case._latched_error = None
+        case._inconclusive_steps.clear()
         case._failure_role = case._failure_ref = case._failure_title = ""
         case._source_ref = case._step_id = case._role = ""
         case._step = None
         assertion_start, action_start = len(case._assertions), case._seq
+        observation_start = case._event_serial
         hooks = []
         old_trace = sys.gettrace()
         outcome = {"status": "completed", "reason_code": "", "request_id": request,
@@ -131,8 +144,9 @@ def run(core, payload, store, stop):
         try:
             case._guard()
             files, hashes, workspace_hash = source_snapshot(root)
-            if command["workspace_hash"] and workspace_hash != command["workspace_hash"]:
-                raise ValueError("workspace_version_conflict")
+            outcome.update(workspace_hash=workspace_hash, current_workspace_hash=workspace_hash)
+            store.update_metadata(payload.task_id, payload.attempt_id, {"workspace_hash": workspace_hash})
+            check_workspace_version(command["workspace_hash"], workspace_hash)
             if hashes.get("config.yaml") != config_hash:
                 raise ValueError("debug_config_changed_restart_required")
             outcome.update(workspace_hash=workspace_hash)
@@ -223,8 +237,9 @@ def run(core, payload, store, stop):
                     case._otp_requests.clear()
                     case.data = CaseData(case, getattr(payload, "inputs", {}))
                     runtime._execute_hooks(root, path, case, source_files=files)
-                    runtime._validate_case(case, assertion_start)
-                    outcome.update(case_lifecycle_completed=True, source_coverage=case._coverage(), source_hash=case._source_hash)
+                    runtime._validate_case(case, assertion_start, allow_observation_only=True)
+                    outcome.update(case_lifecycle_completed=bool(case._assertions[assertion_start:]),
+                                   source_coverage=case._coverage(), source_hash=case._source_hash)
                 else:
                     tree = ast.parse(code, filename=str(root / path))
                     exec(compile(tree, str(root / path), "exec"), namespace)
@@ -269,7 +284,9 @@ def run(core, payload, store, stop):
             case.deadline = 0
             case.stop = stop
             assertions = case._assertions[assertion_start:]
-            outcome.update(validation_status="assertions_passed" if outcome["status"] == "completed" and assertions else "observed" if outcome["status"] == "completed" else "failed",
+            progress.consume(case, outcome, first_serial=observation_start, assertions=assertions)
+            outcome.update(validation_status="assertions_passed" if outcome["status"] == "completed" and assertions and not case._inconclusive_steps else "observed" if outcome["status"] == "completed" else "failed",
+                           inconclusive_steps=list(case._inconclusive_steps),
                            first_action_seq=action_start + 1, last_action_seq=case._seq, assertions=len(assertions),
                            write_stopped=case._debug_write_error is not None)
             recorder.append("debug/finished", outcome)

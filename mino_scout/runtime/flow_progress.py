@@ -52,6 +52,7 @@ class CaseFlow:
         value = {'owner': case._recipe_owner, 'target': hint, 'accounts': accounts,
                  'app_id': case.app_id, 'environment': case.env, 'platform': case._platform, 'sn': case._sn,
                  'source_hash': case._source_hash, 'script': case._script_path,
+                 'tested_build': getattr(case, '_tested_build', ''), 'context': self.inputs,
                  'version': getattr(case, '_flow_version', '') or self._workspace_version()}
         if not shared:
             value.update(case_id=case._case_id, matrix_variant_id=self.variant_id, inputs=self.inputs)
@@ -123,6 +124,83 @@ class CaseFlow:
         except (ValidationError, SchemaError) as exc:
             self._abort('input_precondition_failed', str(exc.message)[:500])
         return deepcopy(self.inputs)
+
+    def progress(self, name, observation, *, max_no_progress=2):
+        """Consume a fresh registered read and count unchanged semantic facts."""
+        self._name(name)
+        case = self.case
+        case._guard()
+        if not case.authoring:
+            self._abort('locator_exploration_denied', '正式执行不能启用调查探索')
+        if case._debug_write_error or case._latched_error:
+            raise case._debug_write_error or case._latched_error
+        if type(max_no_progress) is not int or not 1 <= max_no_progress <= 10:
+            raise ValueError('investigation_progress_budget_invalid')
+        value, registered = case._signal(observation)
+        from mino_scout.runtime.investigation_progress import fingerprint
+        current = fingerprint(value)
+        gates = getattr(case, '_investigation_progress', None)
+        if gates is None:
+            gates = case._investigation_progress = {}
+        prior = gates.get(name)
+        streak = prior['streak'] + 1 if prior and prior['fingerprint'] == current else 0
+        if prior and prior['observation_id'] == registered['observation_id']:
+            raise ValueError('investigation_progress_observation_reused')
+        if prior and prior['limit'] != max_no_progress:
+            raise ValueError('investigation_progress_budget_locked')
+        row = {'fingerprint': current, 'streak': streak, 'limit': max_no_progress,
+               'observation_id': registered['observation_id']}
+        gates[name] = row
+        if case._recorder:
+            case._recorder.append('investigation/progress', {'name': name, **row})
+        if streak >= max_no_progress:
+            self._abort('investigation_no_progress', '调查没有新增业务事实，停止当前路径',
+                        {'name': name, **row})
+        return {'new_fact': streak == 0, 'remaining': max_no_progress - streak}
+
+    def calibration_context(self, observation, *, path_id, uncertainty, role, tenant, locale, feature_flags):
+        """Bind condition readbacks without changing the business observation's value."""
+        case = self.case
+        case._guard()
+        if case._debug_write_error or case._latched_error:
+            raise case._debug_write_error or case._latched_error
+        _, business = case._signal(observation)
+        target = (case._execution_contract or {}).get('target')
+        if not target or not case._tested_build or case._tested_build != target.get('build'):
+            self._abort('tested_build_unverified', '校准需正式目标及实际构建')
+        context = {k: target[k] for k in ('app_id', 'platform', 'environment', 'surface', 'build')}
+        observation_ids = {}
+        for name, signal in {'role': role, 'tenant': tenant, 'locale': locale, 'feature_flags_hash': feature_flags}.items():
+            value, record = case._signal(signal)
+            native = case._observations[record['observation_id']]
+            identity = case._observations[business['observation_id']].get('identity', {})
+            if record['app'] != business['app'] or native.get('identity', {}) != identity:
+                self._abort('observation_value_mismatch', '条件与业务观察来自不同应用身份')
+            if name == 'feature_flags_hash':
+                from mino_scout.runtime.investigation_progress import fingerprint
+                if not isinstance(value, (dict, list)):
+                    self._abort('observation_insufficient', '功能开关必须是完整实际读取的对象或列表')
+                fingerprint({'feature_flags': value})
+                from mino_scout.server_comm.protocol import execution_digest
+                context[name] = execution_digest(value)
+            else:
+                if not isinstance(value, str) or not value.strip() or value.strip().lower() in {'unknown', 'unverified', '?'}:
+                    self._abort('observation_insufficient', '角色／租户／语言必须来自真实读取')
+                context[name] = value.strip()
+            observation_ids[name] = record['observation_id']
+        from mino_scout.server_comm.protocol import execution_digest
+        context.update(path_id=path_id, uncertainty=uncertainty, inputs_hash=execution_digest(self.inputs))
+        if context['inputs_hash'] != case._execution_contract.get('inputs_hash'):
+            self._abort('observation_value_mismatch', '输入与正式契约不一致')
+        if any(not isinstance(v, str) or (k != 'surface' and not v.strip()) or len(v) > 256 for k, v in context.items()):
+            self._abort('observation_insufficient', '校准条件不完整')
+        native = case._observations[business['observation_id']]
+        native['calibration_scope'] = deepcopy(context)
+        native['calibration_condition_observations'] = observation_ids
+        if case._recorder:
+            case._recorder.append('investigation/context', {'observation_id': business['observation_id'],
+                                  'scope': context, 'condition_observations': observation_ids})
+        return observation
 
     def require(self, name, probe, *, expected=True, shared=False):
         """Cache only observed blockers, scoped to this task, target and account."""

@@ -21,7 +21,7 @@ _REUSE = {
     "openai": "use case.scout.llm() / app.vlm() for model calls",
     "anthropic": "use case.scout.llm() / app.vlm() for model calls",
 }
-_CASE_ATTRS = {"config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "workspace", "output_dir"}
+_CASE_ATTRS = {"config", "env", "app_id", "app_key", "authoring", "init", "scout", "nexus", "data", "assets", "api", "flow", "preparation", "workspace", "output_dir"}
 _STEP_CALLS = {"prep", "do", "check"}
 _EMPTY_PREP = {"无", "无前置", "无需前置", "不需要", "不需要前置", "无操作", "none", "n/a", "na"}
 _SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
@@ -67,7 +67,8 @@ def check_repo(root: Path, *, require_cases: bool = False) -> list[Hint]:
             continue
         trees[path] = tree
         for line, code, text in _scan(tree):
-            hints.append(Hint(str(rel), line, code, text))
+            hints.append(Hint(str(rel), line, code, text,
+                              "info" if code == "assertion_observation_unresolved" else "error"))
         if "tests" in rel.parts:
             hints.extend(_prep_required(tree, str(rel)))
             from mino_scout.runtime.account_literals import find_account_literals
@@ -93,6 +94,10 @@ def check_repo(root: Path, *, require_cases: bool = False) -> list[Hint]:
 
 def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
+    signals = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign)
+               and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+               and node.value.func.attr in {"observe", "observed"}
+               for target in node.targets if isinstance(target, ast.Name)}
     for node in ast.walk(tree):
         line = int(getattr(node, "lineno", 0) or 0)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -115,6 +120,14 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and func.attr == "assert_equal" and _is_nexus(func.value) and len(node.args) >= 2:
+                if not any(kw.arg == "observation" for kw in node.keywords):
+                    actual = node.args[0]
+                    native = (isinstance(actual, ast.Call) and isinstance(actual.func, ast.Attribute)
+                              and actual.func.attr in {"observe", "observed"})
+                    native |= isinstance(actual, ast.Name) and actual.id in signals
+                    if not native:
+                        out.append((line, "assertion_observation_unresolved",
+                                    "Bind the assertion to app.observe()/nexus.observed() or an explicit observation= receipt; raw Python values cannot pass the runtime evidence gate"))
                 try:
                     left, right = (ast.literal_eval(value) for value in node.args[:2])
                 except (ValueError, TypeError, SyntaxError):
@@ -147,6 +160,8 @@ def _scan(tree: ast.AST) -> list[tuple[int, str, str]]:
                 out.append((line, "case_attr", f"case.{node.attr} does not exist: use app = case.init(case.config.<KEY>) for device actions, case.scout for node capabilities, and case.nexus for Nexus events"))
         elif isinstance(node, ast.If) and _mentions_platform(node.test):
             out.append((line, "forbidden", "Do not branch on platform: the same script must run on every channel; put differences in pages locator_spec"))
+    from mino_scout.runtime.sdk_discovery import namespace_findings
+    out.extend(namespace_findings(tree))
     return out
 
 

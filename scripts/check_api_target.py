@@ -98,7 +98,7 @@ def main():
             "args = sys.argv[1:]\n" +
             "if args[:2] == ['auth','status']: data={'identity':'bot','verified':True}\n" +
             "elif '+workbook-info' in args: data={'sheets':[{'sheet_id':'fixture','index':0}]}\n" +
-            "elif '+cells-get' in args: data={'ranges':[{'cells':[[{'value':source[k]} for k in ('case_id','preconditions','steps','expectations')]]}]}\n" +
+            "elif '+cells-get' in args: data={'ranges':[{'actual_range':'A2:D2','row_indices':[2],'col_indices':['A','B','C','D'],'cells':[[{'value':source[k]} for k in ('case_id','preconditions','steps','expectations')]]}],'revision':1}\n" +
             "else: raise RuntimeError('unexpected synthetic source CLI request')\n" +
             "print(json.dumps({'data':data}))\n")
         entry.chmod(0o700)

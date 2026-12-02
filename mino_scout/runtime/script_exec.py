@@ -216,6 +216,7 @@ class _Scope:
         self._previous_obligation = self._case._obligation
         self._case._obligation = self._obligation
         self._start_actions = len(self._case._successful_actions)
+        self._start_inconclusive = len(self._case._inconclusive_steps)
         self._previous = (self._case._step, self._case._role, self._case._source_ref, self._case._step_id)
         self._start_assertions = len(self._case._assertions)
         self._start_error = self._case._latched_error
@@ -241,7 +242,12 @@ class _Scope:
                      and (self._role == 'do' or not assertions))
         performed = {a['capability'] for a in self._case._successful_actions[self._start_actions:]}
         missing_actions = set(self._case._action_mapping.get(self._source_ref, [])) - performed
+        inconclusive = (self._case.authoring and self._role != "check" and exc_type is None and not latched
+                        and all(row["status"] == "pass" for row in assertions)
+                        and len(self._case._inconclusive_steps) > self._start_inconclusive)
         invalid_check = 'action_coverage_missing' if missing_actions and exc_type is None and not latched else "check_empty" if empty else "check_page_only" if page_only else 'step_empty' if no_action else ""
+        if inconclusive:
+            invalid_check = ""
         failed = exc_type is not None or bool(invalid_check) or latched or any(row["status"] != "pass" for row in assertions)
         if failed:
             self._case._failure_role = self._case._failure_role or self._role
@@ -252,11 +258,11 @@ class _Scope:
                 exc if isinstance(exc, ScriptAbort) else ScriptAbort(str(exc), reason_code="script_failed"))
         try:
             error = self._case._latched_error if latched else exc
-            self._case._callback("script.callback", self._body(action="leave", failed=failed,
-                status="blocked" if invalid_check or any(row["status"] == "unknown" for row in assertions) else
+            self._case._callback("script.callback", self._body(action="leave", failed=failed or inconclusive,
+                status="blocked" if inconclusive or invalid_check or any(row["status"] == "unknown" for row in assertions) else
                        str(getattr(error, "status", "fail")) if failed else "pass",
-                reason_code=invalid_check or str(getattr(error, "reason_code", "") or "")), 15)
-            if not failed and self._source_ref:
+                reason_code="inconclusive" if inconclusive else invalid_check or str(getattr(error, "reason_code", "") or "")), 15)
+            if not failed and not inconclusive and self._source_ref:
                 if self._role != 'check' or all(r['id'] in self._case._obligations_covered for r in self._case._obligations.get(self._source_ref, [])):
                     self._case._covered.add(self._source_ref)
                 if not self._case._execution_contract or not self._case._execution_contract.get('verification_plan'):
@@ -528,6 +534,9 @@ def _report_outcome(case, outcome):
     if case is None:
         return outcome
     outcome = _enforce_build(case, outcome)
+    outcome["inconclusive_steps"] = deepcopy(case._inconclusive_steps)
+    if outcome.get("status") == "pass" and case._inconclusive_steps:
+        outcome.update(status="blocked", reason_code="inconclusive", summary="步骤有未确认操作，不能判通过")
     for app in case._apps.values():
         network = getattr(app, '_native_network', None) or getattr(app, '_web_network_conditions', None)
         if network is not None:
@@ -558,8 +567,8 @@ def _report_outcome(case, outcome):
                     })
     from mino_scout.runtime.business_report import build_report
     assertions = case._assertions
-    counts = {"total": len(assertions), "pass": sum(r["status"] in {"pass", "accepted"} for r in assertions),
-              "fail": sum(r["status"] == "fail" for r in assertions), "unknown": sum(r["status"] not in {"pass", "fail", "accepted"} for r in assertions)}
+    counts = {"total": len(assertions), "pass": sum(r["status"] == "pass" for r in assertions),
+              "fail": sum(r["status"] == "fail" for r in assertions), "unknown": sum(r["status"] not in {"pass", "fail"} for r in assertions)}
     # The durable path builds the final report from full events at RecordStore.finish.
     # Legacy synchronous nodes still return a bounded business projection.
     meta = {"source_snapshot": case._source_snapshot, "source_hash": case._source_hash,
@@ -575,7 +584,7 @@ def _report_outcome(case, outcome):
     return outcome
 
 
-def _validate_case(case, assertion_start=0):
+def _validate_case(case, assertion_start=0, *, allow_observation_only=False):
     case._guard()
     for app in case._apps.values():
         app._ensure_build()
@@ -583,7 +592,13 @@ def _validate_case(case, assertion_start=0):
         raise case._latched_error
     if any(r['status'] not in {'ready', 'complete', 'cleaned'} or r['cleanup_status'] not in {'not_started', 'complete'} for r in case._recipe_results.values()):
         raise ScriptAbort('准备、恢复或清理仍未完成，不能结束验证', reason_code='recipe_pending', status='blocked')
+    if case._inconclusive_steps and not case.authoring:
+        first = case._inconclusive_steps[0]
+        raise ScriptAbort("步骤未确认：" + str(first.get("source_ref") or first.get("step_id") or "")
+                          + " " + first["message"], reason_code="inconclusive", status="blocked")
     if not case._assertions[assertion_start:]:
+        if allow_observation_only and case.authoring:
+            return
         raise ScriptAbort("脚本没有有效断言；观察记录已保留", reason_code="assertion_missing", status="blocked")
     if case._admission.get('passed') and not case._debug:
         from mino_scout.runtime.case_dependencies import dependency_snapshot
@@ -822,6 +837,10 @@ class _Scout:
     def __init__(self, case: "Case"):
         self._case = case
 
+    def __getattr__(self, name: str):
+        raise _unknown("case.scout", name, _public_names(self),
+                       "；设备动作使用 app，步骤与账号租用使用 case.nexus")
+
     def wait(self, ms: int) -> ActionResult:
         from mino_scout.platform.scout.run import wait
 
@@ -861,6 +880,10 @@ class _Nexus:
 
     def __init__(self, case: "Case"):
         self._case = case
+
+    def __getattr__(self, name: str):
+        raise _unknown("case.nexus", name, _public_names(self),
+                       "；本机等待与验证码使用 case.scout，不是 case.nexus.scout")
 
     def prep(self, number: int | str, source_ref: str = "") -> _Scope:
         from mino_scout.platform.scout.run import prep
@@ -931,12 +954,41 @@ class _Nexus:
     def blocked(self, message: str, *, reason_code: str = "prerequisite_unavailable",
                 details: dict | None = None) -> None:
         """前置不成立时显式中止：结果是 blocked，不是 pass，也不是 fail。"""
-        raise ScriptAbort(
+        if self._case._debug_write_error or self._case._latched_error:
+            raise self._case._debug_write_error or self._case._latched_error
+        self._case._guard()
+        error = ScriptAbort(
             str(message or "前置条件不成立"),
             reason_code=str(reason_code or "prerequisite_unavailable"),
             status="blocked",
             details=details,
         )
+        self._case._latched_error = self._case._latched_error or error
+        raise self._case._latched_error
+
+    def inconclusive(self, message: str, *, details: dict | None = None) -> None:
+        case = self._case
+        if case._debug_write_error or case._latched_error:
+            raise case._debug_write_error or case._latched_error
+        case._guard()
+        if case._role == "check":
+            error = ScriptAbort("断言不能降级为 inconclusive", reason_code="assertion_downgrade_denied", status="blocked")
+            case._latched_error = error
+            raise error
+        from mino_scout.runtime.note_payload import note_payload
+        from mino_scout.runtime.records import scrub
+        fields = note_payload(str(message)[:500], details or {})["fields"]
+        if len(case._inconclusive_steps) >= 100:
+            raise ScriptAbort("软失败记录超过上限", reason_code="inconclusive", status="blocked")
+        item = scrub({"step_id": case._step_id, "source_ref": case._source_ref,
+                      "role": case._role, "message": str(message)[:500], "details": fields})
+        case._inconclusive_steps.append(item)
+        if case._recorder:
+            case._recorder.append("step/inconclusive", item)
+        if not case.authoring:
+            error = ScriptAbort(str(message), reason_code="inconclusive", status="blocked", details=fields)
+            case._latched_error = error
+            raise error
 
     def fail(self, message: str) -> None:
         from mino_scout.platform.scout.run import fail
@@ -953,6 +1005,7 @@ class Case:
         self.output_dir = Path.cwd()
         self._debug = debug_source is not None
         self._debug_write_error = None
+        self._investigation_progress_blocks = {}
         self._flow_version = str(getattr(payload, "revision", "") or "")
         self._case_body_started = False
         self._script_path = payload.script_path
@@ -1007,6 +1060,7 @@ class Case:
         self._step_id = ""
         self._assertions: list[dict] = []
         self._accepted_differences: list[dict] = []
+        self._inconclusive_steps: list[dict] = []
         self._latched_error: ScriptAbort | None = None
         self._failure_role = ""
         self._failure_ref = ""
@@ -1031,6 +1085,10 @@ class Case:
             self._model_gate = ModelGate(self, root / payload.script_path, source=debug_source)
         except ValueError as exc:
             raise ScriptAbort(str(exc), reason_code="model_policy_invalid", status="blocked") from None
+        if not self._debug and self._model_gate.run_purpose == "authoring":
+            raise ScriptAbort("编写探针必须通过 debug 执行，不能作为正式用例运行",
+                              reason_code="authoring_requires_debug", status="blocked",
+                              details={"phase": "admission", "execution_started": "no"})
         if not self._debug:
             from mino_scout.runtime.execution_contract import bind_knowledge
             bind_knowledge(self, (root / payload.script_path).read_text(encoding='utf-8'))
@@ -1046,6 +1104,11 @@ class Case:
                  "contract_hash": self._contract_hash, "source_text_hash": (self._execution_contract or {}).get('source_text_hash', ''),
                  "file_hashes": files, "revision": str(getattr(payload, "revision", "")), "script_path": payload.script_path,
                  "run_purpose": self._model_gate.run_purpose, "model_policy": self._model_gate.policy})
+
+    @property
+    def authoring(self) -> bool:
+        """Exploration requires a debug lane, not a script-declared purpose alone."""
+        return self._debug and not self._execution_contract and self._model_gate.run_purpose == "authoring"
 
     def _bind_source(self, path: Path, *, source=None, sidecar=None):
         self._covered = set()
@@ -1168,7 +1231,7 @@ class Case:
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
-        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "init", "scout", "nexus", "data", "assets", "api", "flow", "preparation", "workspace", "output_dir"],
+        raise _unknown("case", name, ["config", "env", "app_id", "app_key", "authoring", "init", "scout", "nexus", "data", "assets", "api", "flow", "preparation", "workspace", "output_dir"],
                        "。设备动作写在 app = case.init(case.config.<KEY>) 返回的 app 上")
 
     def init(
@@ -1303,7 +1366,7 @@ class Case:
             if (result.ok or failed_fact) and capability in reads:
                 observation_id = str(body.get('observation_id') or 'obs_' + uuid.uuid4().hex)
                 body['observation_id'] = observation_id
-                self._observations[observation_id] = {'app': app, 'valid': True, 'transient': capability != 'network_expect_wait', 'identity': deepcopy(self._active_identity), 'serial': self._event_serial, 'object': deepcopy(body.get('observed_object'))}
+                self._observations[observation_id] = {'app': app, 'valid': True, 'transient': capability != 'network_expect_wait', 'identity': deepcopy(self._active_identity), 'serial': self._event_serial, 'source_ref': self._source_ref, 'object': deepcopy(body.get('observed_object'))}
                 self._result_observations[id(result)] = {'result': result, 'observation_id': observation_id, 'app': app, 'data': deepcopy(result.data), 'object': deepcopy(body.get('observed_object'))}
                 if app in self._apps:
                     self._apps[app]._observation_id = observation_id
@@ -1877,6 +1940,7 @@ class App:
             body = self._report("screenshot", result, str(shot.source or _EXECUTOR.get(self._platform) or "screen"), int(shot.elapsed_ms or 0), image=shot if ok else None,
                                 extra={"observation_id": self._observation_id, "full_page": bool(params.get("full_page"))})
             self._artifact_id = str(body.get("artifact_id") or "")
+            result.data["artifact_id"] = self._artifact_id
             if not ok:
                 raise ScriptAbort(result.summary or "没有截到图", reason_code="script_failed")
             return result
@@ -2118,6 +2182,10 @@ class App:
         from mino_scout.runtime.deterministic import verify
         return verify(self, "value", "", control=control, wanted=expected, timeout_ms=timeout_ms)
 
+    def expect_observation(self, observation: ActionResult, expected, *, operator: str = "equal"):
+        from mino_scout.runtime.deterministic import verify_observation
+        return verify_observation(self, observation, expected, operator=operator)
+
     def wait_for(self, *, control: str = "", text: str = "", state: str = "", expected: bool = True,
                  timeout_ms: int = 5000, ocr: bool = False, region=None):
         from mino_scout.runtime.deterministic import verify
@@ -2357,6 +2425,13 @@ class App:
                 raise self._case._debug_write_error
             if self._case._latched_error:
                 raise self._case._latched_error
+            if self._case.authoring:
+                from mino_scout.runtime.investigation_progress import context_key
+                progress = getattr(self._case, '_investigation_progress_blocks', {}).get(context_key(self._case))
+                if progress:
+                    raise ScriptAbort('当前调查路径没有新事实，先执行只读观察或继续独立路径',
+                        reason_code='investigation_no_progress', status='blocked',
+                        details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
             connection = getattr(self.core, "_record_connection", None)
             waited_for_connection = connection is not None and not connection.is_set()
             if waited_for_connection:
@@ -2451,6 +2526,9 @@ class App:
         name = str(selector.get("name") or "")
         # 一个控件可以同时带多把选择器：按顺序喂给解析器，命中哪把算哪把。
         extra = [s for s in (cell.get("selectors") or []) if isinstance(s, dict) and str(s.get("kind") or "")]
+        if not self.case.authoring and (selector.get("name_regex") or extra):
+            raise ScriptAbort("正式执行需要冻结的单一定位，不能探索正则／备用候选",
+                              reason_code="locator_exploration_denied", status="blocked")
         if not kind or not (value or name):
             if extra:
                 kind = str(extra[0].get("kind") or "")
@@ -2471,6 +2549,12 @@ class App:
             elif self._platform == "web":
                 from mino_scout.platform.web.script import locator_params
                 params = locator_params(kind, value, name, label)
+                if selector.get("name_regex"):
+                    if kind != "role":
+                        raise ValueError("name_regex_requires_role")
+                    from mino_scout.platform.web.playwright_locators import role_pattern
+                    role_pattern({"role_name_regex": selector["name_regex"]})
+                    params.update(role_name_regex=selector["name_regex"], require_unique=True)
             elif self._platform == "mac":
                 from mino_scout.platform.mac.script import locator_params
                 params = locator_params(selector)
@@ -2481,6 +2565,9 @@ class App:
             raise ScriptAbort("定位参数解析失败", reason_code="locator_invalid", details={"parser_error": str(exc)}) from None
         if not params:
             raise ScriptAbort("locator_missing", reason_code="locator_missing")
+        if self._platform == "web" and not self.case.authoring:
+            # Exact text resolves one node instead of trying different role/label chains.
+            params["require_unique"] = True
         if cell.get("require_unique"):
             if index is not None:
                 raise ScriptAbort("动态对象定位不能按首项或序号替代", reason_code="locator_ambiguous", status="blocked")

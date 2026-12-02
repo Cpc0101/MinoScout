@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,7 @@ def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool, bool]:
             name = node.func.attr if isinstance(node.func, ast.Attribute) else ""
             response_assertion = (name in {"status", "json_field", "header", "latency", "schema", "failure", "conditions"}
                                   and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "expect")
-            if response_assertion or name in {"on_page", "expect", "expect_text", "expect_state", "expect_count", "expect_value", "wait_for", "assert_equal"}:
+            if response_assertion or name in {"on_page", "expect", "expect_text", "expect_state", "expect_count", "expect_value", "expect_observation", "wait_for", "assert_equal"}:
                 possible = True
                 business |= name not in {"on_page", "expect"} or name == "expect" and any(
                     kw.arg == "prompt" and not (isinstance(kw.value, ast.Constant) and not kw.value.value)
@@ -112,6 +113,45 @@ def _app_bindings(tree: ast.Module) -> dict[str, str]:
     return {name: key for name, key in found.items() if name not in ambiguous}
 
 
+def action_mapping_findings(tree: ast.Module):
+    declarations = [node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+                    and any(isinstance(target, ast.Name) and target.id == "CASE_ACTIONS"
+                            for target in (node.targets if isinstance(node, ast.Assign) else [node.target]))]
+    if not declarations:
+        return []
+    line = declarations[0].lineno
+    try:
+        if len(declarations) != 1:
+            raise ValueError("CASE_ACTIONS must be declared exactly once")
+        value = declarations[0].value
+        if isinstance(value, ast.Dict):
+            keys = [ast.literal_eval(key) for key in value.keys]
+            if len(set(keys)) != len(keys):
+                raise ValueError("CASE_ACTIONS has duplicate source step IDs")
+        mapping = ast.literal_eval(value)
+        if not isinstance(mapping, dict) or any(
+                not isinstance(ref, str) or not re.fullmatch(r"S[1-9][0-9]*", ref)
+                or not isinstance(caps, list) or not caps
+                or any(not isinstance(cap, str) or not cap.strip() for cap in caps)
+                for ref, caps in mapping.items()):
+            raise ValueError("CASE_ACTIONS needs source step IDs and nonempty capability lists")
+    except (ValueError, TypeError) as exc:
+        return [(line, "action_mapping_invalid", str(exc), "error")]
+    refs = set()
+    for call in (node for node in ast.walk(tree) if _scope(node) == "do"):
+        node = next((kw.value for kw in call.keywords if kw.arg == "source_ref"), None)
+        if node is not None and _literal(node) is None:
+            return [(call.lineno, "action_mapping_dynamic", "Dynamic source_ref requires runtime action mapping verification", "warning")]
+        if _literal(node):
+            refs.add(_literal(node))
+    extra, missing = set(mapping) - refs, refs - set(mapping)
+    if extra or missing:
+        return [(line, "action_mapping_invalid",
+                 "CASE_ACTIONS differs from script do/source_ref: unused=" + str(sorted(extra))
+                 + "; unmapped=" + str(sorted(missing)) + "; remote source completeness still needs runtime verification", "error")]
+    return []
+
+
 def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases: bool = False) -> list[Finding]:
     findings: list[Finding] = []
 
@@ -148,6 +188,8 @@ def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases
     case_count = 0
     for path, tree in trees.items():
         rel = path.relative_to(root)
+        for line, code, message, severity in action_mapping_findings(tree):
+            add(path, line, code, message, severity)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 first = (node.module or "").split(".")[0]

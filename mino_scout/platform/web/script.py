@@ -19,16 +19,20 @@ def observe_control(app, selector):
     value = str(selector.get("value") or "")
     try:
         from mino_scout.platform.web.playwright_context import resolve_locator_scope
-        from mino_scout.platform.web.playwright_locators import exact_visible_pattern
+        from mino_scout.platform.web.playwright_locators import role_pattern
         scope = resolve_locator_scope(page, selector)
         if selector["kind"] == "role":
-            locator = scope.get_by_role(value, name=exact_visible_pattern(str(selector.get("name") or "")))
+            params = {"role_name": str(selector.get("name") or "")}
+            if selector.get("name_regex"):
+                params["role_name_regex"] = selector["name_regex"]
+            locator = scope.get_by_role(value, name=role_pattern(params))
         else:
             locator = scope.locator(value) if selector["kind"] == "css" else scope.get_by_test_id(value)
         observation = locator.evaluate_all("""els => {
             const count = els.length;
-            if (count !== 1) return {count, nodes:[]};
-            const el = els[0], sensitive = el.type === 'password';
+            if (count > 100) return {count, nodes:[], complete:false};
+            return {count, complete:true, nodes:els.map(el => {
+            const sensitive = el.type === 'password';
             const style = getComputedStyle(el), rect = el.getBoundingClientRect();
             let ancestorsVisible=true,ancestorsEnabled=true;
             for(let p=el;p;p=p.parentElement || p.getRootNode()?.host) {
@@ -36,7 +40,7 @@ def observe_control(app, selector):
                 if(p.hidden || p.getAttribute('aria-hidden')==='true' || s.display==='none' || ['hidden','collapse'].includes(s.visibility) || Number(s.opacity)===0) ancestorsVisible=false;
                 if(p.inert || p.getAttribute('aria-disabled')==='true') ancestorsEnabled=false;
             }
-            return {count, nodes:[{
+            return {
                 visible: ancestorsVisible && style.visibility !== 'hidden' && style.visibility !== 'collapse' && rect.width > 0 && rect.height > 0,
                 enabled: ancestorsEnabled && !el.matches(':disabled') && !el.closest('[aria-disabled="true"], [inert]'),
                 focused: el.ownerDocument.activeElement === el,
@@ -44,8 +48,15 @@ def observe_control(app, selector):
                 ...(el.type === 'checkbox' || el.type === 'radio' ? {checked:!!el.checked,checked_known:true}
                     : ['true','false'].includes(el.getAttribute('aria-checked')) ? {checked:el.getAttribute('aria-checked') === 'true',checked_known:true} : {}),
                 sensitive, text:sensitive ? '' : (el.innerText || el.textContent || ''),
+                class_name: typeof el.className === 'string' ? el.className : '',
+                placeholder: el.getAttribute('placeholder') || '',
+                client_height: el.clientHeight, scroll_height: el.scrollHeight,
+                rendered_lines: Number.parseFloat(style.lineHeight) > 0 ? rect.height / Number.parseFloat(style.lineHeight) : null,
+                line_clamp: style.webkitLineClamp || '', overflow: style.overflow,
+                text_overflow: el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth,
                 ...(sensitive ? {} : 'value' in el ? {value:el.value} : el.isContentEditable ? {value:el.innerText || el.textContent || ''} : {})
-            }]};
+            };
+            })};
         }""")
         app._guard()
         app._observation_id, app._artifact_id = "obs_" + uuid.uuid4().hex, ""
