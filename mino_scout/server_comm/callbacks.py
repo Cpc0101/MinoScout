@@ -364,7 +364,9 @@ def vlm_frame(case, index: int, prompt: str, verdict: str = "") -> str:
 
 
 def note(case, *messages: str, **fields: Any) -> None:
-    from mino_scout.runtime.script_exec import _HIDDEN
+    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.note_payload import note_payload
+    from mino_scout.runtime.records import scrub
 
     if len(messages) > 1:
         raise TypeError("note accepts one message")
@@ -375,7 +377,10 @@ def note(case, *messages: str, **fields: Any) -> None:
     else:
         raise TypeError("note requires a message")
     case._guard()
-    body = str(message or "")[:500]
-    safe = {str(key): value for key, value in fields.items()
-            if str(key) not in _HIDDEN and (isinstance(value, (str, int, float, bool)) or value is None)}
-    case._callback("script.callback", {"op": "note", "text": body, "fields": safe}, 15)
+    try:
+        payload = note_payload(message, fields)
+        safe = scrub(payload)
+        payload = note_payload(safe["text"], safe["fields"])
+    except ValueError as exc:
+        raise ScriptAbort(str(exc), reason_code=str(exc), status="blocked") from None
+    case._callback("script.callback", {"op": "note", **payload}, 15)

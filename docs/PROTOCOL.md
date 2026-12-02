@@ -1201,6 +1201,24 @@ model/call 与 model/result 是诊断事件，记录 request_id/kind/purpose/run
 - POST /case-runner/tasks/{task_id}/cancel：持久取消意图，最终状态等待 Scout 确认。
 - MCP session_events/session_screenshot 复用记录网关。任务返回 report_url，基于部署配置的 Workbench origin 和 `/testing/projects/{project_id}/apps/{app_id}/tasks/{task_id}`。
 
+
+### 结构化 note 证据
+
+`case.nexus.note(message, **fields)` 接受一条字符串消息（最多 500 个 Python 字符），以及 JSON 字段：字符串键的 dict、list、字符串、有限数字、bool 和 null。结构从 fields 根深度 0 起最多 8 层；完整 `{text,fields}` 的紧凑 JSON UTF-8 不超过 65536 字节，校验过程中也有同等规模的遍历预算。字符串字段、列表和嵌套对象在预算内不裁剪，不以 note 代替 assertion。超过预算请拆成多条命名 note，不要切片 JSON 字符串；图像及更大结构走 artifact。
+
+非法结构/非有限数/非 UTF-8 文本返回 `note_data_invalid`；消息、体积和深度超限分别为 `note_message_too_large`、`note_payload_too_large`、`note_depth_exceeded`。字段与事件/回调元数据冲突（name/text/summary/phase/status/call_index/op/fields/run_id/session_id/source_ref/source_hash/step_id）返回 `note_reserved_field`，请放在 `data` 内。Scout 在落盘或发回调前验证；错误为 blocked，不能静默丢弃字段或部分落盘。summary 仅是最多 300 字符的展示预览，完整 text/fields 仍保留。
+
+密码、OTP、token、cookie、凭证/认证快照和图像字段递归显示为 `[REDACTED]`，已注册敏感输入仍经 Scout 出口脱敏。脱敏是唯一允许的内容替换，不是业务数据截断。Scout 持久路径写 `script/note.payload.fields`；Nexus 旧兼容路径解开 `op=note,text,fields` 信封并保留字段，也支持旧扁平 `case.note` 调用。读取完整事件，不用摘要判断字段是否存在。
+
+```python
+case.nexus.note("billing-validation", data={
+    "rows": [{"fee": "0.00", "eta": [7, 12]}],
+    "final_editing": True,
+})
+```
+
+以上是修复后的契约，需要相应 Scout/Nexus 代码发布后才生效；旧 Scout 仅保留顶层标量，嵌套 dict/list 会被静默过滤，旧 Nexus 兼容路径还有 500 字符/40 项等展示裁剪，不能据此宣称完整证据。
+
 ### 用例原文与账号
 
 脚本可带同 stem `.yaml` 原文快照：case_id、source(url/revision)、preconditions/steps/expectations（每条 id/text）、account_requirements(all/prefer 子句列表)。source_hash 绑定原文及条款，完整快照仅归档在 Scout。prep/do/check 增加可选 source_ref，同一原文条款可被多个实现块引用；引用静态齐全不代表执行覆盖或语义正确。check 必须产生有效断言；零断言采集只留下证据，不能判正式测试通过。
