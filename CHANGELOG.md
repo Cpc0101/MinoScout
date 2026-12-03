@@ -1,3 +1,10 @@
+## 0.1.191 · 2026-12-03
+
+- 飞书 `docs +fetch` 增加字符分页：正文按 200000 字节原生输出上限读取，返回 offset、next_offset、total_chars、content_sha256、truncated/has_more 与 complete。
+- 后续页必须绑定 expected-content-hash；来源变化返回 409，offset 非法返回 422，缺 hash 时不派发，禁止把不同快照拼接为完整正文。
+- CLI 429/99991400 保留 retry_after、retryable 与禁止自动重放语义，供客户端冷却和未知写隔离使用。
+- 校验：127524 字节、27 页的 Unicode 原文重建、哈希、变更拒绝、截断和限流离线检查通过；未使用凭据、目标 UI 或真实飞书网络。
+
 ## 0.1.190 · 2026-12-03
 
 - Nexus SDK 新增 `case.nexus.account(..., account_id=...)`，显式账号身份复用既有 `id eq` 选择合同；固定输入冲突和返回值身份不符使用 `account_identity_mismatch`，非法 ID 使用 `account_identity_invalid`。
