@@ -214,3 +214,7 @@ code = case.scout.otp(account, request=request)
 `otp_request` 只读邮箱 UIDVALIDITY/UIDNEXT，不发送验证码。请求绑定当前执行、账号、收件邮箱及策略，90 秒内一次取码（含有界重连）；重新发码前重新准备。请求不可跨整例重跑、reset 或 Scout 重启使用。没有请求、已消费、过期、跨账号、收件邮箱或策略变化均 blocked；邮箱代际变化要求重新准备。固定验证码允许原 `otp(account)` 写法，`otp_request(account)` 对固定码返回 None 且不访问邮箱。
 
 旧 `otp_mail` 写法也必须先调用 `otp_request()`，再在发码后调用 `otp_mail(request=request)`；需要已有明确收件人。无参 `otp_mail()` 只在当前执行完全没有 slot 账号时保留旧节点邮箱兼容路径；已有其他 slot 但 default 未租时返回 `resource_account_missing`，不得借用 `picked_account` 或最近租约。接口返回前统一登记验证码脱敏。准备之前已存在但未消费的旧邮件被排除；准备后延迟到达的上一次邮件仍需产品请求标识才能与本次发码严格区分。
+
+### 显式账号与槽位
+
+`case.nexus.account(account_id="acc...", slot="buyer", app_id="APP_SHOP", platform="web")` 将指定身份与 all/prefer 条件一起校验，不绕过归属、环境、健康或占用。固定 inputs.account_id、显式参数和 id eq 必须一致；不一致返回 account_identity_mismatch。同一 slot 是持久幂等身份，已绑定另一个账号返回 account_slot_already_bound；换号先核验原租约释放或使用独立 slot。

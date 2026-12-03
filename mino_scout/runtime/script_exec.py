@@ -908,6 +908,7 @@ class _Nexus:
         slot: str = "default",
         app_id: str | None = None,
         platform: str | None = None,
+        account_id: str | None = None,
     ) -> SimpleNamespace:
         from mino_scout.server_comm.callbacks import account
 
@@ -920,6 +921,7 @@ class _Nexus:
             slot=slot,
             app_id=app_id,
             platform=platform,
+            account_id=account_id,
         )
         accounts = getattr(self._case, "_accounts_by_slot", None)
         if isinstance(accounts, dict):

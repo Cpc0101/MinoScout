@@ -33,6 +33,7 @@ def account(
     slot="default",
     app_id=None,
     platform=None,
+    account_id=None,
 ):
     from types import SimpleNamespace
 
@@ -55,9 +56,20 @@ def account(
     inputs = getattr(getattr(case, "data", None), "inputs", {})
     if "account_id" in inputs and (not isinstance(inputs["account_id"], str) or not inputs["account_id"].strip()):
         raise ScriptAbort("account_id 必须是明确的账号标识", reason_code="account_requirements_invalid", status="blocked")
-    if inputs.get("account_id"):
+    if account_id is not None and (type(account_id) is not str or not account_id.strip()):
+        raise ScriptAbort("account_id 必须是明确的账号标识", reason_code="account_identity_invalid", status="blocked")
+    wanted_id = account_id.strip() if account_id is not None else str(inputs.get("account_id") or "").strip()
+    if account_id is not None and inputs.get("account_id") and wanted_id != inputs["account_id"].strip():
+        raise ScriptAbort("account_id 与固定输入不一致", reason_code="account_identity_mismatch", status="blocked")
+    if wanted_id:
         requirements = dict(requirements or {})
-        requirements["all"] = [*(requirements.get("all") or []), {"facet": "id", "op": "eq", "value": str(inputs["account_id"])}]
+        filters = requirements.get("all", [])
+        if not isinstance(filters, list):
+            raise ScriptAbort("requirements.all 必须是列表", reason_code="account_requirements_invalid", status="blocked")
+        for item in filters:
+            if isinstance(item, dict) and item.get("facet") in {"id", "account_id"} and (item.get("op") != "eq" or item.get("value") != wanted_id):
+                raise ScriptAbort("指定账号与 id 条件冲突；使用一致的 account_id 和独立 slot", reason_code="account_identity_mismatch", status="blocked")
+        requirements["all"] = [*filters, {"facet": "id", "op": "eq", "value": wanted_id}]
     if data_requirements is not None:
         if not isinstance(data_requirements, list) or len(data_requirements) > 20:
             raise ScriptAbort("data_requirements 必须是最多 20 项的列表", reason_code="account_data_invalid", status="blocked")
@@ -88,6 +100,8 @@ def account(
     identity = str(data.get("id") or data.get("account_id") or "").strip()
     if not identity:
         raise ScriptAbort("这条用例没有租到账号", reason_code="resource_account_missing", status="blocked")
+    if wanted_id and identity != wanted_id:
+        raise ScriptAbort("Nexus 返回账号与 account_id 不一致", reason_code="account_identity_mismatch", status="blocked")
     case._mail_to = str(data.get("email") or "")
     policy = dict(data.get("login_policy") or {})
     result = SimpleNamespace(
