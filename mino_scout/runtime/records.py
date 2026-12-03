@@ -392,13 +392,24 @@ class RecordStore:
                 return self._publish(db, task_id, attempt_id)
             return self._summary(db, task_id, row)
 
-    def events(self, task_id, attempt_id, *, after_seq=0, limit=100, max_bytes=512_000):
-        limit = max(1, min(int(limit), 200))
+    def events(self, task_id, attempt_id, *, after_seq=0, limit=100, max_bytes=512_000, types=None):
+        limit = max(1, min(int(limit), 2000))
         max_bytes = max(4096, min(int(max_bytes), 1_000_000))
         after_seq = max(0, int(after_seq))
+        event_types = ()
+        if types is not None:
+            if (not isinstance(types, (list, tuple)) or not types or len(types) > 20
+                    or any(not isinstance(item, str) or not item or len(item) > 100 for item in types)):
+                raise ValueError("record_event_types_invalid")
+            event_types = tuple(dict.fromkeys(types))
         with self._db(task_id) as db:
             row = self._row(db, attempt_id)
-            rows = db.execute("SELECT * FROM events WHERE attempt_id=? AND seq>? ORDER BY seq LIMIT ?", (attempt_id, after_seq, limit))
+            clause, type_args = "attempt_id=? AND seq>?", []
+            if event_types:
+                clause += " AND type IN (" + ",".join("?" for _ in event_types) + ")"
+                type_args.extend(event_types)
+            rows = db.execute(f"SELECT * FROM events WHERE {clause} ORDER BY seq LIMIT ?",
+                              (attempt_id, after_seq, *type_args, limit))
             items, size, cursor = [], 0, after_seq
             for event in rows:
                 item = {"seq": event["seq"], "ts": _timestamp(event["timestamp"]), "type": event["type"], "payload": json.loads(event["data"])}
@@ -413,8 +424,13 @@ class RecordStore:
                 items.append(item)
                 size += used
                 cursor = event["seq"]
+            remaining = db.execute(
+                f"SELECT 1 FROM events WHERE {clause} ORDER BY seq LIMIT 1",
+                (attempt_id, cursor, *type_args),
+            ).fetchone()
             return {"items": items, "next_seq": cursor, "high_watermark": row["seq"],
-                    "has_more": cursor < row["seq"], "sealed": row["state"] in TERMINAL, "record_source": "scout"}
+                    "has_more": remaining is not None, "sealed": row["state"] in TERMINAL, "record_source": "scout",
+                    **({"types": list(event_types)} if event_types else {})}
 
     def manifest(self, task_id):
         with self._db(task_id) as db:

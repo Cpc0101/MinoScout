@@ -256,7 +256,8 @@ class ScriptRecords:
             return query(self.store, task_id, attempt_id, **{key: params[key] for key in
                 ("after_seq", "limit", "method", "url_contains", "status_code", "phase") if key in params})
         if capability == "record.events":
-            return self.store.events(task_id, attempt_id, after_seq=params.get("after_seq", 0), limit=params.get("limit", 100), max_bytes=params.get("max_bytes", 524288))
+            return self.store.events(task_id, attempt_id, after_seq=params.get("after_seq", 0), limit=params.get("limit", 100),
+                                     max_bytes=params.get("max_bytes", 524288), types=params.get("types"))
         if capability == "record.artifact":
             return self.store.read_artifact(task_id, attempt_id, params.get("artifact_id"), offset=params.get("offset", 0), length=params.get("length", 262144))
         if capability == "record.cancel":

@@ -1185,10 +1185,12 @@ Scout 通过新的 EXECUTE `record.sync` 发送摘要（params 直接为摘要�
 |---|---|---|
 | record.status | — | 执行摘要 |
 | record.manifest | 可仅指定 task_id | task_id、attempts 摘要列表 |
-| record.events | after_seq=0、limit=100（最多200）、max_bytes=524288（最多1048576） | items、next_seq、high_watermark、has_more、sealed、record_source=scout |
+| record.events | after_seq=0、limit=100（最多2000）、max_bytes=524288（最多1048576）、types 可选非空事件类型列表（最多20项） | items、next_seq、high_watermark、has_more、sealed、record_source=scout |
 | record.artifact | artifact_id、offset=0、length=262144（最多524288） | artifact_id、mime_type、total_size、offset、bytes_read、eof、data_base64、sha256 |
 | record.cancel | — | 持久取消请求后的摘要；仅 worker 停止后算 cancelled |
 | record.resource_status | — | 原始封存摘要及最新 resource_stop 停止证明；只读，不改原结论 |
+
+`record.events.types` 在 Scout 侧过滤；`high_watermark` 仍是整条 attempt 的事件水位，`next_seq` 是最后返回事件序号（空页保留 after_seq），`has_more` 仅表示过滤条件下还有事件。已执行过滤时响应回显 types；不含 types 的旧响应仍按完整连续事件流校验，不能将缺失事件误当作过滤。
 
 事件为 `{seq, ts, type, payload}`；seq 在单次执行内单调递增。类型沿用 node/enter、node/leave、tool/call、tool/result、script/note，增加 assertion/result。payload 保留 source_ref/source_hash/step_id/app/capability_id/status/reason_code/observation_id/artifact_id 等关联字段。大结构或图片按 artifact 引用；敏感输入不写归档。artifact 是有界范围读取，每次响应是完整 JSON，并非传输分片。
 
