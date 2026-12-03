@@ -146,9 +146,16 @@ def _argv(command: list[str], options: dict) -> list[str]:
 
 
 def _native(node_id: str, plugin_id: str, command: list[str], options: dict, *, source_path: str = '') -> dict:
+    from mino_scout.plugins.document_paging import PAGE_OPTIONS, document_page, page_options
+    paged_doc = plugin_id == 'feishu' and command == ['docs', '+fetch'] and options.get('help') is not True
+    if paged_doc:
+        try:
+            page_options(options)
+        except ValueError as exc:
+            return {'ok': False, 'status': 422, 'reason_code': str(exc), 'summary': str(exc), 'complete': False}
     root = plugin_dir('cli', plugin_id)
     extra = {}
-    argv = _argv(command, {k: v for k, v in options.items() if k != 'as'})
+    argv = _argv(command, {k: v for k, v in options.items() if k != 'as' and not (paged_doc and k in PAGE_OPTIONS)})
     if source_path:
         argv.insert(len(command), source_path)
     if plugin_id == 'feishu':
@@ -172,24 +179,67 @@ def _native(node_id: str, plugin_id: str, command: list[str], options: dict, *, 
         extra['MEEGLE_HOST'] = host
     try:
         result = run_entry(root, 'invoke', argv, timeout_sec=90, node_id=node_id,
-                           kind='cli', plugin_id=plugin_id, extra_env=extra, output_limit=48000)
+                           kind='cli', plugin_id=plugin_id, extra_env=extra, output_limit=200000 if paged_doc else 48000)
     except HostExecError as exc:
         raise PluginCallError(str(exc)) from exc
     content = str(result.get('stdout') or '')
     if result.get('stdout_truncated'):
         return {'ok': False, 'status': 422, 'reason_code': 'cli_output_truncated',
                 'summary': 'CLI 输出超过有界预算；缩小 range、页大小或所选字段后读取。不能把截断数据当全集。',
-                'complete': False, 'retryable': False}
+                'complete': False, 'truncated': True, 'total_chars': None, 'retryable': False,
+                'native_output_limit_bytes': 200000 if paged_doc else 48000}
     if result.get('code'):
         detail = str(result.get('stderr') or content or 'CLI 未返回成功结果')
+        rate = _rate_failure(content, detail)
+        if rate:
+            return rate
         raise PluginCallError(detail)
     try:
         data = json.loads(content)
     except ValueError:
+        if paged_doc:
+            return document_page(None, content, options)
         return _result('cli', content=content, dry_run=options.get('dry-run') is True)
     if isinstance(data, dict) and (data.get('ok') is False or data.get('error') or data.get('code', 0) not in (None, 0, '0', 200, '200')):
+        rate = _rate_failure(content, '')
+        if rate:
+            return rate
         raise PluginCallError(str(data.get('error') or data.get('message') or 'CLI 执行失败'))
+    if paged_doc:
+        return document_page(data, content, options)
     return _result('cli', data=data, dry_run=options.get('dry-run') is True)
+
+
+def _rate_failure(stdout, stderr):
+    rows = []
+    for raw in (stdout, stderr):
+        try:
+            value = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        for _ in range(8):
+            if not isinstance(value, dict):
+                break
+            rows.append(value)
+            value = value.get('error') or value.get('data')
+    limited = any(str(row.get('status', row.get('status_code', row.get('code', '')))) in {'429', '99991400'}
+        or row.get('code') in {'rate_limited', 'rate_limit'} for row in rows)
+    limited = limited or bool(re.search(r'\b429\s+Too Many Requests\b', str(stdout) + str(stderr), re.I))
+    if not limited:
+        return None
+    waits = []
+    for row in rows:
+        for key in ('retry_after', 'retry_after_seconds', 'retry_after_sec'):
+            try:
+                value = float(row.get(key))
+                if 0 < value <= 86400:
+                    waits.append(value)
+            except (TypeError, ValueError, OverflowError):
+                pass
+    wait = max(waits) if waits else 2
+    return {'ok': False, 'status': 429, 'reason_code': 'rate_limited', 'retry_after': wait,
+            'retryable': True, 'automatic_replay_allowed': False, 'complete': False,
+            'summary': f'CLI 被限流；至少等待 {wait} 秒，不重放写操作。'}
 
 
 def _meego_api(node_id: str, command: list[str], options: dict) -> dict | None:
