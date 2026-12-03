@@ -1,3 +1,9 @@
+## 0.1.190 · 2026-12-03
+
+- Nexus SDK 新增 `case.nexus.account(..., account_id=...)`，显式账号身份复用既有 `id eq` 选择合同；固定输入冲突和返回值身份不符使用 `account_identity_mismatch`，非法 ID 使用 `account_identity_invalid`。
+- 同一账号槽位的不同身份由 Nexus 返回 `account_slot_already_bound`；独立槽位可绑定不同账号，重复绑定同一身份保持幂等。
+- 编写文档与协议文档同步，补充成功、冲突和错误码语义。
+
 ## 0.1.189 · 2026-12-03
 
 - 正式执行只使用已验证并冻结的单一控件定位；探索/备用选择器返回 blocked，零/多命中不选首项，正式失败不得吞成 PASS。
