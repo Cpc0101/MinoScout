@@ -102,6 +102,12 @@ def handle_plugin_cap(core: Any, req: P.Execute, cap: str) -> EventResult:
             result.raw_response = {**(result.raw_response or {}), "execution_binding": {
                 "binding_id": req.binding_id, "operation_ref": req.operation_ref}}
         return result
+    if cap.startswith('plugin.gmail.'):
+        from mino_scout.plugins.capabilities import gmail_capabilities
+        result = _fail(event, started, 'unsupported_capability: Gmail implements fetch_otp only, not mailbox list/search/content assertions', cap)
+        result.raw_response.update(reason_code='unsupported_capability', operation_executed=False,
+                                   capabilities=gmail_capabilities(), business_verdict='not_evaluated')
+        return result
     try:
         if cap == "plugin.bot.send":
             from mino_scout.plugins.calls import bot_send
@@ -139,27 +145,22 @@ def _public_payload(data: dict[str, Any]) -> dict[str, Any]:
 def _gmail(core: Any, req: P.Execute, event: Any, started: str) -> EventResult:
     t0 = time.time()
     params = dict(req.params or {})
-    import math
+    from mino_scout.plugins.capabilities import gmail_capabilities, validate_otp
     bound = bool(req.execution_contract_version)
+    try:
+        params = validate_otp(params, bound=bound, now=time.time())
+    except ValueError as error:
+        result = _fail(event, started, str(error), 'plugin.gmail.fetch_otp', t0=t0)
+        result.raw_response.update(reason_code='otp_parameters_invalid', operation_executed=False,
+                                   capabilities=gmail_capabilities(), business_verdict='not_evaluated')
+        return result
     end = time.monotonic() + max(0.0, float(req.timeout_sec))
     def stopped():
         return (time.monotonic() >= end or bool(core._requests.stopped(req.run_id))
                 or (bound and bool(core.binding_guard.validate(req)))
                 or not getattr(core, '_plugins_ready', False))
-    if bound:
-        try:
-            recipient = params.get('to_address')
-            since = float(params['since_ts'])
-            deadline = float(params['deadline_ts'])
-            wait = int(params['max_wait_ms'])
-            if (not isinstance(recipient, str) or '@' not in recipient
-                    or any(c.isspace() for c in recipient)
-                    or not math.isfinite(since) or since <= 0 or since > time.time()
-                    or not math.isfinite(deadline) or deadline <= time.time()
-                    or wait <= 0 or wait > 90_000 or stopped()):
-                raise ValueError('otp_request_invalid')
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return _fail(event, started, 'otp_request_invalid', 'plugin.gmail.fetch_otp', t0=t0)
+    if stopped():
+        return _fail(event, started, 'otp_wait_stopped', 'plugin.gmail.fetch_otp', t0=t0)
     inbox = plain_value("mail", "gmail", "inbox_address")
     imap_host = plain_value("mail", "gmail", "imap_server")
     password = secret_value(core.node_id, "mail", "gmail", "app_password")

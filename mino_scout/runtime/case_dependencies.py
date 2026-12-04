@@ -111,7 +111,9 @@ def admission_check(root, script_path, *, files=None):
             target = snapshot / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-        findings = [asdict(h) for h in check_repo(snapshot, require_cases=True)]
+        from mino_scout.runtime.probe_contract import is_probe
+        auxiliary = is_probe(files[script_path].decode('utf-8')) and not script_path.startswith('tests/')
+        findings = [asdict(h) for h in check_repo(snapshot, require_cases=not auxiliary)]
     requirement = _requirement_of(script_path)
     if requirement:
         seen = {(h['path'], h['line'], h['code'], h['text'], h['severity']) for h in findings}

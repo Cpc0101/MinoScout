@@ -245,11 +245,18 @@ def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases
         if "tests" not in rel.parts or path.name == "__init__.py":
             continue
         case_count += 1
+        from mino_scout.runtime.probe_contract import is_probe
+        if is_probe(ast.unparse(tree)):
+            add(path, 1, 'probe_not_formal', 'RUN_PURPOSE=probe belongs outside tests/; auxiliary probes cannot be admitted as business cases')
         runs = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"]
         if len(runs) != 1 or isinstance(runs[0], ast.AsyncFunctionDef):
             add(path, 1, "entry_missing", "Each case needs exactly one synchronous def run(case) entry point")
         elif len(runs[0].args.posonlyargs + runs[0].args.args) != 1 or runs[0].args.kwonlyargs or runs[0].args.vararg or runs[0].args.kwarg:
             add(path, runs[0].lineno, "entry_signature", "Case entry signature must be run(case)")
+        if runs:
+            possible, unresolved, _ = _assertion_calls(runs[0].body)
+            if not possible and not unresolved:
+                add(path, runs[0].lineno, 'case_assertion_missing', 'Business cases require a recorded assertion; screenshots and notes are auxiliary evidence only')
 
         for node in ast.walk(tree):
             if isinstance(node, ast.With) and any(_scope(item.context_expr) == "check" for item in node.items):

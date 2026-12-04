@@ -240,6 +240,10 @@ def status_list(node_id: str) -> list[dict[str, Any]]:
             "saved_secrets": saved_secrets,
             "fields": [dict(f) for f in row.get("fields") or []],
         }
+        if kind == 'mail' and pid == 'gmail':
+            from mino_scout.plugins.capabilities import gmail_capabilities
+            entry['capabilities'] = gmail_capabilities()
+            entry['capabilities_status'] = 'reported'
         if row.get("label"):
             entry["label"] = str(row["label"])
         out.append(entry)

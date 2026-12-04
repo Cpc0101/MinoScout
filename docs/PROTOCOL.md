@@ -1600,3 +1600,18 @@ Scout `case.flow` 的 additive features 新增 `investigation_progress`、`autom
 校准复用只复制 candidate 和来源定位，不继承正式回执；依赖变更、来源撤销、批准有效期均不修改原文、范围、历史报告或资源隔离。已登记设计／产品文档新修订与封存脚本新提交可触发重验；外部尚未读取的数据不声称已自动监听。人工例外批准必须普通交互会话，Agent 的外部批准reference不是内部批准证据。比较样本和路径验证均不是业务通过。
 
 无进展预算耗尽后，同调查路径的新UI/API写操作在准入前拒绝；只读新事实片段可以恢复该路径，独立源条款不被全局阻断。真实失败保留原状态并附调查耗尽诊断。已锁定的未知写或断言失败也禁止后续API写请求，不能靠捕获异常恢复写入。
+
+
+## 增量正式续跑、辅助取证与监督（2026-12-04）
+
+本节是当前工作树的增量契约，不新增顶层设备协议字段。历史 provider 执行说明不恢复已退役的 Lark/Meegle/Figma 代理；资料与写回使用 Agent 原生工具和交付回执。
+
+- `agent_workflow_get.scope_manifest` 给完整源集/选择数量和摘要、每目标完整 case_count/hash。pages 或 response_complete=false 表示预览；不能把截断的3条 case_ids 当成完整矩阵，也不能据此重建锁源。
+- 明确授权的补测用 `rerun_case_ids` 与稳定 `rerun_request_id` 读取 exact run recipe。case_run 可携带 `rerun_request_id`、`rerun_base_run_id`（最大128/160字符），只绑定既有封存计划/原已结算正式 lineage、固定提交和所有选中用例的冻结输入组合。未选中的原正式回执保留；源表 PASS 格或未标记 partial 不算正式 lineage。unknown/在途任务、共享准备、真实依赖和预算仍守门。
+- `aggregation_mode=single_full_run|incremental_formal_lineage`、base_full_run_id/run_id 标明实际来源。显式增量也消耗 max_full_runs；新 full run 覆盖旧 lineage，不跨脚本修订继承 PASS。兼容字段 single_run_suite_targets_complete 指 manifest 完整，不证明所有当前回执来自一个 run。
+- debug 允许非 tests 路径中的显式 `RUN_PURPOSE="probe"` 模块，仍执行安全准入；tests 下 probe 或已知无断言的业务 run 拒绝。debug 返回 execution_kind=debug、formal_case_verdict=null、result_semantics=auxiliary_probe|case_debug_only，以及 execution_signals。分别统计接单、debug completed、证据、断言判定、正式结论和写回已回读；probe/inline 不是正式用例完成。
+- 账号 slot 跨同一 debug session 的 fragment 保留；同 slot 同账号幂等，不同账号冲突。account_slot_already_bound 附脱敏 holder_account_id/slot/run/session/scope、retryable=false、automatic_release_allowed=false 和恢复说明。不自动换号/释放其他资源，reset 不释放租约；关闭需原停止及资源结算证据。
+- Gmail plugins[].capabilities 通过 REGISTER/HEARTBEAT 的既有 dict 列表上报，Nexus 保留有界纯 schema/权限/结果字段/未支持清单，不接受配置实例值。当前只支持 plugin.gmail.fetch_otp；list/search/read_message 不存在。旧节点无清单为 not_reported。取码筛选条件不等于邮件业务断言证据；未知/类型/范围参数在 IO 前拒绝，operation_executed=false。具体范围见 Scout docs/mail-capabilities.md。
+- `coverage.business_progress` 以当前原始准入正式 target/input 回执为真源：formal_case_verdicts 包括有 reason、原准入且 Scout sealed 的 BLOCKED；assertions_judged_cases 只计完整断言判定。all_targets_decided 不等于 testing_closed，更不等于 all_verified。源写回计数要求当前精确 receipt_set_hash 的 verified 读回；旧回读不确认新补测。
+- Agent task supervision 另报 last_formal_verdict_at/verdict_stagnant_seconds/verdict_stalled。五分钟有工具活动无新正式结论提示诊断；没有权威业务进度上报为未知，不伪造0。它不取消、派单、释放或自动唤醒。客户端 hooks 在工具边界提示；schema/心跳/资料/调试输出不重置业务结论时钟。
+- `final=false` 可报告真实 FAIL/BLOCKED/部分范围及缺口。final=true 要所需目标完整断言判定及原交付门禁，不要求全 PASS；外部写回/回读独立。不把调试取证强行升为正式回执。业务缺口只等受影响用例，独立用例按原策略继续；未知写仍优先对账。

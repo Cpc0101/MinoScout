@@ -171,18 +171,29 @@ def run(core, payload, store, stop):
                 from mino_scout.runtime.script_source import source_sidecar_path
                 path = locate_script(root, "", path)
                 code = files[path].decode("utf-8")
+                from mino_scout.runtime.probe_contract import is_probe
+                outcome['auxiliary_probe'] = is_probe(code) and not path.startswith('tests/')
                 outcome["phase"] = "source"
-                case._bind_source(root / path, source=code, sidecar=files.get(source_sidecar_path(path)))
-                from mino_scout.runtime.execution_contract import bind_knowledge
-                bind_knowledge(case, code)
+                if outcome['auxiliary_probe']:
+                    case._source_snapshot, case._source_clauses, case._source_roles = {}, {}, {}
+                    case._source_hash, case._covered = '', set()
+                    case._obligations, case._obligations_covered = {}, set()
+                    case._knowledge_mapping, case._knowledge_used = {}, set()
+                if not outcome['auxiliary_probe']:
+                    case._bind_source(root / path, source=code, sidecar=files.get(source_sidecar_path(path)))
+                    from mino_scout.runtime.execution_contract import bind_knowledge
+                    bind_knowledge(case, code)
                 from mino_scout.runtime.case_dependencies import admission_check, dependency_snapshot
                 case._admission = admission_check(root, path, files=files)
                 if not case._admission['passed']:
-                    raise runtime.ScriptAbort('静态准入失败', reason_code='script_admission_failed', status='blocked')
+                    raise runtime.ScriptAbort('静态准入失败；查看 admission.findings 的文件、行号和修正方法',
+                                              reason_code='script_admission_failed', status='blocked',
+                                              details={'admission': case._admission})
                 _, _, case_hash = dependency_snapshot(files, path)
                 outcome['case_workspace_hash'] = case_hash
-            else:
-                path, code = ".mino-debug-" + request + ".py", command["code"]
+            if not command['script_path'] or outcome.get('auxiliary_probe'):
+                if not command['script_path']:
+                    path, code = ".mino-debug-" + request + ".py", command["code"]
                 case._source_snapshot, case._source_clauses, case._source_roles = {}, {}, {}
                 case._source_hash, case._covered = "", set()
                 case._obligations, case._obligations_covered = {}, set()
@@ -232,7 +243,7 @@ def run(core, payload, store, stop):
                 app.launch()
                 namespace = {"case": case, "app": app, "__name__": "__mino_debug__"}
             else:
-                if command["script_path"]:
+                if command["script_path"] and not outcome.get('auxiliary_probe'):
                     from mino_scout.runtime.case_data import CaseData
                     case._otp_requests.clear()
                     case.data = CaseData(case, getattr(payload, "inputs", {}))
@@ -256,6 +267,8 @@ def run(core, payload, store, stop):
             outcome.update(status="cancelled" if reason == "cancelled" else "blocked" if getattr(exc, "status", "") == "blocked" else "failed", reason_code=reason,
                            summary=str(scrub(str(exc)))[:2000], traceback=str(scrub(traceback.format_exc()))[-8000:])
             details = getattr(exc, "details", {})
+            if isinstance(details.get('admission'), dict):
+                outcome['admission'] = details['admission']
             if details.get("phase"):
                 outcome["phase"] = details["phase"]
             if details.get("action_execution_started"):
@@ -285,10 +298,13 @@ def run(core, payload, store, stop):
             case.stop = stop
             assertions = case._assertions[assertion_start:]
             progress.consume(case, outcome, first_serial=observation_start, assertions=assertions)
-            outcome.update(validation_status="assertions_passed" if outcome["status"] == "completed" and assertions and not case._inconclusive_steps else "observed" if outcome["status"] == "completed" else "failed",
+            outcome.update(validation_status="assertions_passed" if outcome["status"] == "completed" and assertions and all(a.get('status') == 'pass' for a in assertions) and not case._inconclusive_steps else "observed" if outcome["status"] == "completed" else "failed",
                            inconclusive_steps=list(case._inconclusive_steps),
                            first_action_seq=action_start + 1, last_action_seq=case._seq, assertions=len(assertions),
                            write_stopped=case._debug_write_error is not None)
+            from mino_scout.runtime.probe_contract import signals
+            outcome.update(signals(outcome, assertions, source_mapping=case._source_snapshot,
+                                   evidence_count=sum(r.get('serial', 0) > observation_start for r in case._observations.values())))
             recorder.append("debug/finished", outcome)
             receipt = commands.finish(store, payload.task_id, payload.attempt_id, request, outcome)
             store.update_metadata(payload.task_id, payload.attempt_id, {

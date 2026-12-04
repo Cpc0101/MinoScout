@@ -1,3 +1,10 @@
+## 0.1.193 · 2026-12-04
+
+- 新增 probe 契约：显式 RUN_PURPOSE="probe" 可在非 tests 目录调试并清除前片段源映射，不执行正式用例生命周期；tests 中的 probe 或已知无断言的 business run(case) 在准入阶段拒绝，未知 helper 仍由运行时原文门禁核验。
+- 调试结果明确 formal_case_verdict=null，独立返回接单、调试完成、证据、断言判定与正式结论信号；script admission 失败附带具体 findings，assertions_passed 只由全部真实断言通过。
+- 插件能力新增有界 schema 元数据并随注册/心跳传递；Gmail 只声明真实存在的 fetch_otp，未知字段、类型、时间与预算错误在配置或邮箱 IO 前拒绝，不伪造 list/search/read_message。
+- 账号跨 fragment 生命周期、无断言 probe、支付断链不扩成全批阻断和正式证据分离均有隔离回归。
+
 ## 0.1.192 · 2026-12-04
 
 - 删除飞书/Lark、Meego、Figma 执行代理和 Meego 直接 HTTP 缺陷发布器，Agent 使用官方原生工具；保留历史配置、凭据、未知写和 Jira 既有能力。

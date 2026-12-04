@@ -6,7 +6,7 @@ import time
 import uuid
 
 
-def declarations(tree):
+def declarations(tree, *, allow_probe=False):
     values = {}
     for node in tree.body:
         names = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
@@ -19,6 +19,8 @@ def declarations(tree):
                 except (ValueError, TypeError):
                     raise ValueError(f"{target.id} must be a literal") from None
     purpose = values.get("RUN_PURPOSE", "regression")
+    if purpose == "probe" and allow_probe:
+        purpose = "authoring"
     if purpose not in {"authoring", "verification", "regression"}:
         raise ValueError("RUN_PURPOSE must be authoring, verification or regression")
     policy = values.get("MODEL_POLICY", {"mode": "off"})
@@ -61,7 +63,7 @@ def declarations(tree):
 class ModelGate:
     def __init__(self, case, path, *, source=None):
         self.case = case
-        self.run_purpose, self.policy = declarations(ast.parse(path.read_text(encoding="utf-8") if source is None else source))
+        self.run_purpose, self.policy = declarations(ast.parse(path.read_text(encoding="utf-8") if source is None else source), allow_probe=source is not None)
         if source is not None:
             self.run_purpose = "authoring"
         self.calls, self.elapsed_ms = 0, 0

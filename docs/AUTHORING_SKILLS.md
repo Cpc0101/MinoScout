@@ -218,3 +218,20 @@ code = case.scout.otp(account, request=request)
 ### 显式账号与槽位
 
 `case.nexus.account(account_id="acc...", slot="buyer", app_id="APP_SHOP", platform="web")` 将指定身份与 all/prefer 条件一起校验，不绕过归属、环境、健康或占用。固定 inputs.account_id、显式参数和 id eq 必须一致；不一致返回 account_identity_mismatch。同一 slot 是持久幂等身份，已绑定另一个账号返回 account_slot_already_bound；换号先核验原租约释放或使用独立 slot。
+
+slot 属于执行 session，不在每个 debug fragment 后清空。同一 session 的下一片段可重复取得原账号，也可使用另一个具名 slot；不是自动换当前登录身份：
+
+```python
+# 在同一 debug session 的两个片段中，显式账号 ID 来自已核验的号池。
+free = case.nexus.account(account_id=free_account_id, slot="free")
+winner = case.nexus.account(account_id=winner_account_id, slot="winner")
+free_again = case.nexus.account(account_id=free_account_id, slot="free")
+```
+
+返回账号与浏览器当前登录身份分别核验。冲突附脱敏 holder_account_id/holder_slot/run/session/scope、retryable=false、automatic_release_allowed=false 和官方恢复说明；禁止猜 reset/release 或自动释放其他资源。reset 只重置场景，不释放租约。需要结束会话时使用 debug_case_close 并核验原 Scout 停止及 Nexus 资源结算。
+
+## 辅助探针与邮箱能力边界
+
+无原文映射的取证模块放 `probes/` 等非 tests 路径，并明确 `RUN_PURPOSE = "probe"`、有效 MODEL_POLICY。静态安全检查仍执行；tests/ 下的 probe 或已知无断言的业务 run 拒绝准入。探针可以记录事实，不能充当一个 case_id 的完整用例。debug 结果分别携带 debug completed/evidence/assertions 信号，formal_case_verdict=null，正式完成及写回计数为0。inline code 不是绕过 script_path 准入的正式执行替代品。
+
+Gmail 实际能力、参数范围、权限和未支持项由 plugin_status.capabilities 返回，见 [邮箱能力](mail-capabilities.md)。取到 OTP 不证明登录、邮件标题/发件人/正文断言或开奖流程通过。
