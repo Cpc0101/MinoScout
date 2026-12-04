@@ -93,7 +93,8 @@ def main():
         assert result.raw_response['source'] == 'gmail' and 'mail_body' not in result.raw_response
         assert fetch.call_args.kwargs['subject_contains'] == 'OTP'
         assert fetch.call_args.kwargs['from_allowlist'] == ['sender@example.invalid']
-    with patch.object(state, '_item', return_value={}), patch.object(state, 'has_secret', return_value=False), \
+    with patch.object(state, '_item', return_value={}), patch.object(state, 'account_name', return_value='fixture-account'), \
+         patch.object(state, 'has_secret', return_value=False), \
          patch.object(state, 'installed', return_value=True), patch.object(state, 'configured', return_value=True):
         gmail = next(p for p in state.status_list('fixture') if p['id'] == 'gmail')
         assert gmail['capabilities'] == gmail_capabilities()
