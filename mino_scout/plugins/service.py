@@ -103,38 +103,12 @@ def handle_plugin_cap(core: Any, req: P.Execute, cap: str) -> EventResult:
                 "binding_id": req.binding_id, "operation_ref": req.operation_ref}}
         return result
     try:
-        if cap in ("plugin.cli.feishu", "plugin.cli.meego"):
-            from mino_scout.plugins.state import _item
-            if _item("cli", cap.rsplit(".", 1)[-1]).get("import_blocked"):
-                raise ValueError("导入配置已停用，请先安装插件并在配置页启用")
-        if cap == 'plugin.mcp.figma':
-            from mino_scout.plugins.figma import read as figma_read
-            action = params.pop('action', 'read')
-            if action not in {'read', 'document_snapshot'}:
-                raise ValueError('figma_read_operation_invalid')
-            data = figma_read(core.node_id, params, full_snapshot=action == 'document_snapshot')
-        elif cap in ("plugin.cli.feishu", "plugin.cli.meego") and (req.params or {}).get('action') == 'capabilities':
-            from mino_scout.plugins.cli_knowledge import capabilities
-            data = capabilities(core.node_id, cap.rsplit('.', 1)[-1], params)
-        elif cap in ("plugin.cli.feishu", "plugin.cli.meego") and (req.params or {}).get('action') == 'command':
-            from mino_scout.plugins.cli_bridge import call
-            data = call(core.node_id, cap.rsplit('.', 1)[-1], dict(req.params or {}))
-        elif cap == "plugin.cli.feishu":
-            data = _feishu(core, req)
-        elif cap == "plugin.cli.meego":
-            from mino_scout.plugins.calls import meego_call
-
-            data = meego_call(core.node_id, dict(req.params or {}))
-        elif cap == "plugin.bot.send":
+        if cap == "plugin.bot.send":
             from mino_scout.plugins.calls import bot_send
-
-            params = dict(req.params or {})
             kind = str(params.get("kind") or "")
-            if kind == "wechat":
-                raise ValueError("微信能力已移除")
             data = bot_send(core.node_id, kind, str(params.get("text") or ""))
         else:
-            return _fail(event, started, f"这台节点还没有能力 {cap}", cap)
+            return _fail(event, started, "integration_agent_native: connect through the official agent skill", cap)
     except Exception as exc:
         from mino_scout.plugins.calls import PluginCallError
 
@@ -155,25 +129,6 @@ def handle_plugin_cap(core: Any, req: P.Execute, cap: str) -> EventResult:
     )
 
 
-def _feishu(core: Any, req: P.Execute) -> dict[str, Any]:
-    from mino_scout.plugins.calls import feishu_check, feishu_read_doc
-
-    params = dict(req.params or {})
-    action = str(params.get("action") or "read_doc")
-    if action in {"messages_start", "messages_status", "messages_stop"}:
-        raise ValueError("飞书私聊接收已移除")
-    if action in {"auth_start", "auth_status", "auth_cancel"}:
-        from mino_scout.plugins.feishu_auth import action as auth_action
-        return auth_action(action)
-    if action not in {"check", "read_doc"}:
-        raise ValueError("不支持的飞书操作")
-    if action == "check":
-        data = feishu_check(core.node_id)
-        data["summary"] = "飞书应用凭证可用"
-        return data
-    data = feishu_read_doc(core.node_id, str(params.get("url") or ""))
-    data["summary"] = "已读取飞书文档"
-    return data
 
 
 def _public_payload(data: dict[str, Any]) -> dict[str, Any]:

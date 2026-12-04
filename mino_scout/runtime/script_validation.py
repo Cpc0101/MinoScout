@@ -290,7 +290,7 @@ def validate_sources(root: Path, trees: dict[Path, ast.Module], *, require_cases
                         f"{ref} cannot be used in {_scope(call)}; Feishu {_ROLES[_scope(call)]} IDs must start with {GROUPS[_ROLES[_scope(call)]]}")
             if spec_path.is_file():
                 add(path, 1, "source_conflict", "CASE_SOURCE and a same-name YAML snapshot cannot coexist; remove the duplicate snapshot")
-            add(path, 1, "source_remote", "The Feishu source is read before execution; static checks only validate source configuration, while item mapping and coverage require runtime verification", "info")
+            add(path, 1, "source_remote", "Execution uses the frozen native source snapshot; static checks validate the binding, while actual assertion coverage requires runtime evidence", "info")
             continue
         if not spec_path.is_file():
             if refs:

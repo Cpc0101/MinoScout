@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 from check_case_lifecycle import record, source
 from mino_scout.executors.playwright_executor import PlaywrightExecutor
 from mino_scout.runtime import script_exec
@@ -40,7 +41,7 @@ def runtime_checks(base):
     raw = {'complete':True, 'table':[[SOURCE[k] for k in ('case_id','preconditions','steps','expectations')]]}
     for body, status, reason in bodies:
         core, payload, _ = fixture_record(store, root, body=PREFIX + "    with case.nexus.check('business expectation', source_ref='E1'):\n        " + body + '\n')
-        with patch.object(script_source, 'read_sheets', return_value=raw):
+        with patch_source(return_value=raw):
             outcome = script_exec.run(core, payload, root, deadline=time.monotonic() + 5, stop=threading.Event())
         assert (outcome['status'], outcome.get('reason_code', '')) == (status, reason), outcome
         if reason == 'check_page_only':
@@ -51,6 +52,8 @@ def runtime_checks(base):
                            _obligations={}, _obligations_covered=set(), _obligation='', _successful_actions=[],
                            _knowledge_mapping={}, _knowledge_used=set(), _action_mapping={}, _callback=lambda *args: None)
     case._execution_contract = {}
+    case._inconclusive_steps = []
+    case.authoring = False
     with script_exec._Scope(case, 'debug identity', 'check', 'unbound'):
         case._assertions.append({'status': 'pass', 'checker': 'on_page'})
     assert case._covered == {'unbound'}

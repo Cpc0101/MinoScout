@@ -1,3 +1,10 @@
+## 0.1.192 · 2026-12-04
+
+- 删除飞书/Lark、Meego、Figma 执行代理和 Meego 直接 HTTP 缺陷发布器，Agent 使用官方原生工具；保留历史配置、凭据、未知写和 Jira 既有能力。
+- 用例来源改为 native_snapshot 冻结原文与收据/hash；formal 使用固定执行契约，debug 解析同次捕获字节，不再远端重读来源。
+- 完整来源范围与逐例脚本绑定分离，支持逐例推进与可复用准备经验；来源/原文/收据漂移明确拒绝。
+- 迁移离线生命周期与执行回归到冻结来源 seam；保留正式证据门禁，静态或接单成功不冒充业务通过。
+
 ## 0.1.191 · 2026-12-03
 
 - 飞书 `docs +fetch` 增加字符分页：正文按 200000 字节原生输出上限读取，返回 offset、next_offset、total_chars、content_sha256、truncated/has_more 与 complete。

@@ -83,7 +83,7 @@ def submit(node_id: str, task_id: str, tool_id: str, action: str):
     from mino_scout.plugins.install import acquire_plugin
     from mino_scout.plugins.components import install
     _validate_id(task_id)
-    if tool_id not in ('cli.feishu', 'cli.meego', 'chromium', 'adb.keyboard', 'appium') or action not in ('install', 'update'):
+    if tool_id not in ('chromium', 'adb.keyboard', 'appium') or action not in ('install', 'update'):
         raise ValueError('unsupported_tool_action')
     profile = profile_id()
     if not profile:

@@ -95,7 +95,7 @@ def validate_requirement_scope(root: Path, trees: dict[Path, ast.Module], *,
     for requirement_dir, items in sorted(by_requirement_dir.items()):
         if requirement is not None and requirement_dir != requirement:
             continue
-        identities = {(item[1]["url"], item[1].get("sheet_id"), item[1].get("range")) for item in items}
+        identities = {(item[1]["url"], item[1].get("sheet_id"), item[1].get("range"), item[1].get("source_read_id")) for item in items}
         if len(identities) > 1:
             add(_rel(root, items[0][0]), 1, "source_identity_diverged",
                 f"{requirement_dir} declares {len(identities)} different CASE_SOURCE url/sheet_id/range combinations; "

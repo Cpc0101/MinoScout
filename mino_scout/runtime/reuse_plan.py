@@ -29,7 +29,7 @@ from typing import Any
 
 from mino_scout.runtime.fixture_trace import trace_repository
 
-_SOURCE_ATTRS = {"requirement_id", "content_sha256", "case_id", "range", "url", "sheet_id"}
+_SOURCE_ATTRS = {"kind", "source_read_id", "requirement_id", "content_sha256", "case_id", "range", "url", "sheet_id"}
 _HASH = re.compile(r"[0-9a-f]{64}")
 
 
@@ -296,6 +296,9 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
         expected_units: list[str] = []
     else:
         authoritative_hash = receipt["content_hash"]
+        if 'native_snapshot' in declared.get('kind', set()):
+            if declared.get('source_read_id') != {receipt['read_id']} or declared.get('content_sha256') != {authoritative_hash}:
+                add('source_native_receipt_mismatch', 'Native script snapshots must match the locked source receipt and content hash')
         expected_units = list(receipt["units"])
         if receipt.get("requirement_id") and requirement and receipt["requirement_id"] != requirement:
             add("source_receipt_requirement_mismatch",

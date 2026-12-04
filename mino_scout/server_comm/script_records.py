@@ -201,7 +201,9 @@ class ScriptRecords:
         task_id, attempt_id = self._resolve(params)
         if capability == "defect.status":
             from mino_scout.runtime.defect_writeback import DefectOutbox
-            return {"task_id": task_id, "items": DefectOutbox(self.owner).list(task_id), "location": "scout_library"}
+            from mino_scout.runtime.testing_settings import TestingSettings
+            return {"task_id": task_id, "items": DefectOutbox(self.owner).list(
+                task_id, profiles=TestingSettings(self.owner).get()['defect_profiles']), "location": "scout_library"}
         if capability == "defect.sync":
             from mino_scout.runtime.defect_writeback import sync
             return sync(self.store, self.owner, task_id, coordinate=self._coordinate_defect)

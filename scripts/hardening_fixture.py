@@ -71,3 +71,21 @@ def record(store, root, source=SOURCE, *, body=GOOD, header=HEADER, contract=Tru
     core = SimpleNamespace(node_id='offline',executors={'adb':channel},_recording=Recorder(store,ident,ident),
         _hierarchy_fields=lambda *args, **kwargs: (P.EventStatus.PASS, {'nodes':[{'text':'READY','visible':True,'enabled':True}], 'source':'synthetic', 'observation':{'truncated':False}}))
     return core,payload,channel
+
+
+def patch_source(*, return_value):
+    """Inject captured raw cells into the offline source-snapshot seam."""
+    from unittest.mock import patch
+    from mino_scout.runtime import script_source
+    def frozen(binding, node_id, script_id, *, execution_contract=None):
+        script_source.validate_binding(binding)
+        keys = ('case_id', 'preconditions', 'steps', 'expectations')
+        rows = return_value['table']
+        matches = [row for row in rows if row[0] == binding['case_id']]
+        if len(matches) != 1:
+            raise ValueError('source_case_mismatch')
+        raw = dict(zip(keys, matches[0]))
+        return script_source.snapshot_source(binding, raw, script_id,
+            source_read_id=(execution_contract or {}).get('source_read_id', 'fixture-read'),
+            content_hash=(execution_contract or {}).get('source_content_hash', 'b'*64))
+    return patch.object(script_source, 'fetch_source', side_effect=frozen)

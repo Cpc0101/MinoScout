@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 
 from mino_scout.runtime import debug_commands, debug_session, script_exec
 from mino_scout.runtime.records import RecordStore, Recorder
@@ -138,7 +139,7 @@ def runtime_smoke(base):
     good = GOOD + hooks
     store = RecordStore(base / 'execution')
     raw = {'complete':True, 'table':[[SOURCE[k] for k in ('case_id','preconditions','steps','expectations')]]}
-    with patch.object(script_source, 'read_sheets', return_value=raw):
+    with patch_source(return_value=raw):
         core, payload, channel = fixture_record(store, root, body=good)
         outcome = script_exec.run(core, payload, root, deadline=time.monotonic()+10, stop=threading.Event())
         assert outcome['status']=='pass', outcome

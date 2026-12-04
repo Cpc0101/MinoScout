@@ -15,9 +15,7 @@ from mino_scout.plugins import state
 
 FORMAT = 'mino-scout-config'
 MAX_BYTES = 2 * 1024 * 1024
-EXTRA_FIELDS = {
-    ('cli', 'feishu'): (),
-}
+EXTRA_FIELDS = {}
 
 
 def export_config(node_id):
@@ -38,11 +36,6 @@ def export_config(node_id):
                 values[key] = value
         extras = {key: str(item[key]) for key in EXTRA_FIELDS.get((kind, pid), ()) if item.get(key)}
         entry = {'class': kind, 'id': pid, 'values': values, 'extras': extras}
-        if (kind, pid) == ('cli', 'feishu'):
-            from mino_scout.plugins.feishu_auth import root
-            path = root() / 'config.json'
-            if path.is_file():
-                entry['application_config'] = json.loads(path.read_text(encoding='utf-8'))
         entries.append(entry)
     return {'format': FORMAT, 'version': 1, 'items': entries}
 
@@ -57,6 +50,8 @@ def validate(raw):
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError('配置项目格式无效')
+        if set(entry) - {'class', 'id', 'values', 'extras'}:
+            raise ValueError('配置包含已抽离的第三方应用字段')
         key = (entry.get('class'), entry.get('id'))
         if not all(isinstance(x, str) for x in key):
             raise ValueError('配置项目标识无效')
@@ -77,8 +72,6 @@ def validate(raw):
                 raise ValueError('非密钥配置字段不能超过 500 字符')
             if fields[name].get('type') == 'bool' and value not in ('0', '1'):
                 raise ValueError('启用状态只能为 0 或 1')
-        if 'application_config' in entry and (key != ('cli', 'feishu') or not isinstance(entry['application_config'], dict)):
-            raise ValueError('飞书应用配置格式无效')
     return entries
 
 
@@ -86,17 +79,12 @@ def import_config(node_id, raw):
     entries = validate(raw)  # Entire archive validated before any write.
     from mino_scout.plugins.install import acquire_plugin
     from mino_scout.plugins.secret_store import account_name, put_secret, delete_secret
-    from mino_scout.plugins import feishu_auth
     with ExitStack() as stack:
         for entry in sorted(entries, key=lambda e: (e['class'], e['id'])):
             lock = acquire_plugin(entry['class'], entry['id'])
             stack.callback(lock.release)
         before = state.load_state()
         previous = export_config(node_id)
-        auth_path = feishu_auth.root() / 'config.json'
-        auth_status = feishu_auth.root() / 'mino-status.json'
-        auth_before = auth_path.read_bytes() if auth_path.is_file() else None
-        status_before = auth_status.read_bytes() if auth_status.is_file() else None
         keys = {(e['class'], e['id']) for e in entries}
         missing = []
         warnings = []
@@ -111,7 +99,7 @@ def import_config(node_id, raw):
                 state.remember_plain(kind, pid, extras)
                 root = state.load_state()
                 item = root['items'][f'{kind}:{pid}']
-                needed = bool(any(value not in ('', '0') for value in values.values()) or any(value not in ('', '0') for value in extras.values()) or entry.get('application_config'))
+                needed = bool(any(value not in ('', '0') for value in values.values()) or any(value not in ('', '0') for value in extras.values()))
                 blocked = bool(needed and spec.get('needs_install') and not state.installed(kind, pid))
                 if blocked:
                     item['import_blocked'] = True
@@ -119,15 +107,6 @@ def import_config(node_id, raw):
                 else:
                     item.pop('import_blocked', None)
                 state.save_state(root)
-                if (kind, pid) == ('cli', 'feishu'):
-                    auth_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    if 'application_config' in entry:
-                        auth_path.write_text(json.dumps(entry['application_config'], ensure_ascii=False), encoding='utf-8')
-                        auth_path.chmod(0o600)
-                        warnings.append('飞书 CLI 应用配置已迁移，设备绑定的登录授权需在目标节点重新扫码。')
-                    else:
-                        auth_path.unlink(missing_ok=True)
-                    feishu_auth._save(auth_path.parent, {'state': 'idle'})
         except Exception:
             try:
                 for entry in previous['items']:
@@ -140,13 +119,6 @@ def import_config(node_id, raw):
                             value = entry['values'].get(field['key'], '')
                             put_secret(account, value) if value else delete_secret(account)
                 state.save_state(before)
-                if ('cli', 'feishu') in keys:
-                    for path, content in ((auth_path, auth_before), (auth_status, status_before)):
-                        if content is None:
-                            path.unlink(missing_ok=True)
-                        else:
-                            path.write_bytes(content)
-                            path.chmod(0o600)
             except Exception:
                 raise ValueError('配置写入失败且回滚未完成，服务已停止；请检查本机凭据存储后重新导入') from None
             raise ValueError('配置写入失败，已恢复原配置；请检查本机凭据存储') from None

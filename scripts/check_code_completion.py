@@ -11,15 +11,17 @@ import time
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 from hardening_fixture import SOURCE, HEADER, GOOD, record, prepare
 from mino_scout.runtime import script_exec as R, script_source
 from mino_scout.runtime.records import RecordStore
 from mino_scout.runtime.preparation import RecipeRead
+from mino_scout.runtime.storage_scope import binding
 from mino_scout.server_comm.protocol import execution_digest as digest
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='mino-code-completion-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='mino-code-completion-') as tmp, binding('https://example.invalid', 'fixture'):
         os.environ['MINO_SCOUT_DEV_HOME'] = tmp + '/scout'
         root = Path(tmp) / 'repo'; prepare(root)
         store = RecordStore(Path(tmp) / 'records')
@@ -38,7 +40,7 @@ def main():
             if scenario == 'wrong_object': payload.execution_contract['verification_plan']['items'][0]['object']['field'] = 'value'
             if scenario == 'wrong_trigger_control': payload.execution_contract['verification_plan']['items'][0]['triggers'][0]['control'] = 'page.wrong'
             if scenario == 'missing_trigger': payload.execution_contract['verification_plan']['items'][0]['triggers'][0]['capability'] = 'hover_element'
-            with patch.object(script_source,'read_sheets',return_value=text):
+            with patch_source(return_value=text):
                 result = R.run(core, payload, root, deadline=time.monotonic()+10,stop=threading.Event())
             if scenario in {'correct','memory_on_assertion'}:
                 assert result['status'] == 'pass', (scenario,result)
@@ -65,7 +67,7 @@ def main():
         url=f'http://127.0.0.1:{server.server_port}'
         def make_case():
             core,payload,_=record(store,root)
-            with patch.object(script_source,'read_sheets',return_value=text):
+            with patch_source(return_value=text):
                 case = R.Case(core,payload,root,deadline=time.monotonic()+30,stop=threading.Event())
                 case._accounts_by_slot['fixture'] = SimpleNamespace(id='account1')
                 return case
@@ -90,7 +92,7 @@ def main():
         origin = {'task_id':ready['original_task_id'],'attempt_id':ready['original_attempt_id'],'node_id':'offline','job_id':'job99','account_ref':'account1'}
         core,payload,_=record(store,root)
         payload.execution_contract['resume_origin']=origin
-        with patch.object(script_source,'read_sheets',return_value=text):
+        with patch_source(return_value=text):
             case=R.Case(core,payload,root,deadline=time.monotonic()+30,stop=threading.Event())
         case._accounts_by_slot['fixture']=SimpleNamespace(id='account1')
         case.preparation.run('prepare1',version='v1',account_ref='account1',inspect=inspect,prepare=crash)
@@ -99,7 +101,7 @@ def main():
         else:raise AssertionError('missing checkpoint restarted preparation')
         assert state['submits']==1
         core.node_id='other-node'
-        with patch.object(script_source,'read_sheets',return_value=text):
+        with patch_source(return_value=text):
             try:R.Case(core,payload,root,deadline=0,stop=threading.Event())
             except R.ScriptAbort as exc:assert exc.reason_code=='resume_origin_node_mismatch'
             else:raise AssertionError('another node resumed local checkpoint')

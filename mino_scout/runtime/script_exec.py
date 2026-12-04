@@ -1117,11 +1117,11 @@ class Case:
         from mino_scout.runtime.script_source import load_source
         self._guard()
         try:
-            external = load_source(path, self.core.node_id, source=source, sidecar=sidecar)
+            external = load_source(path, self.core.node_id, source=source, sidecar=sidecar, execution_contract=self._execution_contract)
         except ValueError as exc:
-            raise ScriptAbort(str(exc), reason_code="source_read_failed", status="blocked") from None
+            raise ScriptAbort(str(exc), reason_code=str(exc) if str(exc).startswith("source_") else "source_read_failed", status="blocked") from None
         except Exception:
-            raise ScriptAbort("用例来源读取失败，请检查来源配置、飞书授权及访问权限", reason_code="source_read_failed", status="blocked") from None
+            raise ScriptAbort("用例固定原文加载失败，请检查原生交付快照及来源绑定", reason_code="source_read_failed", status="blocked") from None
         self._guard()
         self._source_snapshot = external if external is not None else parse_yaml(sidecar.decode("utf-8")) if sidecar is not None else {}
         if not isinstance(self._source_snapshot, dict):

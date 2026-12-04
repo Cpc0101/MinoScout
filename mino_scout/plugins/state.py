@@ -39,13 +39,6 @@ def _f(key: str, label: str, placeholder: str = "", *, secret: bool = False,
 
 CATALOG: list[dict[str, Any]] = [
     {
-        'class': 'mcp',
-        'id': 'figma',
-        'label': 'Figma 只读 API',
-        'needs_install': False,
-        'fields': [_f('personal_access_token', 'Personal access token', '', secret=True)],
-    },
-    {
         "class": "cli",
         "id": "case_api",
         "label": "用例服务 API",
@@ -53,26 +46,6 @@ CATALOG: list[dict[str, Any]] = [
         "fields": [
             _f("email", "登录邮箱", ""),
             _f("password", "登录密码", "", secret=True),
-        ],
-    },
-    {
-        "class": "cli",
-        "id": "feishu",
-        "needs_install": True,
-        "fields": [
-            _f("app_id", "App ID", "cli_xxx"),
-            _f("app_secret", "App Secret", "", secret=True),
-        ],
-    },
-    {
-        "class": "cli",
-        "id": "meego",
-        "needs_install": True,
-        "fields": [
-            _f("base_url", "Base URL", "https://project.feishu.cn", optional=True),
-            _f("plugin_id", "Plugin ID", ""),
-            _f("user_key", "User Key", "空间查询及创建工作项使用的 Meego 用户身份", optional=True),
-            _f("plugin_secret", "Plugin Secret", "", secret=True),
         ],
     },
     {
@@ -226,12 +199,6 @@ def configured(node_id: str, kind: str, plugin_id: str) -> bool:
     item = _item(kind, plugin_id)
     if item.get("import_blocked"):
         return False
-    if kind == "cli" and plugin_id == "feishu":
-        from mino_scout.plugins.feishu_auth import local_ready
-        # Feishu CLI readiness is the locally installed authorization state.
-        # Application credentials cannot prove the remote authorization still
-        # exists, so they must not turn an idle/revoked CLI into ready.
-        return local_ready()
     for field in row["fields"]:
         key = str(field.get("key") or "")
         if field.get("optional"):
@@ -275,12 +242,6 @@ def status_list(node_id: str) -> list[dict[str, Any]]:
         }
         if row.get("label"):
             entry["label"] = str(row["label"])
-        if kind == 'cli' and pid in {'feishu', 'meego'}:
-            entry['cli_knowledge_version'] = 1
-        if kind == 'cli' and pid == 'meego':
-            entry['attachment_upload_version'] = 1
-        if kind == 'mcp' and pid == 'figma':
-            entry['design_read_version'] = 1
         out.append(entry)
     return out
 

@@ -124,7 +124,11 @@ class TestingSettings:
         if not isinstance(value['defect_profiles'], dict) or not isinstance(value['report'], dict):
             raise ValueError('testing_settings_invalid')
         from mino_scout.runtime.defect_writeback import validate_profiles
-        validate_profiles(value['defect_profiles'])
+        # Only explicit connection patches must pass the current execution contract.
+        # Unchanged historical Meego profiles remain readable during unrelated saves.
+        validate_profiles({name: value['defect_profiles'][name]
+                           for name, delta in patch.get('defect_profiles', {}).items() if delta is not None})
+        validate_profiles(value['defect_profiles'], allow_legacy_meego=True)
         if set(value['report']) - {'command', 'history_limit'}:
             raise ValueError('report_settings_invalid')
         history_limit = value['report'].get('history_limit', 20)
@@ -168,7 +172,9 @@ class TestingSettings:
             'defect_profiles': [
                 {'name': name, **{key: val for key, val in profile.items() if key in safe_defect},
                  'saved_secrets': [key for key in ('token', 'plugin_secret') if profile.get(key)],
-                 'saved_field_names': list(profile.get('fields', {}))}
+                 'saved_field_names': list(profile.get('fields', {})),
+                 **({'execution_mode': 'agent_native', 'reason_code': 'defect_agent_native_required'}
+                    if profile.get('provider') == 'meego' else {})}
                 for name, profile in value['defect_profiles'].items()],
             'report': value['report'],
         }

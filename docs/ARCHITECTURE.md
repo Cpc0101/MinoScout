@@ -18,6 +18,24 @@
 
 **UI 只跟 Nexus 说话。** Scout 不对 UI 暴露任何接口。
 
+### 原生 provider 执行退役（2026-12-04 工作树）
+
+Lark/Meegle/Figma 的连接、授权、命令与资料读写由 Agent 官方原生工具负责。Scout 已移除 cli_bridge/cli_attachments/cli_knowledge、feishu_auth、figma 实现及 provider 目录项；不再安装、配置或执行这些 provider。plugin service 保留 Webhook、Gmail 与用例 API 等独立能力，不能把 provider 退役说成所有插件退役。
+
+`node.source_read` 只声明 csv/xlsx/case_api/complete_snapshot，旧 kind=sheets 返回 source_agent_native_required；Nexus 通过 source_deliver 接收完整原始表、版本和清单，通过 quality_document_save 接收设计正文，通过 source_write_receipt 保存原生写/读回报告。资料/回执不是实际目标 UI 证据，完整断言和记录仍须由 Scout 执行。
+
+历史 provider 凭据不自动迁移、不擦除，也不因旧 enabled/configured 变为当前可执行。配置导出/导入不再携带退役 provider 或飞书 application_config。渠道程序 chromium/adb.keyboard/appium、目标执行与本机模型/验证码路径不在此次退役范围。
+
+**冻结来源加载**：runtime/script_source.py 已移除 read_sheets/provider 依赖，范围校验在模块内保留。正式执行的旧 feishu_sheet 字面量只解析来源身份，原文取 execution_contract.source_text；新 native_snapshot 字面量携带来源收据、完整源摘要及逐例原文/哈希。debug 从本次捕获的脚本字节解析字面量，formal 校验 source_read_id/source_content_hash 与原文/source_text_hash，不重新读取 provider。无正式契约的旧 feishu_sheet debug 明确返回 source_agent_native_snapshot_required。来源模块AST、formal/debug、捕获字节、legacy固定契约及receipt/hash/text拒绝回归通过，provider IO=0；执行通道仍为合成fixture，结果见 [CASE_SOURCE](CASE_SOURCE.md)。
+
+### Meego 缺陷直发退役，Jira 保留
+
+runtime/defect_writeback.py 的 Meego HTTP publisher（认证、查询/创建、评论、附件）已移除，执行器 `_PROVIDERS` 只保留 Jira。enqueue_attempt 不再为历史 Meego enabled 配置生成新任务；新增/修改 Meego profile 校验返回 defect_agent_native_required。无关配置保存兼容旧 profile，不重写其凭据。
+
+旧 DefectOutbox 保留 state/issue/link/reason 和 unknown/creating 等不确定状态。flush 只给历史 Meego job 追加独立 retirement_reason 标记，再从执行队列排除；这不是清理原状态，也不是实际库完全只读。list 投影 native_required/defect_agent_native_required，并返回 previous_state/previous_reason；只读查询不执行 Meego 远端核对。Workbench 的旧 Meego 配置只读展示，无编辑/删除/启用操作，新缺陷自动回写配置只允许 Jira。
+
+Jira publisher 与其原 outbox 流程保留，不能宣称此次退役删除了 Jira，亦不能据此声称 Jira 实际账号发布已验证。provider退役隔离与Jira MockTransport回归通过，真实HTTP/external IO均为0，见 [开发记录](../../mino/docs/development/native-quality-case-first-2026-12-04.md)。
+
 邮箱验证码只从 MIME 解码后的主题与可见正文解析。带验证码语义的主题有唯一数字时，必须由正文确认；主题与正文冲突或主题候选不唯一时拒绝。无主题确认时，正文仍须有唯一数字和验证码标签，不能把版权年份或订单编号当成验证码。收件人、发件人、时间窗口、请求边界和邮件消费去重照常生效。
 
 脚本回调 Nexus 被拒绝时，失败摘要优先保留 Nexus 的具体拒绝信息，状态为 `blocked`，原因保留 `nexus_rejected`；无连接为 `blocked/nexus_unreachable`，不计入断言失败。完整 `run/finished` 事件包含 `nexus_error`（能力、操作、上游错误代码），经过出口脱敏且不附回调参数或账号凭据；仅有异常类型时才显示 `ValueError` 等类型名称。

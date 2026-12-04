@@ -106,12 +106,4 @@ def install(node_id, tool_id, action, lock):
         return install_appium(action)
     if tool_id == 'langbot':
         raise ValueError('该组件已移除')
-    from mino_scout.plugins.install import install as install_plugin
-    from mino_scout.plugins.state import installed
-    kind, plugin_id = 'cli', tool_id.split('.')[1]
-    if action == 'install' and installed(kind, plugin_id):
-        from mino_scout.plugins.state import release_import_block
-
-        release_import_block(kind, plugin_id)
-        return '组件已安装，原配置和授权已保留'
-    return install_plugin(node_id, kind, plugin_id, _held_lock=lock, update=action == 'update')
+    raise ValueError('unsupported_tool_action')

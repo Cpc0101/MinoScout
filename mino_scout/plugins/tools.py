@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 from mino_scout.config import config_dir
-from mino_scout.plugins.state import installed, configured, plugin_dir
 
 
 def snapshot(core):
@@ -44,28 +43,8 @@ def snapshot(core):
     apk = resolve_local_apk()
     items.append(dict(tool_id='adb.keyboard', label='ADB Keyboard', purpose='Android 文本输入', state='cached' if apk else 'missing',
                       installable=ready and not apk, updatable=ready and bool(apk), detail='电脑 APK 缓存为可选资源，设备已安装即可使用；仅给设备安装输入法时需要 APK。源码运行也不自带此第三方 APK。' + ('当前未找到 ADB，请检查 ADB 运行环境。' if not shutil.which('adb') else ''), device_state='unknown', devices=[{'sn': sn, **dict(fact)} for sn, fact in dict(getattr(core, '_adb_ime_facts', {})).items()]))
-    for plugin_id, label in (('feishu', '飞书 CLI'), ('meego', 'Meego CLI')):
-        present = installed('cli', plugin_id) if ready else None
-        config = configured(core.node_id, 'cli', plugin_id) if ready else None
-        version = None
-        if present:
-            try:
-                marker = json.loads((plugin_dir('cli', plugin_id) / '.installed').read_text())
-                version = marker.get('version') if isinstance(marker, dict) else None
-            except (OSError, ValueError):
-                pass  # Legacy "ok" marker does not prove a version.
-        items.append(dict(tool_id=f'cli.{plugin_id}', label=label, purpose='飞书工作项接入' if plugin_id == 'feishu' else '工作项接入', state='installed' if present else 'missing' if ready else 'unknown',
-                          version=version, configured=config, installable=ready and not present, updatable=ready and bool(present), config_key=f'cli:{plugin_id}',
-                          detail='安装与升级保留配置和授权；消息接入及工作项功能在配置页管理。'))
     from mino_scout.tools.update.channel_packages import appium_item
     items.append(appium_item(ready))
-    from mino_scout.plugins.state import _item
-    for tool in items:
-        key = tool['tool_id']
-        if key in ('cli.feishu', 'cli.meego'):
-            kind, pid = 'cli', key.split('.')[1]
-            tool.update(plugin_class=kind, plugin_id=pid, removable=ready and installed(kind, pid), configured=configured(core.node_id, kind, pid) if ready else None)
-            tool['required_by_config'] = bool(_item(kind, pid).get('import_blocked'))
     return dict(version=2, items=items)
 
 

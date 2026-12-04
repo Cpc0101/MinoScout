@@ -5,11 +5,11 @@ import ast
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from mino_scout.case_sources import _bounded_range, _column_index, read_sheets
+from mino_scout.case_sources import _column_index
+from mino_scout.server_comm.protocol import execution_digest
 
 GROUPS = {"preconditions": "P", "steps": "S", "expectations": "E"}
 # A CASE_SOURCE v2 identity is the requirement, not the script directory or the
@@ -42,9 +42,46 @@ def source_binding(tree: ast.Module) -> dict | None:
     return value
 
 
+def _bounded_range(value: str) -> str:
+    match = re.fullmatch(r'([A-Z]+)([1-9][0-9]*):([A-Z]+)([1-9][0-9]*)', value)
+    if not match:
+        raise ValueError('source_range_invalid')
+    first, start, last, end = match.groups()
+    if int(end) < int(start) or int(end) - int(start) >= 10000 or _column_index(first) > _column_index(last):
+        raise ValueError('source_range_invalid')
+    return value
+
+
+def _native_binding(value):
+    fields = {'kind', 'url', 'case_id', 'source_read_id', 'content_sha256', 'source_text', 'source_text_hash'}
+    if set(value) - {'requirement_id'} != fields:
+        raise ValueError('source_native_binding_invalid')
+    for key in ('source_read_id', 'case_id', 'url'):
+        if not isinstance(value[key], str) or not value[key].strip() or len(value[key]) > 4096:
+            raise ValueError('source_native_identity_invalid')
+    link = urlsplit(value['url'])
+    if link.username or link.password:
+        raise ValueError('source_native_credentials_not_accepted')
+    raw = value['source_text']
+    if (not isinstance(raw, dict) or set(raw) != {'case_id', *GROUPS}
+            or any(not isinstance(v, str) or len(v) > 60000 for v in raw.values())
+            or raw['case_id'] != value['case_id'] or not raw['expectations'].strip()):
+        raise ValueError('source_native_text_invalid')
+    if any(not isinstance(value[k], str) or not CONTENT_SHA256.fullmatch(value[k]) for k in ('content_sha256', 'source_text_hash')):
+        raise ValueError('source_native_hash_invalid')
+    if execution_digest(raw) != value['source_text_hash']:
+        raise ValueError('source_native_text_hash_mismatch')
+    requirement = value.get('requirement_id')
+    if requirement is not None and (not isinstance(requirement, str) or not REQUIREMENT_ID.fullmatch(requirement)):
+        raise ValueError('source_native_requirement_invalid')
+
+
 def validate_binding(value: dict) -> None:
+    if isinstance(value, dict) and value.get('kind') == 'native_snapshot':
+        _native_binding(value)
+        return
     if not isinstance(value, dict) or value.get("kind") != "feishu_sheet":
-        raise ValueError("CASE_SOURCE.kind currently supports only feishu_sheet")
+        raise ValueError("CASE_SOURCE.kind must be native_snapshot or the legacy feishu_sheet identity")
     if set(value) - {"kind", "url", "sheet_id", "range", "case_id", "columns", "spreadsheet_token",
                      "requirement_id", "content_sha256"}:
         raise ValueError("CASE_SOURCE contains unsupported fields")
@@ -127,62 +164,41 @@ def _clauses(text: str, prefix: str) -> list[dict]:
     return rows
 
 
-def fetch_source(binding: dict, node_id: str, script_id: str) -> dict:
-    validate_binding(binding)
-    link = urlsplit(binding["url"])
-    kind, token = link.path.strip("/").split("/")
-    explicit_token = binding.get("spreadsheet_token")
-    params = {"range": binding["range"],
-              "sheet_id": binding.get("sheet_id") or parse_qs(link.query)["sheet"][0],
-              # 显式 spreadsheet_token 固定住被读取的表；否则从 wiki 节点解析。
-              "spreadsheet_token" if explicit_token else ("wiki_token" if kind == "wiki" else "spreadsheet_token"):
-                  explicit_token or token}
-    result = read_sheets(node_id, params)
-    if result.get("complete") is not True or not isinstance(result.get("table"), list):
-        raise ValueError("The full Feishu case source could not be read")
-    offset = _column_index(binding["range"].split(":")[0])
-    columns = {key: _column_index(value + "1") - offset for key, value in binding["columns"].items()}
-    def cell(row, key):
-        index = columns[key]
-        return str(row[index] if index < len(row) and row[index] is not None else "").strip()
-    table = result["table"]
-    if any(not isinstance(row, list) for row in table):
-        raise ValueError("The Feishu case sheet format is invalid")
-    canonical = canonical_table(table)
-    full_digest = hashlib.sha256(json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    expected_digest = binding.get("content_sha256")
-    if expected_digest and expected_digest != full_digest:
-        raise ValueError(
-            "CASE_SOURCE.content_sha256 does not match the configured full table: source_content_changed; "
-            f"declared={expected_digest}; observed={full_digest}; "
-            f"range={binding['range']}; actual_range={result.get('actual_range') or binding['range']}; "
-            f"row_count={len(canonical)}. The range may be truncated or the source changed after scripts were written")
-    matches = [row for row in table if cell(row, "case_id") == binding["case_id"]]
-    if len(matches) != 1:
-        raise ValueError("CASE_SOURCE.case_id must match exactly one row in range; current match count: " + str(len(matches)))
-    raw = {key: cell(matches[0], key) for key in columns}
-    # The revision covers the whole table, not just this row: inserting or
-    # removing another case must invalidate snapshots even when this row is unchanged.
-    digest = hashlib.sha256(json.dumps({"table": full_digest, "row": raw}, ensure_ascii=False,
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    snapshot = {"case_id": script_id, "source": {"url": binding["url"], "revision": digest,
-        "binding": dict(binding), "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "sheet_id": result.get("sheet_id", params["sheet_id"]), "text": raw,
-        "requirement_id": binding.get("requirement_id", ""),
-        "table_sha256": full_digest,
-        "actual_range": result.get("actual_range") or binding["range"],
-        "requested_range": binding["range"],
-        "row_count": len(canonical)}}
+def snapshot_source(binding: dict, raw: dict, script_id: str, *, source_read_id='', content_hash='') -> dict:
+    if raw.get('case_id') != binding['case_id']:
+        raise ValueError('source_case_mismatch')
+    snapshot = {'case_id': script_id, 'source': {
+        'url': binding['url'], 'revision': execution_digest(raw), 'binding': dict(binding),
+        'text': dict(raw), 'requirement_id': binding.get('requirement_id', ''),
+        'source_read_id': source_read_id, 'source_content_hash': content_hash,
+        'source_text_hash': execution_digest(raw), 'transport': 'frozen_native_snapshot'}}
     snapshot.update({key: _clauses(raw[key], prefix) for key, prefix in GROUPS.items()})
-    if not snapshot["expectations"]:
-        raise ValueError("The Feishu case must include at least one verifiable expectation")
+    if not snapshot['expectations']:
+        raise ValueError('source_expectations_required')
     return snapshot
 
 
-def load_source(path: Path, node_id: str, *, source=None, sidecar=None) -> dict | None:
+def fetch_source(binding: dict, node_id: str, script_id: str, *, execution_contract=None) -> dict:
+    validate_binding(binding)
+    contract = execution_contract or {}
+    if binding['kind'] == 'native_snapshot':
+        if contract and (binding['source_read_id'] != contract['source_read_id']
+                         or binding['content_sha256'] != contract['source_content_hash']):
+            raise ValueError('source_native_receipt_mismatch')
+        raw = binding['source_text']
+        read_id, content_hash = binding['source_read_id'], binding['content_sha256']
+    elif contract:
+        raw = contract['source_text']
+        read_id, content_hash = contract['source_read_id'], contract['source_content_hash']
+    else:
+        raise ValueError('source_agent_native_snapshot_required')
+    return snapshot_source(binding, raw, script_id, source_read_id=read_id, content_hash=content_hash)
+
+
+def load_source(path: Path, node_id: str, *, source=None, sidecar=None, execution_contract=None) -> dict | None:
     binding = source_binding(ast.parse(path.read_text(encoding="utf-8") if source is None else source))
     if binding is None:
         return None
     if sidecar is not None or source is None and path.with_suffix(".yaml").is_file():
         raise ValueError("CASE_SOURCE and a same-name YAML snapshot cannot coexist; remove the duplicate source snapshot")
-    return fetch_source(binding, node_id, path.stem)
+    return fetch_source(binding, node_id, path.stem, execution_contract=execution_contract)

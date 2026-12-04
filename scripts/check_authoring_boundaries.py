@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 from mino_scout.runtime import deterministic as D, script_exec as R
 from mino_scout.runtime.debug_session import check_workspace_version
 from mino_scout.runtime.record_export import export_database
@@ -265,7 +266,7 @@ def check_formal_authoring_rejected(root):
     repo = root / 'repo'; prepare(repo)
     core, payload, channel = record(RecordStore(root / 'records'), repo,
                                   header=HEADER.replace("RUN_PURPOSE = 'regression'", "RUN_PURPOSE = 'authoring'"))
-    with patch.object(script_source, 'read_sheets', return_value={'complete':True,'sheet_id':'offline',
+    with patch_source(return_value={'complete':True,'sheet_id':'offline',
                      'table':[[SOURCE[key] for key in ('case_id','preconditions','steps','expectations')]]}):
         outcome = R.run(core, payload, repo, deadline=time.monotonic()+10, stop=threading.Event())
     assert outcome['status'] == 'blocked' and outcome['reason_code'] == 'authoring_requires_debug'

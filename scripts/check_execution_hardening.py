@@ -11,6 +11,7 @@ import threading
 import time
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 from hardening_fixture import SOURCE, HEADER, PREFIX, GOOD, prepare, record
 from mino_scout.runtime import script_exec as R, script_source
 from mino_scout.runtime.records import RecordStore
@@ -29,7 +30,7 @@ def main():
         def execute(label, body=GOOD, expected='pass', reason='', source=SOURCE, live=None, header=HEADER, **kwargs):
             core,payload,channel=record(store,root,source,body=body,header=header,**kwargs)
             raw=live or source
-            with patch.object(script_source,'read_sheets',return_value={'complete':True,'sheet_id':'offline', 'table':[[raw[k] for k in ('case_id','preconditions','steps','expectations')]]}):
+            with patch_source(return_value={'complete':True,'sheet_id':'offline', 'table':[[raw[k] for k in ('case_id','preconditions','steps','expectations')]]}):
                 outcome=R.run(core,payload,root,deadline=time.monotonic()+10,stop=threading.Event())
             assert outcome['status']==expected and (not reason or outcome.get('reason_code')==reason), (label,outcome)
             summary=store.finish(payload.task_id,payload.attempt_id,outcome)
@@ -65,7 +66,7 @@ def main():
         execute('correct build',build='1.0')
         # Stale and mutated signal facts are tested through actual Case instances.
         core,payload,_=record(store,root)
-        with patch.object(script_source,'read_sheets',return_value={'complete':True,'table':[['C1',SOURCE['preconditions'],SOURCE['steps'],SOURCE['expectations']]]}):
+        with patch_source(return_value={'complete':True,'table':[['C1',SOURCE['preconditions'],SOURCE['steps'],SOURCE['expectations']]]}):
             case=R.Case(core,payload,root,deadline=0,stop=threading.Event())
         app=case.init(case.config.sample); signal=app.observe(field='text_present',text='READY'); signal.data['value']=False
         case.nexus.assert_equal(signal,True)

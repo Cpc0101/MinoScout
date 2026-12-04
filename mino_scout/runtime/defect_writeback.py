@@ -21,14 +21,20 @@ from mino_scout.runtime.records import scrub
 from mino_scout.runtime.testing_settings import TestingSettings
 
 _LOCK = threading.RLock()
+_NATIVE_REQUIRED = 'defect_agent_native_required'
 
 
-def validate_profiles(profiles):
+def validate_profiles(profiles, *, allow_legacy_meego=False):
     if not isinstance(profiles, dict) or len(profiles) > 20:
         raise ValueError('defect_profiles_invalid')
     for name, profile in profiles.items():
         if not isinstance(name, str) or not name or not isinstance(profile, dict):
             raise ValueError('defect_profile_invalid')
+        if profile.get('provider') == 'meego':
+            if allow_legacy_meego:
+                # Historical connection data is inert, not an executable profile.
+                continue
+            raise ValueError(_NATIVE_REQUIRED)
         required = {'provider', 'base_url', 'project_key', 'enabled'}
         allowed = required | {'issue_type', 'fields', 'username', 'token', 'plugin_id', 'plugin_secret',
                               'user_key', 'work_item_type', 'template_id', 'description_field', 'attachment_field', 'browse_url'}
@@ -37,15 +43,10 @@ def validate_profiles(profiles):
         parsed = urlsplit(profile['base_url'])
         if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError('defect_profile_url_invalid')
-        if profile['provider'] not in {'jira', 'meego'} or not isinstance(profile['project_key'], str) or not profile['project_key']:
+        if profile['provider'] != 'jira' or not isinstance(profile['project_key'], str) or not profile['project_key']:
             raise ValueError('defect_profile_invalid')
         if profile['provider'] == 'jira' and not all(isinstance(profile.get(k), str) and profile[k] for k in ('username', 'token', 'issue_type')):
             raise ValueError('jira_profile_incomplete')
-        if profile['provider'] == 'meego' and (not all(isinstance(profile.get(k), str) and profile[k] for k in ('plugin_id', 'plugin_secret', 'user_key', 'work_item_type'))
-                                                or type(profile.get('template_id')) is not int or profile['template_id'] < 1):
-            raise ValueError('meego_profile_incomplete')
-        if profile['provider'] == 'meego' and not isinstance(profile.get('attachment_field'), str):
-            raise ValueError('meego_attachment_field_required')
         if profile.get('browse_url'):
             link = urlsplit(profile['browse_url'])
             if link.scheme not in {'http', 'https'} or not link.hostname or link.username or link.password:
@@ -241,142 +242,7 @@ class Jira:
         self.client.close()
 
 
-def _meego_page_end(result, rows, page, requested_size):
-    pagination = result.get('pagination')
-    if pagination is None:
-        return len(rows) < requested_size
-    if not isinstance(pagination, dict) or type(pagination.get('total')) is not int or pagination['total'] < 0:
-        raise PublicationError('meego_pagination_contract_invalid')
-    size = pagination.get('page_size', requested_size)
-    number = pagination.get('page_num', page)
-    if type(size) is not int or not 1 <= size <= 1000 or type(number) is not int or number != page or len(rows) > size:
-        raise PublicationError('meego_pagination_contract_invalid')
-    if not rows and pagination['total'] > (page - 1) * size:
-        raise PublicationError('defect_search_incomplete')
-    return page * size >= pagination['total']
-
-
-class Meego:
-    def __init__(self, profile):
-        self.profile = profile
-        with httpx.Client(base_url=profile['base_url'].rstrip('/'), timeout=30, trust_env=False, follow_redirects=False) as auth:
-            result = _reply(auth, 'POST', '/open_api/authen/plugin_token', readonly=True,
-                            json={'plugin_id': profile['plugin_id'], 'plugin_secret': profile['plugin_secret'], 'type': 0})
-        token = (result.get('data') or {}).get('token')
-        if not isinstance(token, str) or not token:
-            raise PublicationError('meego_authentication_failed')
-        self.client = httpx.Client(base_url=profile['base_url'].rstrip('/'), headers={'X-PLUGIN-TOKEN': token, 'X-USER-KEY': profile['user_key']},
-                                   timeout=30, follow_redirects=False, trust_env=False)
-        self.prefix = '/open_api/' + quote(profile['project_key'], safe='') + '/work_item'
-
-    def call(self, method, path, **options):
-        write = method != 'GET' and not options.get('readonly', False)
-        result = _reply(self.client, method, path, **options)
-        if not isinstance(result, dict):
-            raise PublicationError('meego_reply_invalid', uncertain=write)
-        error = result.get('error') if isinstance(result.get('error'), dict) else {}
-        if error.get('code', result.get('err_code', result.get('code', 0))) not in {0, '0', None}:
-            raise PublicationError('meego_api_rejected')
-        return result
-
-    def find(self, value):
-        marker = '[MINO:' + value['fingerprint'] + ']'
-        matches, seen_pages = {}, set()
-        for page in range(1, 101):
-            result = self.call('POST', self.prefix + '/filter', json={'work_item_name': marker,
-                               'work_item_type_keys': [self.profile['work_item_type']], 'page_num': page, 'page_size': 50}, readonly=True)
-            rows = result.get('data')
-            if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] < 1 for row in rows):
-                raise PublicationError('meego_search_contract_invalid')
-            signature = tuple(row['id'] for row in rows)
-            if signature and signature in seen_pages:
-                raise PublicationError('defect_search_incomplete')
-            seen_pages.add(signature)
-            for row in rows:
-                if marker in str(row.get('name') or ''):
-                    matches[row['id']] = row
-            if len(matches) > 1:
-                raise PublicationError('defect_duplicate_detected')
-            if _meego_page_end(result, rows, page, 50):
-                return str(next(iter(matches))) if matches else ''
-        raise PublicationError('defect_search_incomplete')
-
-    def create(self, value):
-        fields = [{'field_key': key, 'field_value': deepcopy(item)}
-                  for key, item in self.profile.get('fields', {}).items()]
-        if self.profile.get('description_field'):
-            fields.append({'field_key': self.profile['description_field'], 'field_value': _description(value)})
-        result = self.call('POST', self.prefix + '/create', json={'work_item_type_key': self.profile['work_item_type'],
-            'name': '[MINO:' + value['fingerprint'] + '] ' + value['title'][:150], 'template_id': self.profile['template_id'], 'field_value_pairs': fields})
-        issue = result.get('data')
-        if type(issue) is not int or issue < 1:
-            raise PublicationError('meego_create_receipt_missing', uncertain=True)
-        return str(issue)
-
-    def _item(self, issue):
-        return self.prefix + '/' + quote(self.profile['work_item_type'], safe='') + '/' + quote(issue, safe='')
-
-    def has_occurrence(self, issue, marker):
-        for page in range(1, 101):
-            result = self.call('GET', self._item(issue) + '/comments', params={'page_num': page, 'page_size': 100})
-            rows = result.get('data')
-            if not isinstance(rows, list):
-                raise PublicationError('meego_comments_contract_invalid')
-            if any(marker in str(row.get('content') or '') for row in rows):
-                return True
-            if _meego_page_end(result, rows, page, 100):
-                return False
-        raise PublicationError('defect_comments_incomplete')
-
-    def append(self, issue, value):
-        if not self.has_occurrence(issue, value['occurrence']):
-            self.call('POST', self._item(issue) + '/comment/create', json={'content': _description(value)})
-
-    def has_attachment(self, issue, name):
-        field = self.profile['attachment_field']
-        if not field:
-            raise PublicationError('meego_attachment_field_required')
-        result = self.call('POST', self.prefix + '/' + quote(self.profile['work_item_type'], safe='') + '/query',
-                           json={'work_item_ids': [int(issue)], 'fields': [field]}, readonly=True)
-        rows = result.get('data')
-        if not isinstance(rows, list) or len(rows) != 1 or str(rows[0].get('id')) != issue:
-            raise PublicationError('meego_attachment_contract_invalid')
-        fields = rows[0].get('fields')
-        if not isinstance(fields, list):
-            raise PublicationError('meego_attachment_contract_invalid')
-        values = [row.get('field_value') for row in fields if row.get('field_key') == field]
-        if not values:
-            raise PublicationError('meego_attachment_field_missing')
-        def contains(value):
-            if isinstance(value, str):
-                try:
-                    value = json.loads(value)
-                except ValueError:
-                    return False
-            if isinstance(value, list):
-                return any(contains(row) for row in value)
-            if isinstance(value, dict):
-                return value.get('name', value.get('file_name', value.get('filename'))) == name
-            return False
-        return any(contains(value) for value in values)
-
-    def upload(self, issue, path):
-        with path.open('rb') as file:
-            self.call('POST', self._item(issue) + '/file/upload', data={'field_key': self.profile['attachment_field']},
-                      files={'file': (path.name, file, 'application/zip')})
-        if not self.has_attachment(issue, path.name):
-            raise PublicationError('defect_attachment_receipt_missing', uncertain=True)
-
-    def link(self, issue):
-        # Meego deployment URLs are not inferable from the API hostname.
-        base = self.profile.get('browse_url')
-        return (base.rstrip('/') + '/' + quote(issue, safe='')) if base else ''
-
-    def close(self):
-        self.client.close()
-
-
-_PROVIDERS = {'jira': Jira, 'meego': Meego}
+_PROVIDERS = {'jira': Jira}
 
 
 class DefectOutbox:
@@ -389,6 +255,7 @@ class DefectOutbox:
             db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, profile TEXT NOT NULL, draft TEXT NOT NULL, state TEXT NOT NULL, issue TEXT NOT NULL DEFAULT "", link TEXT NOT NULL DEFAULT "", reason TEXT NOT NULL DEFAULT "")')
             columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
             for name, definition in {'destination': 'TEXT NOT NULL DEFAULT ""', 'evidence': 'TEXT NOT NULL DEFAULT ""',
+                                     'provider': 'TEXT NOT NULL DEFAULT ""', 'retirement_reason': 'TEXT NOT NULL DEFAULT ""',
                                      'evidence_sha': 'TEXT NOT NULL DEFAULT ""', 'checked_at': 'REAL NOT NULL DEFAULT 0', 'next_at': 'REAL NOT NULL DEFAULT 0'}.items():
                 if name not in columns:
                     db.execute('ALTER TABLE jobs ADD COLUMN ' + name + ' ' + definition)
@@ -405,37 +272,54 @@ class DefectOutbox:
         finally:
             db.close()
 
-    def enqueue(self, profile, value, *, destination='', evidence=None):
+    def enqueue(self, profile, value, *, destination='', evidence=None, provider=''):
         key = hashlib.sha256((profile + ':' + value['occurrence']).encode()).hexdigest()
         path = Path(evidence) if evidence else None
         with self.db() as db:
-            db.execute('INSERT OR IGNORE INTO jobs(id,profile,draft,state,destination,evidence,evidence_sha) VALUES(?,?,?,"pending",?,?,?)',
+            db.execute('INSERT OR IGNORE INTO jobs(id,profile,draft,state,destination,evidence,evidence_sha,provider) VALUES(?,?,?,"pending",?,?,?,?)',
                        (key, profile, json.dumps(scrub(value), ensure_ascii=False), destination,
-                        str(path.name) if path else '', hashlib.sha256(path.read_bytes()).hexdigest() if path else ''))
+                        str(path.name) if path else '', hashlib.sha256(path.read_bytes()).hexdigest() if path else '', provider))
         return key
 
-    def list(self, task_id):
+    def list(self, task_id, *, profiles=None):
+        profiles = profiles or {}
         with self.db() as db:
             rows = db.execute("SELECT * FROM jobs WHERE json_extract(draft, '$.task_id')=? ORDER BY id", (task_id,))
-            return [{**{key: row[key] for key in ('id', 'profile', 'state', 'issue', 'link', 'reason')},
-                     'case_id': json.loads(row['draft'])['case_id'], 'attempt_id': json.loads(row['draft'])['attempt_id']}
-                    for row in rows]
+            items = []
+            for row in rows:
+                value = json.loads(row['draft'])
+                item = {key: row[key] for key in ('id', 'profile', 'state', 'issue', 'link', 'reason')}
+                profile = profiles.get(row['profile']) or {}
+                if (row['retirement_reason'] == _NATIVE_REQUIRED or row['provider'] == 'meego'
+                        or not row['provider'] and profile.get('provider') == 'meego'):
+                    item.update(state='native_required', reason=_NATIVE_REQUIRED,
+                                previous_state=row['state'], previous_reason=row['reason'])
+                items.append({**item, 'case_id': value['case_id'], 'attempt_id': value['attempt_id']})
+            return items
 
     def _update(self, key, **values):
         with self.db() as db:
             db.execute('UPDATE jobs SET ' + ','.join(name + '=?' for name in values) + ' WHERE id=?', (*values.values(), key))
 
     def flush(self, profiles, *, limit=100, stop=lambda: False, coordinate=None):
-        validate_profiles(profiles)
+        validate_profiles(profiles, allow_legacy_meego=True)
         with AssetCache(self.owner, root=self.root / '_locks').locked():
             with self.db() as db:
-                jobs = [dict(row) for row in db.execute('SELECT * FROM jobs WHERE state != "synced" AND next_at <= ? ORDER BY checked_at,id LIMIT ?', (time.time(), limit))]
+                # A separate marker keeps uncertain writes and historical receipts intact.
+                # Retirement is independent of enabled, retry deadlines and batch limits.
+                db.execute('UPDATE jobs SET retirement_reason=? WHERE provider="meego" AND retirement_reason=""',
+                           (_NATIVE_REQUIRED,))
+                for name, profile in profiles.items():
+                    if profile.get('provider') == 'meego':
+                        db.execute('UPDATE jobs SET retirement_reason=? WHERE profile=? AND provider="" AND retirement_reason=""',
+                                   (_NATIVE_REQUIRED, name))
+                jobs = [dict(row) for row in db.execute('SELECT * FROM jobs WHERE retirement_reason="" AND state != "synced" AND next_at <= ? ORDER BY checked_at,id LIMIT ?', (time.time(), limit))]
             for job in jobs:
                 if stop():
                     break
                 self._update(job['id'], checked_at=time.time())
                 profile = profiles.get(job['profile'])
-                if not profile or not profile['enabled']:
+                if not profile or profile.get('provider') not in _PROVIDERS or not profile.get('enabled'):
                     continue
                 if job['destination'] != _destination(profile):
                     self._update(job['id'], reason='defect_profile_destination_changed')
@@ -553,7 +437,8 @@ def enqueue_attempt(store, owner, task_id, attempt_id):
     if meta.get('testing_owner_user_id') and meta['testing_owner_user_id'] != owner:
         return
     profiles = TestingSettings(owner).get()['defect_profiles']
-    enabled = {name: profile for name, profile in profiles.items() if profile['enabled']}
+    enabled = {name: profile for name, profile in profiles.items()
+               if profile.get('provider') in _PROVIDERS and profile.get('enabled')}
     if not enabled:
         return
     value = draft(store, task_id, attempt_id)
@@ -561,15 +446,16 @@ def enqueue_attempt(store, owner, task_id, attempt_id):
         outbox = DefectOutbox(owner)
         evidence = evidence_bundle(store, outbox, value)
         for name, profile in enabled.items():
-            outbox.enqueue(name, value, destination=_destination(profile), evidence=evidence)
+            outbox.enqueue(name, value, destination=_destination(profile), evidence=evidence, provider=profile['provider'])
 
 
 def sync(store, owner, task_id, *, coordinate=None):
     for row in store.manifest(task_id)['attempts']:
         enqueue_attempt(store, owner, task_id, row['attempt_id'])
     outbox = DefectOutbox(owner)
-    outbox.flush(TestingSettings(owner).get()['defect_profiles'], coordinate=coordinate)
-    return {'task_id': task_id, 'items': outbox.list(task_id), 'location': 'scout_library'}
+    profiles = TestingSettings(owner).get()['defect_profiles']
+    outbox.flush(profiles, coordinate=coordinate)
+    return {'task_id': task_id, 'items': outbox.list(task_id, profiles=profiles), 'location': 'scout_library'}
 
 
 def recover_outbox(store, owner):

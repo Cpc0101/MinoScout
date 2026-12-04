@@ -9,6 +9,7 @@ import threading
 import time
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 from hardening_fixture import SOURCE, PREFIX, prepare, record
 from mino_scout.runtime import script_exec, script_source
 from mino_scout.runtime.records import RecordStore
@@ -25,7 +26,7 @@ def main():
         body = PREFIX + ''.join(f"    with case.nexus.check('Read readiness {i}', source_ref='E{i}'):\n        case.nexus.assert_equal(app.observe(field='text_present', text='READY'), True)\n" for i in range(1, 61))
         store = RecordStore(Path(tmp) / 'records')
         core, payload, _ = record(store, root, source, body=body)
-        with patch.object(script_source, 'read_sheets', return_value={'complete': True, 'table': [[source[k] for k in ('case_id', 'preconditions', 'steps', 'expectations')]]}):
+        with patch_source(return_value={'complete': True, 'table': [[source[k] for k in ('case_id', 'preconditions', 'steps', 'expectations')]]}):
             result = script_exec.run(core, payload, root, deadline=time.monotonic() + 15, stop=threading.Event())
         assert result['status'] == 'pass', result
         summary = store.finish(payload.task_id, payload.attempt_id, result)

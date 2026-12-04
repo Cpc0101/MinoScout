@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hardening_fixture import patch_source
 
 from mino_scout.platform.web import auth, playwright_hub, script
 from mino_scout.runtime.script_exec import ActionResult, App, ScriptAbort
@@ -179,7 +180,7 @@ def check():
         core, payload, _ = record(store, root)
         payload.platform = payload.execution_contract['target']['platform'] = 'web'
         payload.web_capabilities = ['network_observation', 'browser_errors', 'clipboard', 'keyboard_focus']
-        with patch.object(script_source, 'read_sheets', return_value={'complete':True,
+        with patch_source(return_value={'complete':True,
                 'table':[[SOURCE[k] for k in ('case_id','preconditions','steps','expectations')]]}):
             case = R.Case(core, payload, root, deadline=0, stop=threading.Event())
         case.rows = case._assertions
