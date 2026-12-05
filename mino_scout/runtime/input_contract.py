@@ -66,7 +66,8 @@ def runtime_input_capabilities() -> list[dict[str, Any]]:
     })
     rows.append({'id': 'case.execution', 'executor': 'core', 'platform_scope': 'all', 'platforms': [],
                  'contract_version': 1, 'features': ['frozen_source', 'fixed_commit', 'static_admission',
-                     'observation_bound_assertion', 'atomic_expectations', 'reviewed_knowledge']})
+                     'observation_bound_assertion', 'atomic_expectations', 'reviewed_knowledge',
+                     'defer_capacity_v1', 'admission_store_v1', 'dynamic_account_requeue_v1']})
     rows.append({"id": "case.flow", "executor": "core", "platform_scope": "all", "platforms": [],
                  "contract_version": 1, "features": ["phase_budgets", "readonly_reconcile",
                      "shared_require", "debug.wait", "record.wait", "record.network",

@@ -122,6 +122,8 @@ def admission_check(root, script_path, *, files=None):
             if key not in seen:
                 seen.add(key)
                 findings.append(finding)
+    from mino_scout.runtime.dynamic_account_proof import audited_source
     return {'checker': 'scout_static.v1', 'scope_hash': digest, 'file_hashes': hashes,
+            'requeue_audited_source': audited_source(selected),
             'requirement': requirement,
             'passed': not any(h['severity'] != 'info' for h in findings), 'findings': findings[:100]}

@@ -433,6 +433,8 @@ def enqueue_attempt(store, owner, task_id, attempt_id):
     summary = store.status(task_id, attempt_id)
     if summary['owner_user_id'] != owner:
         raise PermissionError('record_owner_mismatch')
+    if summary.get('dynamic_account_proof'):
+        return  # A runtime allocation miss is not a test defect.
     meta = store.metadata(task_id, attempt_id)
     if meta.get('testing_owner_user_id') and meta['testing_owner_user_id'] != owner:
         return

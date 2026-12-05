@@ -177,7 +177,7 @@ class ScriptRecords:
             if len(matches) != 1:
                 raise FileNotFoundError("record_not_found")
             attempt_id = matches[0]["attempt_id"]
-        row = self.store.status(task_id, identifier(attempt_id))
+        row = self.store.status(task_id, identifier(attempt_id), expected_store_id=self._store_id(params))
         if row["owner_user_id"] != self.owner or (session_id and session_id != row["session_id"]):
             raise PermissionError("record_owner_mismatch")
         return task_id, attempt_id
@@ -185,6 +185,16 @@ class ScriptRecords:
     @manager_scope
     def read(self, capability, params):
         self._owner(params.get("owner_user_id"))
+        store_id = self._store_id(params)
+        if capability == "record.admission_scope":
+            scope = {key: identifier(params.get(key)) for key in ("task_id", "session_id", "attempt_id")}
+            return {**scope, "owner_user_id": self.owner,
+                    P.SCRIPT_STORE_KEY: self.store.admission_store_id(scope["task_id"])}
+        if capability == "record.cancel" and params.get(P.SCRIPT_ADMISSION_KEY) is True:
+            with self.lock:
+                if self.store.preaccept_cancel(identifier(params.get("task_id")), identifier(params.get("attempt_id")),
+                                               identifier(params.get("session_id")), self.owner, expected_store_id=store_id):
+                    return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", params)
         if capability in {"testing.settings", "testing.configure"}:
             from mino_scout.runtime.testing_settings import TestingSettings
             settings = TestingSettings(self.owner)
@@ -198,7 +208,14 @@ class ScriptRecords:
             if any(row["owner_user_id"] != self.owner for row in result["attempts"]):
                 raise PermissionError("record_owner_mismatch")
             return result
-        task_id, attempt_id = self._resolve(params)
+        try:
+            task_id, attempt_id = self._resolve(params)
+        except FileNotFoundError:
+            if capability != "record.status" or not store_id:
+                raise
+            for key in ("task_id", "session_id", "attempt_id"):
+                identifier(params.get(key))
+            return P.script_admission_receipt("not_accepted", "record_not_found", params)
         if capability == "defect.status":
             from mino_scout.runtime.defect_writeback import DefectOutbox
             from mino_scout.runtime.testing_settings import TestingSettings
@@ -250,26 +267,34 @@ class ScriptRecords:
             return self.store.wait(task_id, attempt_id, after_version=params.get("after_version", 0),
                                    timeout_sec=params.get("wait_timeout_sec", 20))
         if capability == "record.status":
-            return self.store.status(task_id, attempt_id)
+            return self.store.status(task_id, attempt_id, expected_store_id=store_id)
         if capability == "record.resource_status":
-            return self.resource_status(task_id, attempt_id)
+            return self.resource_status(task_id, attempt_id, expected_store_id=store_id)
         if capability == "record.network":
             from mino_scout.runtime.network_records import query
             return query(self.store, task_id, attempt_id, **{key: params[key] for key in
                 ("after_seq", "limit", "method", "url_contains", "status_code", "phase") if key in params})
         if capability == "record.events":
             return self.store.events(task_id, attempt_id, after_seq=params.get("after_seq", 0), limit=params.get("limit", 100),
-                                     max_bytes=params.get("max_bytes", 524288), types=params.get("types"))
+                                     max_bytes=params.get("max_bytes", 524288), types=params.get("types"), expected_store_id=store_id)
         if capability == "record.artifact":
-            return self.store.read_artifact(task_id, attempt_id, params.get("artifact_id"), offset=params.get("offset", 0), length=params.get("length", 262144))
+            return self.store.read_artifact(task_id, attempt_id, params.get("artifact_id"), offset=params.get("offset", 0),
+                                            length=params.get("length", 262144), expected_store_id=store_id)
         if capability == "record.cancel":
-            result = self.store.cancel(task_id, attempt_id)
+            result = self.store.cancel(task_id, attempt_id, expected_store_id=store_id)
             with self.lock:
                 job = self.jobs.get(attempt_id)
                 if job and job["task_id"] == task_id:
                     job["stop"].set()
             return result
         raise ValueError("record_operation_unknown")
+
+    @staticmethod
+    def _store_id(fields):
+        value = fields.get(P.SCRIPT_STORE_KEY)
+        if P.SCRIPT_STORE_KEY in fields and not P.valid_record_store_id(value):
+            raise ValueError("record_store_identity_invalid")
+        return value or ""
 
     def prepare_debug(self, params):
         from mino_scout.runtime.workspaces import authoring_workspace, source_snapshot
@@ -285,13 +310,13 @@ class ScriptRecords:
         _, hashes, digest = source_snapshot(root)
         return {"debug_api_version": 1, "workspace": str(root), "workspace_hash": digest, "file_count": len(hashes), "node_id": self.core.node_id}
 
-    def resource_status(self, task_id, attempt_id):
+    def resource_status(self, task_id, attempt_id, *, expected_store_id=""):
         """Fresh stop proof for an explicit Web isolation review, never a verdict rewrite."""
         from mino_scout.runtime.process_retirement import foreign_runtime_processes, process_started_at
         from mino_scout.service import run_lock_held
         with self.lock:
-            summary = self.store.status(task_id, attempt_id)
-            meta = self.store.metadata(task_id, attempt_id)
+            summary = self.store.status(task_id, attempt_id, expected_store_id=expected_store_id)
+            meta = self.store.metadata(task_id, attempt_id, expected_store_id=expected_store_id)
             generation = self.core.binding_guard.process_generation
             original_generation = str(meta.get("scout_process_generation") or "")
             active = self.jobs.get(attempt_id, {}).get("task_id") == task_id
@@ -394,20 +419,26 @@ class ScriptRecords:
         if not 1 <= timeout <= 86400:
             raise ValueError("execution_timeout_invalid")
         immutable = {"script": asdict(payload), "device_hint": dict(req.device_hint or {})}
+        store_id = self._store_id(immutable["device_hint"])
         digest = hashlib.sha256(json.dumps(immutable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         metadata = {**asdict(payload), "node_id": self.core.node_id,
                     "environment": dict(req.device_hint or {}), "execution_started": "no",
                     "scout_process_generation": self.core.binding_guard.process_generation,
                     **({"run_purpose": "authoring"} if payload.execution_kind == "debug" else {})}
+        if store_id:
+            metadata[P.SCRIPT_STORE_KEY] = store_id
         with self.lock:
             if self.closed:
                 raise ValueError("record_unavailable")
-            existing = self.store.existing(payload.task_id, payload.attempt_id, digest)
+            existing = self.store.existing(payload.task_id, payload.attempt_id, digest, expected_store_id=store_id)
             if existing is not None:
                 return existing
+            if (payload.platform == "web" and payload.execution_kind == "case"
+                    and (req.device_hint or {}).get(P.SCRIPT_ADMISSION_KEY) is True):
+                return self._submit_deferred_web(req, payload, timeout, metadata, digest, store_id)
             if payload.execution_kind == "debug":
                 self.prepare_debug({"workspace": payload.workspace, "app_key": (req.device_hint or {}).get("app_key"), "platform": payload.platform, "env_profile": (req.device_hint or {}).get("env", "")})
-            summary, created = self.store.create(payload.task_id, payload.attempt_id, metadata, digest)
+            summary, created = self.store.create(payload.task_id, payload.attempt_id, metadata, digest, expected_store_id=store_id)
             if not created:
                 return summary
             active_owner = self.jobs.get(payload.attempt_id, {}).get("task_id") or self._admitting.get(payload.attempt_id)
@@ -428,11 +459,43 @@ class ScriptRecords:
                 if self._admitting.get(payload.attempt_id) == payload.task_id:
                     self._admitting.pop(payload.attempt_id, None)
 
-    def _launch_admitted(self, req, payload, timeout, summary):
+    def _submit_deferred_web(self, req, payload, timeout, metadata, digest, store_id):
+        # Caller holds the manager lock across the nonblocking claim and durable admission.
+        task_id, attempt_id = payload.task_id, payload.attempt_id
+        if self.store.preaccept_cancelled(task_id, attempt_id, payload.session_id, self.owner, expected_store_id=store_id):
+            return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", metadata)
+        if attempt_id in self.jobs or attempt_id in self._admitting:
+            raise ValueError("attempt_identity_conflict")
+        if getattr(self.core, "_update_busy", False):
+            return P.script_admission_receipt("deferred", "scout_updating", metadata)
+        pool = self.core._web_v5
+        state = pool.claim_external_state(attempt_id, run_id=payload.run_id, kind="script")
+        if state == "busy":
+            return P.script_admission_receipt("deferred", "scout_web_capacity", metadata)
+        if state != "created":
+            raise ValueError("lane_quarantined" if state == "quarantined" else "attempt_identity_conflict")
+        try:
+            index = pool.lane_index(attempt_id)
+            if index is None:
+                raise ValueError("lane_index_unavailable")
+            summary, created = self.store.create(task_id, attempt_id, metadata, digest, expected_store_id=store_id)
+            if created:
+                return self._launch_admitted(req, payload, timeout, summary, lane=(attempt_id, index, state))
+            pool.release_external(attempt_id)
+            return summary
+        except Exception:
+            # Never free an owned lane once a child may have started.
+            if attempt_id not in self.jobs:
+                pool.release_external(attempt_id)
+            raise
+
+    def _launch_admitted(self, req, payload, timeout, summary, *, lane=None):
         lane_key = ""
         lane_index = None
         claim_state = ""
-        if payload.platform == "web":
+        if lane is not None:
+            lane_key, lane_index, claim_state = lane
+        elif payload.platform == "web":
             lane_key = payload.attempt_id or payload.session_id
             claim_state, lane_index, refused = self._claim_web_lane(payload, timeout)
             if refused is not None:

@@ -281,6 +281,43 @@ class ScriptRun:
 
 SCRIPT_RUN_CAPABILITY = "script.run"
 SCRIPT_SUBMIT_CAPABILITY = "script.submit"
+SCRIPT_ADMISSION_KEY = "defer_capacity_v1"
+SCRIPT_STORE_FEATURE = "admission_store_v1"
+SCRIPT_DYNAMIC_ACCOUNT_FEATURE = "dynamic_account_requeue_v1"
+SCRIPT_STORE_KEY = "record_store_id"
+SCRIPT_ADMISSION_CONTRACT = "script.admission.v1"
+_SCRIPT_ADMISSION_REASONS = {
+    "deferred": {"scout_web_capacity", "scout_updating"},
+    "cancelled_before_accept": {"task_cancelled"},
+    "not_accepted": {"record_not_found"},
+}
+_SCRIPT_ADMISSION_SCOPE = ("task_id", "session_id", "attempt_id", "owner_user_id")
+
+
+def script_admission_receipt(decision: str, reason: str, scope: dict[str, Any]) -> dict[str, Any]:
+    if reason not in _SCRIPT_ADMISSION_REASONS.get(decision, ()):
+        raise ValueError("script_admission_decision_invalid")
+    return {"contract": SCRIPT_ADMISSION_CONTRACT, "decision": decision, "reason_code": reason,
+            "execution_started": "no", **{key: scope[key] for key in _SCRIPT_ADMISSION_SCOPE},
+            **({SCRIPT_STORE_KEY: scope[SCRIPT_STORE_KEY]} if valid_record_store_id(scope.get(SCRIPT_STORE_KEY)) else {})}
+
+
+def script_admission_matches(data: Any, decision: str, scope: dict[str, Any]) -> bool:
+    return (isinstance(data, dict)
+            and data.get("contract") == SCRIPT_ADMISSION_CONTRACT
+            and data.get("decision") == decision
+            and data.get("execution_started") == "no"
+            and "summary_version" not in data
+            and isinstance(data.get("reason_code"), str)
+            and data["reason_code"] in _SCRIPT_ADMISSION_REASONS.get(decision, ())
+            and all(isinstance(scope.get(key), str) and scope[key] and data.get(key) == scope[key]
+                    for key in _SCRIPT_ADMISSION_SCOPE))
+
+
+def valid_record_store_id(value: Any) -> bool:
+    return (isinstance(value, str) and len(value) == 32
+            and all(char in "0123456789abcdef" for char in value))
+
 WEB_CAPABILITIES = (
     "auth_snapshot",
     "uri_direct",
@@ -821,9 +858,15 @@ def _encode(value: Any) -> Any:
                 continue
             if f.name in ("device_id", "platform", "node_id", "node_token") and not raw and not (isinstance(value, Register) and f.name == "platform"):
                 continue
+            if f.name in ("execution_contract_version", "binding_id", "binding_revision", "input_contract_version",
+                          "operation_ref", "scout_process_generation", "node_connection_generation",
+                          "capability_revision", "execution_binding_version", "platform_contract_version",
+                          "tool_tasks_version", "record_api_version", "executor_snapshot_version",
+                          "runtime_environment", "plugin_warning") and not raw:
+                continue
             if f.name == "host" and not raw:
                 continue
-            if f.name == "plugins" and raw is None:
+            if f.name in ("plugins", "plugins_ready") and raw is None:
                 continue
             if f.name in ("runtime_capabilities", "capabilities", "readiness", "executors") and raw is None:
                 continue

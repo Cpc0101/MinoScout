@@ -544,12 +544,12 @@ sequenceDiagram
 本地调试时可用 `tests/fixtures/protocol/` 校验协议实现，两仓若有样例应保持一致；这些文件不纳入 Git。
 
 ```
-fixtures_sha256 = 0be21298b045a908bb1a829cdb12413035724416327ff26eea33812a2ffebfa5
+fixtures_sha256 = 6d7c854c3078ff5e2f8463e4cf12c84cbe29704bc43e32adb7ff45315afedeba
 ```
 
 有本地样例时，两仓各自确认：① `protocol.py` 能 round-trip 全部 fixture；② fixture 目录哈希与上面记录一致。
 
-哈希算法：按 JSON 文件名字典序拼接每份 `文件名 UTF-8 + 换行 + 原始文件字节`，再取 SHA-256。
+哈希算法：按 JSON 文件名字典序拼接每份 `文件名 UTF-8 + 原始文件字节（无额外分隔符）`，再取 SHA-256。
 
 
 ## 9. 桌面通道补充契约
@@ -1163,6 +1163,15 @@ REGISTER / HEARTBEAT 增加 `record_api_version`（缺省 0；支持此节的节
 
 `script.submit` 是短请求：Scout 持久接单后返回 RESULT PASS，data 为执行摘要，state=accepted、status=queued。**这只确认接单，不代表测试通过。** 脚本预算取 execution_timeout_sec，独立于本次通信 timeout_sec。旧 script.run 仍支持同步调用。
 
+正式 Web 执行可选协商 `case.execution.features=["…","defer_capacity_v1"]`。Nexus 在新 attempt 的 `device_hint.defer_capacity_v1=true` 固定该合同；未协商、旧 attempt、调试或同步脚本的行为不变。Scout 对本机槽位忙或更新中的**未接单、未开跑**返回非版本化 RESULT PASS data：`contract=script.admission.v1`、`decision=deferred`、`execution_started=no`、`reason_code=scout_web_capacity|scout_updating`，并回原 task_id/session_id/attempt_id/owner_user_id；不创建执行记录，不封存业务结果。Nexus 保持原调度与资源代次，按退避先查询原 `record.status`，仅在确认无原记录时重投原 attempt，Agent 不重提。
+
+此合同的 `record.cancel` 带 `params.defer_capacity_v1=true` 和完整身份。原记录不存在时，Scout 先事务持久化取消栅栏，才返回无 summary_version 的同合同回执 `decision=cancelled_before_accept`、`execution_started=no`、`reason_code=task_cancelled`。迟到提交不能越过栅栏，重启保留；若已存在记录，使用普通取消和原记录摘要。丢 ACK、离线或缺失/不匹配回执都不证明未执行。关账只接受同身份的持久取消回执或原终态。
+
+新节点另声明 `case.execution.features` 包含 `admission_store_v1`。Nexus 在首次下发前调用 `record.admission_scope`，传 task/session/attempt/owner，核验原样身份和任务 SQLite 内持久生成的 `record_store_id`，先与原派发事务绑定，再派发。这个身份在同一库重启后保持；更换任务库会改变身份。新合同在 submit 的 device_hint、status/cancel 及证据查询的 params 中携带身份，摘要和准入回执也回带。只有同库、同身份的 `decision=not_accepted`（`reason_code=record_not_found`）授权同 attempt 重投；裸错误不授权。库缺失、身份变更或节点降级，不发新提交、不结算，等原库重连或人工复核。历史已派发 attempt 不补绑替换库。 对新绑定，Nexus 还须在每次提交前独立持久化提交栅栏；仅该请求返回同身份的 `deferred` 才能重开提交许可。已派发未确认且查询同库无原记录，保持结果未知，不重投、不用另一份旧库的取消栅栏关账；低于已知摘要版本或缺失已接单记录视为回滚待核实。
+
+Nexus 对此合同单独计未接单等待（默认 300 秒、不得超过显式批次截止）；超期未接单须从原库取得持久取消栅栏。Scout 接单后才启用冻结的相对脚本执行预算，并按既有 worker/阶段预算执行；Nexus 回调期限由原接单时间和精确 case 预算约束。显式批次截止仍由 Nexus 总体策略执行。
+
+
 摘要字段：task_id、run_id、session_id、attempt_id、case_id、owner_user_id、node_id、sn、platform、revision、script_path、state、status、summary、reason_code、failure_stage、elapsed_ms、execution_started、started_at、finished_at、summary_version、last_event_seq、sealed、detail_availability、assertions，可带 source_coverage/source_hash。state 为 accepted/running/completed/interrupted/cancel_requested；status 保留 queued/running/pass/fail/blocked/declined/skipped/cancelled。
 
 assertions 的规范计数为 total/pass/fail/unknown；接收端兼容旧 assertions/passed/failed/inconclusive，不能过滤掉规范计数。摘要可带 test_report（version=1）：run_purpose=authoring|verification|regression|preparation|unclassified、按原文预期聚合的 counts(total/pass/fail/unknown/not_run)、有界 items(source_ref/title/status/expected/actual/checker/event_seq/artifact_id/reason_code/attribution)、items_truncated、总归因与 reason_code、可选 context(task_id/session_id/attempt_id/case_id/node_id/revision/script_path/source_hash)、auxiliary_assertions(total/pass/fail/unknown)、failure(source_ref/title/actual/event_seq)、model_usage(calls/llm_calls/vlm_calls/elapsed_ms/total_tokens/usage_complete)。缺 token 用量为 null；断言数量不等于预期或用例数量。suspected_product 只表示业务差异待归因。索引最多 100 项，Scout 当前最多展开 50 项；完整事件仍在执行节点。没有该字段的历史记录保留原有读取，不凭已加载的一页推断完整结论。
@@ -1615,3 +1624,8 @@ Scout `case.flow` 的 additive features 新增 `investigation_progress`、`autom
 - `coverage.business_progress` 以当前原始准入正式 target/input 回执为真源：formal_case_verdicts 包括有 reason、原准入且 Scout sealed 的 BLOCKED；assertions_judged_cases 只计完整断言判定。all_targets_decided 不等于 testing_closed，更不等于 all_verified。源写回计数要求当前精确 receipt_set_hash 的 verified 读回；旧回读不确认新补测。
 - Agent task supervision 另报 last_formal_verdict_at/verdict_stagnant_seconds/verdict_stalled。五分钟有工具活动无新正式结论提示诊断；没有权威业务进度上报为未知，不伪造0。它不取消、派单、释放或自动唤醒。客户端 hooks 在工具边界提示；schema/心跳/资料/调试输出不重置业务结论时钟。
 - `final=false` 可报告真实 FAIL/BLOCKED/部分范围及缺口。final=true 要所需目标完整断言判定及原交付门禁，不要求全 PASS；外部写回/回读独立。不把调试取证强行升为正式回执。业务缺口只等受影响用例，独立用例按原策略继续；未知写仍优先对账。
+
+
+### 动态账号安全重排队（`dynamic_account_requeue_v1`）
+
+Scout 在 `case.execution` 上声明该能力时必须同时支持 `admission_store_v1`。Nexus 的可排队账号拒绝可含 `reason_detail.dynamic_account_retry_candidate=true`；这本身不授予重跑权限。对应的原 Scout 封存摘要可含 `dynamic_account_proof={contract,code,external_write}`；`contract` 为 `dynamic_account_requeue_v1`，`code` 是原拒绝码，`external_write` 为 `none` 或 `unconfirmed`。只有现有范围与记录库校验通过、原 worker 停止且（Web）浏览器关闭、两侧缺号证据一致且无外部写证据为 `none` 时，Nexus 才可按原执行单元重排队。停止进程本身不证明业务写入结果，未知写入不重放。

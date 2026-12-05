@@ -96,9 +96,11 @@ class RecordStore:
         folders.update({p.name: p for p in self.root.iterdir()})
         return sorted(folders.values(), key=lambda p: unquote(p.name))
 
-    def _db(self, task_id: str, *, create: bool = False):
+    def _db(self, task_id: str, *, create: bool = False, expected_store_id: str = ""):
         folder = self._folder(task_id)
         path = folder / "records.sqlite3"
+        if expected_store_id and not path.is_file():
+            raise ValueError("record_store_changed")
         if not create and not path.is_file():
             raise FileNotFoundError("record_missing")
         if path.is_symlink():
@@ -109,6 +111,12 @@ class RecordStore:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA busy_timeout=10000")
+        if expected_store_id:
+            table = db.execute("SELECT 1 FROM sqlite_master WHERE name='record_store_identity' AND type='table'").fetchone()
+            row = db.execute("SELECT store_id FROM record_store_identity WHERE singleton=1").fetchone() if table else None
+            if row is None or row["store_id"] != expected_store_id:
+                db.close()
+                raise ValueError("record_store_changed")
         if create:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS attempts (
@@ -131,13 +139,25 @@ class RecordStore:
                 CREATE TABLE IF NOT EXISTS outbox (
                     attempt_id TEXT PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS preaccept_cancels (
+                    attempt_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, owner_user_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS record_store_identity (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL
+                );
             ''')
         return db
 
-    def existing(self, task_id: str, attempt_id: str, payload_hash: str):
+    def admission_store_id(self, task_id: str) -> str:
+        with self._db(task_id, create=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO record_store_identity VALUES(1,?)", (uuid.uuid4().hex,))
+            return db.execute("SELECT store_id FROM record_store_identity WHERE singleton=1").fetchone()[0]
+
+    def existing(self, task_id: str, attempt_id: str, payload_hash: str, *, expected_store_id: str = ""):
         """Return a durable receipt before revalidating mutable external inputs."""
         try:
-            with self._db(task_id) as db:
+            with self._db(task_id, expected_store_id=expected_store_id) as db:
                 row = self._row(db, attempt_id)
                 if row["payload_hash"] != payload_hash:
                     raise ValueError("attempt_parameters_conflict")
@@ -145,20 +165,50 @@ class RecordStore:
         except FileNotFoundError:
             return None
 
-    def create(self, task_id: str, attempt_id: str, metadata: dict, payload_hash: str) -> tuple[dict, bool]:
+    def create(self, task_id: str, attempt_id: str, metadata: dict, payload_hash: str, *, expected_store_id: str = "") -> tuple[dict, bool]:
         identifier(attempt_id)
-        with self._db(task_id, create=True) as db:
+        with self._db(task_id, create=True, expected_store_id=expected_store_id) as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
             if old:
                 if old["payload_hash"] != payload_hash:
                     raise ValueError("attempt_parameters_conflict")
                 return self._summary(db, task_id, old), False
+            if db.execute("SELECT 1 FROM preaccept_cancels WHERE attempt_id=?", (attempt_id,)).fetchone():
+                raise ValueError("attempt_cancelled_before_accept")
             db.execute("INSERT INTO attempts(attempt_id,payload_hash,metadata,state,created_at) VALUES(?,?,?,'accepted',?)",
                        (attempt_id, payload_hash, _json(metadata), time.time()))
             self._append(db, attempt_id, "run/accepted", {"task_id": task_id, "attempt_id": attempt_id})
             summary = self._publish(db, task_id, attempt_id)
             return summary, True
+
+    def preaccept_cancel(self, task_id: str, attempt_id: str, session_id: str, owner: str, *, expected_store_id: str = "") -> bool:
+        identifier(attempt_id)
+        identifier(session_id)
+        with self._db(task_id, create=True, expected_store_id=expected_store_id) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone():
+                return False
+            db.execute("INSERT OR IGNORE INTO preaccept_cancels VALUES(?,?,?)", (attempt_id, session_id, owner))
+            return self._preaccept_cancelled(db, attempt_id, session_id, owner)
+
+    def preaccept_cancelled(self, task_id: str, attempt_id: str, session_id: str, owner: str, *, expected_store_id: str = "") -> bool:
+        try:
+            with self._db(task_id, expected_store_id=expected_store_id) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preaccept_cancels'").fetchone():
+                    return False
+                return self._preaccept_cancelled(db, attempt_id, session_id, owner)
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _preaccept_cancelled(db, attempt_id: str, session_id: str, owner: str) -> bool:
+        row = db.execute("SELECT session_id,owner_user_id FROM preaccept_cancels WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if row is None:
+            return False
+        if tuple(row) != (session_id, owner):
+            raise ValueError("attempt_parameters_conflict")
+        return True
 
     def _row(self, db, attempt_id):
         row = db.execute("SELECT * FROM attempts WHERE attempt_id=?", (identifier(attempt_id),)).fetchone()
@@ -225,7 +275,8 @@ class RecordStore:
                 "run_purpose": meta.get("run_purpose", "unclassified"),
                 **{k: meta[k] for k in ("execution_kind", "workspace", "execution_workspace", "source_workspace", "output_workspace", "debug_state", "debug_last_command", "workspace_hash", "debug_origin", "debug_origin_matched", "first_unknown_write") if k in meta},
                 "execution_started": meta.get("execution_started", "unknown" if meta.get("execution_kind") == "debug" else "no"),
-                **{key: meta[key] for key in ("execution_stopped", "browser_closed", "scout_process_generation") if key in meta},
+                **{key: meta[key] for key in ("execution_stopped", "browser_closed", "scout_process_generation", "dynamic_account_proof") if key in meta},
+                **({"record_store_id": meta["record_store_id"]} if meta.get("record_store_id") else {}),
                 **({"otp_wait": meta["otp_wait"]} if "otp_wait" in meta else {}),
                 "data_outputs": meta.get("data_outputs", {}), "data_missing": meta.get("data_missing", []),
                 "tested_build": meta.get("tested_build", ""),
@@ -245,8 +296,8 @@ class RecordStore:
                    (attempt_id, summary["summary_version"], _json(summary)))
         return summary
 
-    def status(self, task_id, attempt_id):
-        with self._db(task_id) as db:
+    def status(self, task_id, attempt_id, *, expected_store_id=""):
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             db.execute("BEGIN")
             return self._summary(db, task_id, self._row(db, attempt_id))
 
@@ -286,8 +337,8 @@ class RecordStore:
             # Reads close their SQLite snapshot before waiting for the next commit.
             time.sleep(min(0.1, max(0, end - time.monotonic())))
 
-    def metadata(self, task_id, attempt_id):
-        with self._db(task_id) as db:
+    def metadata(self, task_id, attempt_id, *, expected_store_id=""):
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             return json.loads(self._row(db, attempt_id)["metadata"])
 
     def update_metadata(self, task_id, attempt_id, changes):
@@ -374,6 +425,13 @@ class RecordStore:
             from mino_scout.runtime.business_report import build_report
             events = [(seq, kind, json.loads(data)) for seq, kind, data in db.execute(
                 "SELECT seq,type,data FROM events WHERE attempt_id=? ORDER BY seq", (attempt_id,))]
+            from mino_scout.runtime.dynamic_account_proof import certify
+            proof = certify(metadata, outcome, events, last_seq=row["seq"])
+            if proof is not None:
+                metadata["dynamic_account_proof"] = proof
+                if proof["external_write"] != "none":
+                    outcome["resource_isolated"] = True
+                    metadata["execution_started"] = "unknown"
             metadata["test_report"] = scrub(build_report(metadata, outcome, events))
             db.execute("UPDATE attempts SET metadata=? WHERE attempt_id=?", (_json(metadata), attempt_id))
             self._append(db, attempt_id, "run/finished", outcome)
@@ -382,8 +440,8 @@ class RecordStore:
                         time.time(), int(bool(outcome.get("resource_isolated"))), attempt_id))
             return self._publish(db, task_id, attempt_id)
 
-    def cancel(self, task_id, attempt_id):
-        with self._db(task_id) as db:
+    def cancel(self, task_id, attempt_id, *, expected_store_id=""):
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             db.execute("BEGIN IMMEDIATE")
             row = self._row(db, attempt_id)
             if row["state"] not in TERMINAL and not row["cancel_requested"]:
@@ -392,7 +450,7 @@ class RecordStore:
                 return self._publish(db, task_id, attempt_id)
             return self._summary(db, task_id, row)
 
-    def events(self, task_id, attempt_id, *, after_seq=0, limit=100, max_bytes=512_000, types=None):
+    def events(self, task_id, attempt_id, *, after_seq=0, limit=100, max_bytes=512_000, types=None, expected_store_id=""):
         limit = max(1, min(int(limit), 2000))
         max_bytes = max(4096, min(int(max_bytes), 1_000_000))
         after_seq = max(0, int(after_seq))
@@ -402,7 +460,7 @@ class RecordStore:
                     or any(not isinstance(item, str) or not item or len(item) > 100 for item in types)):
                 raise ValueError("record_event_types_invalid")
             event_types = tuple(dict.fromkeys(types))
-        with self._db(task_id) as db:
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             row = self._row(db, attempt_id)
             clause, type_args = "attempt_id=? AND seq>?", []
             if event_types:
@@ -466,10 +524,10 @@ class RecordStore:
             db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?,?)", (artifact_id, attempt_id, mime, len(data), digest, filename))
         return {"artifact_id": artifact_id, "mime": mime, "mime_type": mime, "size": len(data), "sha256": digest}
 
-    def read_artifact(self, task_id, attempt_id, artifact_id, *, offset=0, length=262144):
+    def read_artifact(self, task_id, attempt_id, artifact_id, *, offset=0, length=262144, expected_store_id=""):
         identifier(artifact_id)
         offset, length = max(0, int(offset)), max(1, min(int(length), 524288))
-        with self._db(task_id) as db:
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             self._row(db, attempt_id)
             row = db.execute("SELECT * FROM artifacts WHERE artifact_id=? AND attempt_id=?", (artifact_id, attempt_id)).fetchone()
             if row is None:
@@ -540,7 +598,9 @@ class RecordStore:
                         active.add(key)
                     elif row["type"] == "tool/result":
                         active.discard(key)
-                debug = self.metadata(task_id, attempt_id).get("execution_kind") == "debug"
+                meta = self.metadata(task_id, attempt_id)
+                debug = meta.get("execution_kind") == "debug"
+                uncertain_scope = bool(meta.get("record_store_id"))
                 if debug:
                     from mino_scout.runtime import debug_commands
                     command = debug_commands.current(self, task_id, attempt_id)
@@ -548,8 +608,9 @@ class RecordStore:
                         debug_commands.finish(self, task_id, attempt_id, command["request_id"], {"status": "interrupted", "reason_code": "scout_restarted"})
                     self.update_metadata(task_id, attempt_id, {"debug_state": "interrupted"})
                 self.finish(task_id, attempt_id, {"status": "interrupted", "reason_code": "scout_restarted",
-                    "summary": "Scout 已重启，未自动重放；最后动作需核验", "resource_isolated": debug or bool(active),
-                    **({"execution_started": "unknown", "execution_stopped": False} if debug else {})})
+                    "summary": "Scout 已重启，未自动重放；最后动作需核验",
+                    "resource_isolated": debug or uncertain_scope or bool(active),
+                    **({"execution_started": "unknown", "execution_stopped": False} if debug or uncertain_scope else {})})
 
 
 class Recorder:
