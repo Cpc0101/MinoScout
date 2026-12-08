@@ -57,12 +57,3 @@ Uninstall (user install):
   rm ~/Library/LaunchAgents/com.mino.scout.plist
   rm -rf ~/.mino/scout
 
-macOS closed-lid execution (including battery power): startup automatically
-requests first-use authorization unless explicitly disabled. Cancellation is
-not retried during the same process. Manual controls:
-  mino-scout configure closed-lid on|off|status
-The on command requests native administrator authorization for a fixed-purpose
-launchd helper. While Scout holds a live lease, the helper uses system-wide
-SleepDisabled and restores its original value after all leases expire.
-Keep the machine ventilated; this consumes battery and affects manual sleep.
-See docs/DEVICE_SETUP.md for lease recovery and hardware acceptance checks.
