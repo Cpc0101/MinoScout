@@ -1,4 +1,4 @@
-"""本机 Scout 日志路径与 tail（launchd 重定向的 scout.log）。"""
+"""本机 Scout 日志路径与 tail（service-run 有界 stdout/stderr）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,8 +11,8 @@ def log_paths() -> dict[str, str]:
     prefix = config_dir()
     logs = prefix / "logs"
     return {
-        "stdout": str(logs / "scout.log"),
-        "stderr": str(logs / "scout.err.log"),
+        "stdout": str(logs / "scout.stdout.log"),
+        "stderr": str(logs / "scout.stderr.log"),
         "dir": str(logs),
     }
 

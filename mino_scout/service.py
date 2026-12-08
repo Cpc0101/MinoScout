@@ -286,15 +286,16 @@ def launch_agent_path() -> Path:
 def _launch_agent_payload() -> dict[str, Any]:
     prefix = config_dir()
     binary, arguments = _service_argv()
+    arguments = [*arguments[:-1], "service-run"]
     return {
         "Label": _LAUNCH_AGENT_LABEL,
         "ProgramArguments": [str(binary), *arguments],
         "WorkingDirectory": str(prefix),
         "EnvironmentVariables": _service_environment(),
         "RunAtLoad": True,
-        "KeepAlive": {"Crashed": True},
-        "StandardOutPath": str(prefix / "logs" / "scout.log"),
-        "StandardErrorPath": str(prefix / "logs" / "scout.err.log"),
+        "KeepAlive": {"SuccessfulExit": False},
+        "StandardOutPath": str(prefix / "logs" / "scout.stdout.log"),
+        "StandardErrorPath": str(prefix / "logs" / "scout.stderr.log"),
     }
 
 

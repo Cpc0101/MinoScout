@@ -76,9 +76,14 @@ logger = logging.getLogger("MinoScout")
 logger.setLevel(logging.DEBUG)
 logger.propagate = False  # 避免 uvicorn/root 再打印一遍
 if not logger.handlers:
-    _handler = logging.StreamHandler()
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.addFilter(lambda record: record.levelno < logging.WARNING)
     _handler.setFormatter(LogFormatter())
     logger.addHandler(_handler)
+    _errors = logging.StreamHandler(sys.stderr)
+    _errors.setLevel(logging.WARNING)
+    _errors.setFormatter(LogFormatter())
+    logger.addHandler(_errors)
 
 # 压低第三方库的重试/代理告警
 for _noisy in ("urllib3", "httpx", "websockets", "filelock", "asyncio"):

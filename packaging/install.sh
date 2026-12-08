@@ -328,7 +328,7 @@ write_launchd() {
   <key>ProgramArguments</key>
   <array>
     <string>${BIN}</string>
-    <string>run</string>
+    <string>service-run</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${PREFIX}</string>
@@ -351,13 +351,13 @@ write_launchd() {
   <true/>
   <key>KeepAlive</key>
   <dict>
-    <key>Crashed</key>
-    <true/>
+    <key>SuccessfulExit</key>
+    <false/>
   </dict>
   <key>StandardOutPath</key>
-  <string>${LOG_DIR}/scout.log</string>
+  <string>${LOG_DIR}/scout.stdout.log</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/scout.err.log</string>
+  <string>${LOG_DIR}/scout.stderr.log</string>
 </dict>
 </plist>
 EOF

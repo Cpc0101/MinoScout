@@ -345,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = list(argv) if argv is not None else sys.argv[1:]
     # Parse zero-argument commands before any lifecycle dispatch or environment gate.
-    if raw and raw[0] in {'identity', 'status', 'stop', 'heavy-deps', 'run', 'start', 'probe', 'worker-check'}:
+    if raw and raw[0] in {'identity', 'status', 'stop', 'heavy-deps', 'run', 'start', 'probe', 'worker-check', 'service-run'}:
         parser = argparse.ArgumentParser(prog=f"mino-scout {raw[0]}")
         try:
             parser.parse_args(raw[1:])
@@ -364,6 +364,11 @@ def main(argv: list[str] | None = None) -> int:
         return _legacy_argparse_entry(raw)
 
     sub = raw[0]
+    if sub == "service-run":
+        from mino_scout.runtime.service_logs import supervise
+        from mino_scout.config import config_dir
+        from mino_scout.tools.keep_alive.process_control import run_argv
+        return supervise(run_argv(), config_dir() / "logs", capture_parent=True)
     if sub == "records":
         return cmd_records(raw[1:])
     if sub == "mobile-network-sdk":
