@@ -74,7 +74,6 @@ class PowerGuard:
         self._win_active = False
         self._unavailable_reason = ""
         self._noop = noop
-        self._lid_sleep = None
 
     # ---------------- 对外 ----------------
 
@@ -135,7 +134,6 @@ class PowerGuard:
                 "platform": platform.system().lower(),
                 "unavailable_reason": self._unavailable_reason,
                 "child_alive": self._inhibition_alive(),
-                "closed_lid": dict(self._lid_sleep.state) if self._lid_sleep else {"active": False, "reason": "disabled"},
             }
 
     # ---------------- 存活 ----------------
@@ -194,8 +192,6 @@ class PowerGuard:
             SLog.w(TAG, f"睡眠抑制失败（任务照常跑，但机器可能睡）: {self._unavailable_reason}")
 
     def _disengage(self) -> None:
-        if self._lid_sleep is not None:
-            self._lid_sleep.stop()
         if self._noop:
             self._proc = None
             self._win_active = False
@@ -228,11 +224,7 @@ class PowerGuard:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self._unavailable_reason = ""
-        SLog.i(TAG, f"已启动空闲防休眠（caffeinate -dims，pid={self._proc.pid}；合盖运行由独立授权功能控制）")
-        from mino_scout.tools.keep_alive.lid_sleep import LidSleepLease
-        if self._lid_sleep is None:
-            self._lid_sleep = LidSleepLease()
-        self._lid_sleep.start()
+        SLog.i(TAG, f"已启动空闲防休眠（caffeinate -dims，pid={self._proc.pid}）")
 
     def _engage_windows(self, *, refresh: bool = False) -> None:
         rc = ctypes.windll.kernel32.SetThreadExecutionState(  # type: ignore[attr-defined]
