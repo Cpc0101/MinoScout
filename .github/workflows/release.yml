@@ -1,230 +1,83 @@
-name: Release Scout
-
-# Candidate dispatch builds artifacts only; tags publish after every native build passes.
+name: Verify fixed native candidate
 on:
-  push:
-    branches: ['main']
-    tags:
-      - "v*"
   workflow_dispatch:
-    inputs:
-      rollback_evidence_json:
-        description: '已实测的新旧 build、全部发布平台的更新/回退/配置保留及证据 URL（JSON 数组）'
-        required: false
-        default: '[]'
-        type: string
-
 permissions:
-  contents: write
-
-env:
-  PYTHONUTF8: "1"
-  PYTHONIOENCODING: utf-8
-
+  contents: read
+  actions: read
 jobs:
-  meta:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
-      tag: ${{ steps.meta.outputs.tag }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
+  integrity:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: d23fdd8a3ad84cd7ccb2ef3154fb9ed8e80bc612
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
-      - id: meta
-        shell: bash
-        run: |
-          PKG="$(unset SCOUT_VERSION; python scripts/pack_release.py --print-version)"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#v}"
-            PRE=false
-            if [[ "$PKG" != "$VERSION" ]]; then
-              echo "::error::pyproject.toml version ${PKG} does not match tag ${VERSION}"
-              exit 1
-            fi
-          else
-            VERSION="$PKG"
-            TAG="dev-${GITHUB_SHA:0:7}"
-            PRE=true
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
-          echo "Scout ${VERSION}  tag ${TAG}  prerelease=${PRE}"
-
-  build:
-    needs: [meta]
-    name: Pack (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # 在各自平台原生冻结：macOS Apple Silicon + Windows x64 + Linux x64。
-        # Linux 用 ubuntu-22.04（glibc 2.35），比 ubuntu-latest 兼容更多发行版。
-        os: [macos-latest, windows-latest, ubuntu-22.04]
-
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Validate Windows installer syntax
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $tokens = $null
-          $parseErrors = $null
-          $installer = (Resolve-Path "packaging/install.ps1").Path
-          [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors) | Out-Null
-          if ($parseErrors.Count -gt 0) {
-            $parseErrors | ForEach-Object { Write-Host $_.ToString() }
-            exit 1
-          }
-      - name: Install pack tools
-        run: |
-          python -m pip install -U pip
-          python -m pip install pyinstaller
-          python -m pip install .
-      - name: Check environment boundary isolation
-        run: python -B scripts/check_environment_boundaries.py
-      - name: Check actual worker submission and startup
-        run: python -B scripts/check_worker_start.py
-      - name: Check lifecycle CLI argument safety
-        run: python -B scripts/check_cli_dispatch.py
-      - name: Check execution lifecycle contracts
-        run: python -B scripts/check_case_lifecycle.py
-      - name: Check native worker stop and lane recovery
-        run: python -B scripts/check_worker_stop.py --callback
-      - name: Check Web authentication contracts
-        run: python -B scripts/check_web_auth_contracts.py
-      - name: Web observation contracts
-        run: python -B scripts/check_web_observation_contracts.py
-      - name: Check phase progress, wait and network export contracts
-        run: python -B scripts/check_flow_progress.py
-      - name: Include PC Desktop SDK
-        if: runner.os == 'macOS' || runner.os == 'Windows'
-        run: python -m pip install ".[desktop]"
-      - name: Validate PC SDK native library
-        if: runner.os != 'Linux'
-        run: python -c "import cua_driver; from importlib.metadata import version; assert version('cua-driver') == '0.34.1'; print('PC SDK native library loaded')"
-      - name: Verify private credential files
-        env:
-          MINO_SCOUT_DEV_HOME: ${{ runner.temp }}/scout-credential-check
-        shell: bash
-        run: |
-          python - <<'PYCODE'
-          import os
-          import stat
-          import uuid
-          from mino_scout.plugins.file_secrets import root
-          from mino_scout.plugins.secret_store import delete_secret, get_secret, put_secret
-          account = 'ci-private-' + uuid.uuid4().hex
-          value = uuid.uuid4().hex
-          try:
-              assert get_secret(account) == ''
-              put_secret(account, value)
-              assert get_secret(account) == value
-              files = [path for path in root().iterdir() if path.suffix == '.json']
-              assert len(files) == 1
-              if os.name != 'nt':
-                  assert stat.S_IMODE(root().stat().st_mode) == 0o700
-                  assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
-              delete_secret(account)
-              assert get_secret(account) == ''
-              delete_secret(account)
-          finally:
-              delete_secret(account)
-          print('private credential missing/write/read/delete passed')
-          PYCODE
-      - name: Freeze, probe, pack zips
-        env:
-          SCOUT_VERSION: ${{ needs.meta.outputs.version }}
-          MINO_SCOUT_SKIP_BROWSER: "1"
-        run: python scripts/pack_release.py --out dist --binary
-      - name: Verify installed Windows Scout has no visible console
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          python - <<'PYCODE'
-          import ctypes, json, os, pathlib, subprocess, time, uuid, zipfile
-          temp = pathlib.Path(os.environ['RUNNER_TEMP'])/'scout-native-check'
-          temp.mkdir()
-          item = json.loads(pathlib.Path('dist/item-win32-x64.json').read_text())
-          with zipfile.ZipFile(pathlib.Path('dist')/item['filename']) as archive:
-              archive.extractall(temp/'package')
-          installer = next((temp/'package').glob('*/install.ps1'))
-          home = temp/'home'
-          home.mkdir()
-          (home/'config.json').write_text(json.dumps({'nexus_url':'https://scout.invalid','token':uuid.uuid4().hex,'token_nexus_url':'https://scout.invalid'}))
-          env = dict(os.environ, MINO_SCOUT_HOME=str(home))
-          exe = home/'bin/mino-scout.exe'
-          try:
-              subprocess.run(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(installer)],env=env,check=True)
-              deadline = time.monotonic()+60
-              while not (home/'scout.pid').exists() and time.monotonic()<deadline:
-                  time.sleep(.5)
-              pid = int((home/'scout.pid').read_text().strip())
-              import psutil
-              time.sleep(2)
-              assert pathlib.Path(psutil.Process(pid).exe()).resolve() == exe.resolve()
-              kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-              user = ctypes.WinDLL('user32', use_last_error=True)
-              kernel.GetConsoleWindow.restype = ctypes.c_void_p
-              user.IsWindowVisible.argtypes = [ctypes.c_void_p]
-              kernel.FreeConsole()
-              if kernel.AttachConsole(pid):
-                  window = kernel.GetConsoleWindow()
-                  assert not (window and user.IsWindowVisible(window)), 'Scout console is visible'
-                  kernel.FreeConsole()
-              else:
-                  assert ctypes.get_last_error() == 6, 'Unable to inspect Scout console'
-              print('Installed Scout running with no visible console; Nexus connection not exercised')
-          finally:
-              if exe.exists():
-                  subprocess.run([str(exe),'stop'],env=env,check=True)
-          PYCODE
-      - uses: actions/upload-artifact@v5
-        if: success()
-        with:
-          name: scout-${{ matrix.os }}
-          path: dist/*
-          if-no-files-found: error
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [meta, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+          python-version: '3.12'
       - uses: actions/download-artifact@v6
         with:
-          path: dist
-          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: 48008117838
           pattern: scout-*
-      - name: Write manifest.json
-        if: hashFiles('dist/item-*.json') != ''
-        env:
-          SCOUT_VERSION: ${{ needs.meta.outputs.version }}
-          SCOUT_RELEASE_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ needs.meta.outputs.tag }}
-          SCOUT_ROLLBACK_EVIDENCE_JSON: ${{ inputs.rollback_evidence_json || '[]' }}
-        run: python scripts/write_manifest.py --dist dist --out dist/manifest.json
-      - name: Attach packages to the Release
-        uses: softprops/action-gh-release@v3
+          merge-multiple: true
+          path: dist
+      - name: Verify every package and embedded source identity
+        run: |
+          python - <<'PYCODE'
+          import hashlib,json,zipfile
+          from pathlib import Path
+          root=Path('dist')
+          source=Path('.')
+          sha='d23fdd8a3ad84cd7ccb2ef3154fb9ed8e80bc612'
+          items=list(root.glob('item-*.json'))
+          assert len(items)==3,len(items)
+          platforms=set(); verified=[]
+          for path in items:
+              item=json.loads(path.read_text())
+              platforms.add((item['os'],item['arch']))
+              assert item['source_commit']==sha and item['dirty'] is False and item['validated'] is True,item
+              assert item['payload']=='binary'
+              assert item['build_id']=='0.1.195-'+sha[:12]
+              for row in [item,*item['layers'].values()]:
+                  archive=root/row['filename']
+                  assert archive.parent==root and archive.stat().st_size==row['bytes']
+                  digest=hashlib.sha256()
+                  with archive.open('rb') as stream:
+                      for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+                  assert digest.hexdigest()==row['sha256'],archive
+                  with zipfile.ZipFile(archive) as z:
+                      assert z.testzip() is None,archive
+                      assert not any('lid_sleep' in name for name in z.namelist()),archive
+                      if row is item or row is item['layers']['app']:
+                          members=z.namelist()
+                          build=[name for name in members if name.endswith('/app/mino_scout/BUILD.json')]
+                          assert len(build)==1,(archive,build)
+                          identity=json.loads(z.read(build[0]))
+                          assert identity=={'build_id':item['build_id'],'source_commit':sha,'dirty':False},identity
+                          compared=0
+                          for name in members:
+                              if '/app/mino_scout/' in name and name.endswith('.py'):
+                                  rel='mino_scout/'+name.split('/app/mino_scout/',1)[1]
+                                  assert z.read(name)==(source/rel).read_bytes(),(archive,rel)
+                                  compared+=1
+                          assert compared>100,compared
+                          for installer in ['install.sh','install.ps1']:
+                              member=[name for name in members if name.endswith('/'+installer)]
+                              assert len(member)==1
+                              assert z.read(member[0])==(source/'packaging'/installer).read_bytes()
+                  verified.append({'platform':[item['os'],item['arch']],'filename':archive.name,'sha256':digest.hexdigest(),'bytes':archive.stat().st_size})
+          assert platforms=={('darwin','arm64'),('win32','x64'),('linux','x64')},platforms
+          assert len(verified)==12
+          Path('native-integrity.json').write_text(json.dumps(verified,indent=2)+'\n')
+          print('PASS: all 12 native ZIP SHA256/size/CRC; three platforms; clean validated BUILD identity; packaged Python and installers match final main',sha)
+          PYCODE
+      - name: Validate publishable manifest without publishing
+        run: python scripts/write_manifest.py --dist dist --version 0.1.195 --prefix https://github.com/Cpc0101/MinoScout/releases/download/dev-d23fdd8 --out candidate-manifest.json
+      - uses: actions/upload-artifact@v5
         with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: Mino Scout ${{ needs.meta.outputs.version }}
-          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
-          fail_on_unmatched_files: false
-          files: |
-            dist/*.zip
-            dist/manifest.json
-            packaging/bootstrap.sh
-            packaging/bootstrap.ps1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: candidate-native-integrity
+          path: |
+            native-integrity.json
+            candidate-manifest.json
+            dist/item-*.json
+          if-no-files-found: error
