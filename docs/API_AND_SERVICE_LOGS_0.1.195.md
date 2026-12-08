@@ -14,7 +14,7 @@ Baseline: Scout `v0.1.195`, commit `45a4787`. The initial worktree HEAD was exac
 ## Changes
 
 * DEBUG/INFO go exclusively to stdout; WARNING/ERROR/CRITICAL exclusively to stderr, retaining the existing sanitizer and formatter.
-* A `service-run` supervisor captures raw stdout and stderr bytes separately, including prints, tracebacks and native writes. It forwards SIGTERM/SIGINT and preserves child failure status; a graceful stop exits successfully.
+* The supervisor dispatch occurs before core/dependency initialization, so child import/startup tracebacks are captured too. A `service-run` supervisor captures raw stdout and stderr bytes separately, including prints, tracebacks and native writes. It forwards SIGTERM/SIGINT and preserves child failure status; a graceful stop exits successfully.
 * launchd generation in both Python and installer now starts the supervisor. `KeepAlive.SuccessfulExit=false` restarts failed children propagated through the supervisor, but not a successful stop.
 * New managed names are `scout.stdout.log` and `scout.stderr.log`. Each retains one active file plus three backups, each at most 8 MiB: **64 MiB total managed retention**. Fixed-size chunks and partial-write handling also cover huge newline-free output and arbitrary bytes. Parent launchd descriptors are redirected into the capture pipes to avoid holding unlinked rotated log inodes open. Logging storage failure terminates the child and reports through system logging rather than silently continuing without logs.
 * Public log-path/tail reporting uses the new names. Legacy `scout.log` / `scout.err.log` are deliberately neither read, migrated nor deleted. The 64 MiB policy does not retroactively include or clean those historical files.

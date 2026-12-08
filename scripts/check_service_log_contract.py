@@ -104,6 +104,8 @@ def main():
         assert b'error-marker' not in result.stdout and b'warning-marker' not in result.stdout
         assert b'error-marker' in result.stderr and b'warning-marker' in result.stderr
         assert b'result-marker' not in result.stderr and b'perf-marker' not in result.stderr
+        assert supervise([sys.executable, '-c', 'import nonexistent_scout_fixture_dependency'], base / 'import-error') == 1
+        assert b'ModuleNotFoundError' in (base / 'import-error/scout.stderr.log').read_bytes()
         # Native output, a long line, invalid UTF-8 and exit status survive capture.
         assert supervise([sys.executable, '-c',
             'import os; os.write(1,b"native\\xff"*20000); os.write(2,b"ERROR-tail\\n"); raise SystemExit(7)'], base / 'logs') == 7
