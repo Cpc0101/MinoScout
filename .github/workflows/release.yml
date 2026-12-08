@@ -32,6 +32,8 @@ jobs:
           items=list(root.glob('item-*.json'))
           assert len(items)==3,len(items)
           platforms=set(); verified=[]
+          def same_source(actual, expected, os_name):
+              return actual == expected or (os_name == 'win32' and actual.replace(b'\r\n', b'\n') == expected.replace(b'\r\n', b'\n'))
           for path in items:
               item=json.loads(path.read_text())
               platforms.add((item['os'],item['arch']))
@@ -58,14 +60,14 @@ jobs:
                           for name in members:
                               if '/app/mino_scout/' in name and name.endswith('.py'):
                                   rel='mino_scout/'+name.split('/app/mino_scout/',1)[1]
-                                  assert z.read(name)==(source/rel).read_bytes(),(archive,rel)
+                                  assert same_source(z.read(name),(source/rel).read_bytes(),item['os']),(archive,rel)
                                   compared+=1
                           assert compared>100,compared
                           for installer in ['install.sh','install.ps1']:
                               member=[name for name in members if name.endswith('/'+installer)]
                               assert len(member)==1
-                              assert z.read(member[0])==(source/'packaging'/installer).read_bytes()
-                  verified.append({'platform':[item['os'],item['arch']],'filename':archive.name,'sha256':digest.hexdigest(),'bytes':archive.stat().st_size})
+                              assert same_source(z.read(member[0]),(source/'packaging'/installer).read_bytes(),item['os'])
+                  verified.append({'platform':[item['os'],item['arch']],'filename':archive.name,'sha256':digest.hexdigest(),'bytes':archive.stat().st_size,'source_comparison':'exact except Windows Git CRLF normalization'})
           assert platforms=={('darwin','arm64'),('win32','x64'),('linux','x64')},platforms
           assert len(verified)==12
           Path('native-integrity.json').write_text(json.dumps(verified,indent=2)+'\n')
