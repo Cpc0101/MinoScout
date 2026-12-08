@@ -114,8 +114,20 @@ def run():
             first_path = Path(done['output_workspace']).parent / 'first' / 'same-name.txt'
             assert first_path.read_text() == 'first'
             assert (first_path.parent / 'sdk-output.txt').read_text() == 'first'
-            submit(identity, 'block', 'import time\ntime.sleep(60)', timeout=1)
-            current = _wait(lambda: read(identity, 'first'), lambda x: x['active_command'] is not None)
+            submit(identity, 'cooperative-timeout', 'while True:\n    pass', timeout=1)
+            cooperative = _wait(lambda: read(identity, 'cooperative-timeout'),
+                                lambda x: x['command']['state'] == 'completed')
+            assert cooperative['command']['result']['reason_code'] == 'script_timeout', cooperative
+            assert not cooperative['sealed'] and cooperative['session_state'] == 'ready', cooperative
+            submit(identity, 'block', "import time\n(case.output_dir / 'hard-timeout-entered').write_text('ready')\ntime.sleep(60)")
+            current = _wait(lambda: read(identity, 'first'),
+                            lambda x: x['active_command'] is not None
+                            and Path(x['output_workspace'], 'hard-timeout-entered').is_file())
+            # Expire the persisted monitor deadline only after the child reaches its blocking call.
+            with store._db('clocks') as db:
+                changed = db.execute("UPDATE debug_commands SET started_at=? WHERE attempt_id=? AND request_id=? AND state='running'",
+                                     (time.time() - 10, 'clocks', 'block'))
+                assert changed.rowcount == 1
             assert current['command']['request_id'] == 'first'
             assert current['active_command']['request_id'] == 'block'
             sealed = _wait(lambda: read(identity, 'block'), lambda x: x['sealed'])

@@ -416,8 +416,8 @@ def check(dist_dir: Path) -> int:
     worker = subprocess.run([str(exe), "worker-check"], capture_output=True, text=True,
         encoding="utf-8", errors="replace", env=env, timeout=180, cwd=str(dist_dir), stdin=subprocess.DEVNULL)
     print("--- frozen worker submit check ---")
-    print(worker.stdout[-4000:])
-    print(worker.stderr[-4000:])
+    print(worker.stdout if worker.returncode else worker.stdout[-4000:])
+    print(worker.stderr if worker.returncode else worker.stderr[-4000:])
     if worker.returncode != 0 or 'PASS: real ScriptRecords.submit' not in worker.stdout:
         print(f"自检失败：frozen worker submit rc={worker.returncode}")
         return 1
