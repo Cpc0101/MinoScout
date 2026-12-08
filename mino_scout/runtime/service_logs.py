@@ -50,7 +50,8 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
     previous = {}
     failures = []
     try:
-        sinks = [BoundedStream(directory / name) for name in ('scout.stdout.log', 'scout.stderr.log')]
+        for name in ('scout.stdout.log', 'scout.stderr.log'):
+            sinks.append(BoundedStream(directory / name))
         pipes = [os.pipe(), os.pipe()] if capture_parent else None
         try:
             child = subprocess.Popen(argv, stdout=pipes[0][1] if pipes else subprocess.PIPE,
@@ -64,6 +65,14 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
                 streams = [os.fdopen(read, 'rb') for read, _ in pipes]
             else:
                 streams = [child.stdout, child.stderr]
+        except BaseException:
+            if pipes:
+                for read, _ in pipes:
+                    os.close(read)
+            if child is not None:
+                child.terminate()
+                child.wait()
+            raise
         finally:
             if pipes:
                 for _, write in pipes:
@@ -75,20 +84,31 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
                     sink.write(data)
             except Exception as exc:
                 failures.append(exc)
-                # Storage failure must be visible to launchd, not silently dropped.
-                if capture_parent:
-                    import syslog
-                    syslog.syslog(syslog.LOG_ERR, 'MinoScout log persistence failed: ' + str(exc))
-                else:
-                    traceback.print_exception(exc, file=sys.__stderr__)
-                child.terminate()
+                # Disk failure reports via system logging, outside the failed sink.
+                try:
+                    if capture_parent:
+                        import syslog
+                        syslog.syslog(syslog.LOG_ERR, 'MinoScout log persistence failed: ' + str(exc))
+                    else:
+                        traceback.print_exception(exc, file=sys.__stderr__)
+                finally:
+                    try:
+                        child.terminate()
+                    except ProcessLookupError:
+                        pass
             finally:
                 stream.close()
 
         threads = [threading.Thread(target=drain, args=pair) for pair in
                    zip(streams, sinks)]
+        def forward(signum, frame):
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
         for sig in (signal.SIGTERM, signal.SIGINT):
-            previous[sig] = signal.signal(sig, lambda signum, frame: child.send_signal(signum))
+            previous[sig] = signal.signal(sig, forward)
         for thread in threads:
             thread.start()
         code = child.wait()
