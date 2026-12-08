@@ -138,8 +138,11 @@ def _confirm_build(data, running):
     if (running.get("build_id") != expected or running.get("dirty") is not False
             or (commit and running.get("source_commit") != commit)):
         return False
+    retention = dict(data.get("retention") or {})
+    if retention.get("owner") == "mino-scout.fixed-update.v1":
+        retention.update(closed=True, ended_at=time.time())
     write(data, state="rolled_back" if rollback else "succeeded",
-          running_build_id=expected, running_version_verified=True)
+          running_build_id=expected, running_version_verified=True, retention=retention)
     return True
 
 
@@ -267,12 +270,14 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
                 raise RuntimeError("只能回退到已成功更新所保留的兼容旧版本")
             if previous != source.get("build_id") or not (op_path(rollback_of) / "previous-bin").is_dir():
                 raise RuntimeError("当前版本或保留旧层与回退来源不匹配")
+        from mino_scout.tools.update.retention import prune_locked
+        prune_locked(config_dir(), current_build=previous)
         directory = op_path(opid)
         directory.mkdir(mode=0o700)
         data = {"operation_id": opid, "params": params, "build_id": build_id,
             "previous_build_id": previous, "previous_source_commit": loaded_build().get("source_commit"),
             "manifest_url": url, "state": "installing",
-            "created_at": time.time(), "parent_pid": parent_pid,
+            "created_at": time.time(), "retention": {"owner": "mino-scout.fixed-update.v1"}, "parent_pid": parent_pid,
             "parent_created": psutil.Process(parent_pid).create_time() if parent_pid else 0}
         write(data)
         try:
@@ -290,7 +295,8 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
                 kwargs["start_new_session"] = True
             subprocess.Popen(args, **kwargs)
         except Exception as exc:
-            write(data, state="failed", reason="独立助手启动失败：" + type(exc).__name__)
+            write(data, state="failed", reason="独立助手启动失败：" + type(exc).__name__,
+                  retention={"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": time.time()})
             raise
         return receipt(data)
 

@@ -96,6 +96,37 @@ function Get-LayerTarget($layer) {
 # 先拷到 .new 再改名，把"目标已删、新的还没到位"的窗口压到一次改名。
 $script:Replacements = @()
 $script:BackupRoot = Join-Path $Prefix ("update-backups\" + [guid]::NewGuid().ToString())
+
+# Serialize standalone installers and their retention decisions for this prefix.
+$backupParent = Join-Path $Prefix 'update-backups'
+New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
+if ((Get-Item -LiteralPath $backupParent).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked backup root refused.' }
+$backupLockPath = Join-Path $backupParent 'install.lock'
+if ((Test-Path -LiteralPath $backupLockPath) -and ((Get-Item -LiteralPath $backupLockPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Linked backup lock refused.' }
+$script:BackupLock = [IO.File]::Open($backupLockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+function Complete-Backups {
+  if (-not (Test-Path -LiteralPath $script:BackupRoot)) { return }
+  # Only full script completion certifies a successful installer transaction.
+  @{owner='mino-scout.install-ps1.v1'; state='completed'; ended_at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:BackupRoot 'retention.json') -Encoding UTF8
+  $eligible = @()
+  foreach ($dir in Get-ChildItem -LiteralPath $backupParent -Directory -Force) {
+    if ($dir.Name -notmatch '^[0-9a-fA-F-]{36}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+    $marker = Join-Path $dir.FullName 'retention.json'
+    if (-not (Test-Path -LiteralPath $marker)) { continue }
+    # Never traverse a link, junction, unknown entry or incomplete backup.
+    $entries = @(Get-ChildItem -LiteralPath $dir.FullName -Force)
+    if ($entries | Where-Object { $_.Name -notmatch '^(retention\.json|[0-9]+)$' -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) { continue }
+    if (Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { continue }
+    try { $record = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+    if ($record.owner -ne 'mino-scout.install-ps1.v1' -or $record.state -ne 'completed' -or $record.ended_at -isnot [long]) { continue }
+    $eligible += @{path=$dir.FullName; ended=$record.ended_at}
+  }
+  # Keep current transaction even under a clock correction, plus three predecessors.
+  $eligible | Where-Object { $_.path -ne $script:BackupRoot } | Sort-Object -Property ended -Descending |
+    Select-Object -Skip 3 | ForEach-Object { Remove-Item -LiteralPath $_.path -Recurse -Force }
+}
+
 function Replace-Path($src, $dst) {
   $fresh = "$dst.new-" + [guid]::NewGuid().ToString()
   $saved = Join-Path $script:BackupRoot ([string]$script:Replacements.Count)
@@ -307,3 +338,6 @@ if (Test-Path -LiteralPath $installed) {
 Write-Host "Config file (existing identity and credentials preserved): $(Join-Path $Prefix 'config.json')"
 Write-Host "Binary: $Bin"
 Write-Host "Control: $Bin status | $Bin stop"
+
+try { Complete-Backups } catch { Write-Warning "Backup retention deferred: $($_.Exception.Message)" }
+$script:BackupLock.Dispose()
