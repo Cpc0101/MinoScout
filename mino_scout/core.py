@@ -1529,7 +1529,8 @@ def _probe_executor(ex_id: str, ex: Executor) -> tuple[bool, list[str], str]:
     """连通性探测 + provides 上报。
 
     每个 executor 自己声明 `provides` 与 `probe()`；没声明的按"可用但不报能力"处理
-    并记 warn —— 静默上报空能力会让 Nexus 的菜单莫名变空。
+    并记 warn。显式空 provides 合法：API 的脚本能力通过 runtime_capabilities 上报，
+    不代表它支持 EXECUTE 动作。
 
     **先 probe 再读 provides**：provides 可以是随探测结果收窄的属性（例如 iOS 通道
     WDA 没起来时只报不依赖 WDA 的装包能力），先读常量会把收窄结果盖掉。
@@ -1541,7 +1542,7 @@ def _probe_executor(ex_id: str, ex: Executor) -> tuple[bool, list[str], str]:
         ok, reason = True, ""
         SLog.w(TAG, f"executor {ex_id} 没有 probe()，默认按可用上报")
     provides = list(getattr(ex, "provides", []) or [])
-    if not provides:
+    if not hasattr(ex, "provides"):
         SLog.w(TAG, f"executor {ex_id} 没有声明 provides，Nexus 侧菜单会缺这一块")
     return bool(ok), provides, reason
 

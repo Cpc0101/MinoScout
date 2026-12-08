@@ -16,7 +16,6 @@ import json
 import signal
 import sys
 
-from mino_scout.core import SCOUT_VERSION, ScoutCore
 from mino_scout.tools.keep_alive.log import SLog
 from mino_scout.service import (
     clear_pid,
@@ -30,6 +29,7 @@ TAG = "CLI"
 
 
 def build_core() -> ScoutCore:
+    from mino_scout.core import ScoutCore
     """按本机实际情况装配 executor。"""
     from mino_scout.executors.api_executor import ApiExecutor
     executors: dict = {"api": ApiExecutor()}
@@ -55,6 +55,7 @@ def build_core() -> ScoutCore:
 
 
 def cmd_probe(core: ScoutCore) -> int:
+    from mino_scout.core import SCOUT_VERSION
     execs, devices = core.manifest()
     out = {
         "scout_id": core.scout_id,
@@ -323,6 +324,17 @@ def cmd_records(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     import multiprocessing
     multiprocessing.freeze_support()
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    if raw and raw[0] == "service-run":
+        parser = argparse.ArgumentParser(prog="mino-scout service-run")
+        try:
+            parser.parse_args(raw[1:])
+        except SystemExit as exc:
+            return int(exc.code)
+        from mino_scout.runtime.service_logs import supervise
+        from mino_scout.config import config_dir
+        from mino_scout.tools.keep_alive.process_control import run_argv
+        return supervise(run_argv(), config_dir() / "logs", capture_parent=True)
     from mino_scout.config import configure_proxy_bypass
     from mino_scout.runtime.startup import configure_tls_environment
 
@@ -334,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = list(argv) if argv is not None else sys.argv[1:]
     # Parse zero-argument commands before any lifecycle dispatch or environment gate.
-    if raw and raw[0] in {'identity', 'status', 'stop', 'heavy-deps', 'run', 'start', 'probe', 'worker-check'}:
+    if raw and raw[0] in {'identity', 'status', 'stop', 'heavy-deps', 'run', 'start', 'probe', 'worker-check', 'service-run'}:
         parser = argparse.ArgumentParser(prog=f"mino-scout {raw[0]}")
         try:
             parser.parse_args(raw[1:])
