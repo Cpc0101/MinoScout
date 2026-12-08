@@ -237,6 +237,8 @@ _LINKS: dict[str, dict[str, Any]] = {}
 _TUNNEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 # udid -> (下次可重试的 monotonic 时刻, 上次退避秒数)
 _TUNNEL_FAILURES: dict[str, tuple[float, float]] = {}
+_TUNNEL_LOCK = threading.Lock()
+_TUNNEL_INFLIGHT: set[str] = set()
 _TUNNEL_TTL_SEC = 60.0
 # 单台 `device info details` 实测 5–20s（隧道未建立时更久）。串行探测三台就能
 # 吃掉 30s+，所以这里做有界并发 + 短超时 + 失败退避，绝不让探测无限拖长。
@@ -360,6 +362,19 @@ def _enrich_tunnel(link: dict[str, Any], deadline: float | None = None) -> dict[
     udid = str(link.get("udid") or "").strip()
     if not udid:
         return link
+    # Single-flight is per device, including overlapping heartbeat/describe calls.
+    with _TUNNEL_LOCK:
+        if udid in _TUNNEL_INFLIGHT:
+            return link
+        _TUNNEL_INFLIGHT.add(udid)
+    try:
+        return _enrich_tunnel_once(link, udid, deadline)
+    finally:
+        with _TUNNEL_LOCK:
+            _TUNNEL_INFLIGHT.discard(udid)
+
+
+def _enrich_tunnel_once(link: dict[str, Any], udid: str, deadline: float | None) -> dict[str, Any]:
     cached = _TUNNEL_CACHE.get(udid)
     now = time.monotonic()
     if cached and now - cached[0] < _TUNNEL_TTL_SEC:
@@ -371,7 +386,9 @@ def _enrich_tunnel(link: dict[str, Any], deadline: float | None = None) -> dict[
         return link
     if deadline is None:
         deadline = now + _DETAIL_TIMEOUT_SEC
-    timeout = min(_DETAIL_TIMEOUT_SEC, max(0.5, deadline - now))
+    if now >= deadline:
+        return link
+    timeout = min(_DETAIL_TIMEOUT_SEC, deadline - now)
     try:
         proc = subprocess.run(
             ["xcrun", "devicectl", "device", "info", "details", "--device", udid, "--json-output", "-"],
@@ -394,8 +411,8 @@ def _enrich_tunnel(link: dict[str, Any], deadline: float | None = None) -> dict[
         return link
     # details result *is* the device object
     enriched = _row_to_link(result)
-    if not enriched:
-        _note_detail_failure(udid, "details 结果无 identifier")
+    if not enriched or enriched["udid"] != udid:
+        _note_detail_failure(udid, "details 设备标识缺失或不匹配")
         return link
     patch = {
         key: enriched[key]
@@ -403,7 +420,7 @@ def _enrich_tunnel(link: dict[str, Any], deadline: float | None = None) -> dict[
         if enriched.get(key)
     }
     _TUNNEL_FAILURES.pop(udid, None)
-    _TUNNEL_CACHE[udid] = (now, patch)
+    _TUNNEL_CACHE[udid] = (time.monotonic(), patch)
     merged = dict(link)
     merged.update(patch)
     return merged
