@@ -219,7 +219,7 @@ code = case.scout.otp(account, request=request)
 
 `case.nexus.account(account_id="acc...", slot="buyer", app_id="APP_SHOP", platform="web")` 将指定身份与 all/prefer 条件一起校验，不绕过归属、环境、健康或占用。固定 inputs.account_id、显式参数和 id eq 必须一致；不一致返回 account_identity_mismatch。同一 slot 是持久幂等身份，已绑定另一个账号返回 account_slot_already_bound；换号先核验原租约释放或使用独立 slot。
 
-slot 属于执行 session，不在每个 debug fragment 后清空。同一 session 的下一片段可重复取得原账号，也可使用另一个具名 slot；不是自动换当前登录身份：
+slot 属于执行 session，不在每个 debug fragment 后清空。同一 session 的下一片段可重复取得原账号，也可使用另一个具名 slot；不是自动换当前登录身份。Web 调试会话在启动就绪或片段结束后连续空闲 30 分钟会关闭（`debug_idle_timeout`）；排队或执行中的片段不受此限制。关闭后需新开会话继续，历史记录保留，未知写入不会自动解除隔离：
 
 ```python
 # 在同一 debug session 的两个片段中，显式账号 ID 来自已核验的号池。

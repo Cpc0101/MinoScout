@@ -80,7 +80,7 @@ def submit(store, task, attempt, params, *, accept_new=True):
             if previous["fingerprint"] != fingerprint:
                 raise ValueError("debug_request_conflict")
             return view(previous)
-        if not accept_new or row["state"] != "running" or row["cancel_requested"]:
+        if not accept_new or row["state"] != "running" or row["cancel_requested"] or meta.get("debug_state") == "closing":
             raise ValueError("debug_session_not_ready")
         if db.execute("SELECT 1 FROM debug_commands WHERE attempt_id=? AND state IN ('queued','running')", (attempt,)).fetchone():
             raise ValueError("debug_session_busy")
@@ -129,6 +129,26 @@ def take(store, task, attempt):
             "timeout_sec": json.loads(row["body"])["timeout_sec"]})
         store._publish(db, task, attempt)
         return {**json.loads(row["body"]), "request_id": row["request_id"], "started_at": started}
+
+
+def close_idle(store, task, attempt):
+    """Fence new submissions only when no fragment owns the session."""
+    with store._db(task) as db:
+        _table(db)
+        db.execute("BEGIN IMMEDIATE")
+        row = store._row(db, attempt)
+        meta = json.loads(row["metadata"])
+        if (row["state"] != "running" or row["cancel_requested"]
+                or meta.get("debug_state") not in {"ready", "write_stopped"}):
+            return False
+        if db.execute("SELECT 1 FROM debug_commands WHERE attempt_id=? AND state IN ('queued','running')",
+                      (attempt,)).fetchone():
+            return False
+        meta["debug_state"] = "closing"
+        db.execute("UPDATE attempts SET metadata=? WHERE attempt_id=?", (json.dumps(meta), attempt))
+        store._append(db, attempt, "debug/idle_expired", {})
+        store._publish(db, task, attempt)
+        return True
 
 
 def finish(store, task, attempt, request, result):

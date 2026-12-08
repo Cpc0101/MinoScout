@@ -257,11 +257,11 @@ class RecordStore:
             now = time.time()
             command = projection(db, row["attempt_id"], now=now)
             age = int(max(0, (row["finished_at"] or now) - row["started_at"]) * 1000) if row["started_at"] else 0
-            debug = {"session_state": "closed" if state in TERMINAL else "closing" if row["cancel_requested"] else
+            debug = {"session_state": "closed" if state in TERMINAL else "closing" if row["cancel_requested"] or meta.get("debug_state") == "closing" else
                 "executing" if command and command["state"] == "running" else "queued" if command and command["state"] == "queued" else
                 "ready" if state == "running" and meta.get("debug_state") in {"ready", "executing", "write_stopped"} else "starting", "session_age_ms": age, "command": command,
                 "active_command": command if command and command["state"] in {"queued", "running"} else None}
-            debug["debug_state"] = "write_stopped" if state not in TERMINAL and command and command["result"].get("write_stopped") else debug["session_state"]
+            debug["debug_state"] = "write_stopped" if debug["session_state"] == "ready" and command and command["result"].get("write_stopped") else debug["session_state"]
         from mino_scout.runtime.flow_progress import project
         return {"phases": project(db, row["attempt_id"]), "task_id": task_id, "attempt_id": row["attempt_id"],
                 **{k: meta.get(k, "") for k in ("run_id", "session_id", "case_id", "node_id", "sn", "platform", "owner_user_id", "revision", "script_path")},

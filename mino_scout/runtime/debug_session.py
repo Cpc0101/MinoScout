@@ -19,6 +19,8 @@ from mino_scout.runtime import script_exec as runtime
 from mino_scout.runtime.records import scrub
 from mino_scout.runtime.workspaces import authoring_workspace, attempt_workspace, source_snapshot
 
+WEB_DEBUG_IDLE_SEC = 30 * 60
+
 
 class SnapshotImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Compile the captured local bytes, with their original workspace filenames."""
@@ -115,9 +117,15 @@ def run(core, payload, store, stop):
         "execution_kind": "debug", "run_purpose": "authoring", "workspace": str(root),
         "execution_workspace": str(work), "output_workspace": str(output), "debug_state": "ready"})
     config_hash = hashlib.sha256((root / "config.yaml").read_bytes()).hexdigest()
+    idle_deadline = time.monotonic() + WEB_DEBUG_IDLE_SEC
+    idle_expired = False
     while not stop.is_set() and not recorder.cancelled():
         command = commands.take(store, payload.task_id, payload.attempt_id)
         if not command:
+            if (payload.platform == "web" and time.monotonic() >= idle_deadline
+                    and commands.close_idle(store, payload.task_id, payload.attempt_id)):
+                idle_expired = True
+                break
             stop.wait(0.1)
             continue
         request = command["request_id"]
@@ -309,6 +317,9 @@ def run(core, payload, store, stop):
             receipt = commands.finish(store, payload.task_id, payload.attempt_id, request, outcome)
             store.update_metadata(payload.task_id, payload.attempt_id, {
                 "debug_state": "write_stopped" if case._debug_write_error else "ready", "debug_last_command": receipt})
-    return {"status": "cancelled", "reason_code": "debug_session_closed", "summary": "调试会话已结束；不产生正式测试结论",
+            idle_deadline = time.monotonic() + WEB_DEBUG_IDLE_SEC
+    return {"status": "cancelled",
+            "reason_code": "debug_idle_timeout" if idle_expired else "debug_session_closed",
+            "summary": "Web 调试会话空闲超时，已退出；不产生正式测试结论" if idle_expired else "调试会话已结束；不产生正式测试结论",
             "execution_started": "unknown" if case._debug_write_error else "yes" if case.touched else "no",
             "resource_isolated": bool(case._debug_write_error)}
