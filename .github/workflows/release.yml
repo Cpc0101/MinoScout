@@ -10,14 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: d23fdd8a3ad84cd7ccb2ef3154fb9ed8e80bc612
+          ref: c45bcaf3ea0b9084f9d32557acf08617375caf77
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v6
         with:
           github-token: ${{ github.token }}
-          run-id: 48008117838
+          run-id: 48031385846
           pattern: scout-*
           merge-multiple: true
           path: dist
@@ -28,7 +28,7 @@ jobs:
           from pathlib import Path
           root=Path('dist')
           source=Path('.')
-          sha='d23fdd8a3ad84cd7ccb2ef3154fb9ed8e80bc612'
+          sha='c45bcaf3ea0b9084f9d32557acf08617375caf77'
           items=list(root.glob('item-*.json'))
           assert len(items)==3,len(items)
           platforms=set(); verified=[]
@@ -39,7 +39,7 @@ jobs:
               platforms.add((item['os'],item['arch']))
               assert item['source_commit']==sha and item['dirty'] is False and item['validated'] is True,item
               assert item['payload']=='binary'
-              assert item['build_id']=='0.1.195-'+sha[:12]
+              assert item['build_id']=='0.1.196-'+sha[:12]
               for row in [item,*item['layers'].values()]:
                   archive=root/row['filename']
                   assert archive.parent==root and archive.stat().st_size==row['bytes']
@@ -74,7 +74,7 @@ jobs:
           print('PASS: all 12 native ZIP SHA256/size/CRC; three platforms; clean validated BUILD identity; packaged Python and installers match final main',sha)
           PYCODE
       - name: Validate publishable manifest without publishing
-        run: python scripts/write_manifest.py --dist dist --version 0.1.195 --prefix https://github.com/Cpc0101/MinoScout/releases/download/dev-d23fdd8 --out candidate-manifest.json
+        run: python scripts/write_manifest.py --dist dist --version 0.1.196 --prefix https://github.com/Cpc0101/MinoScout/releases/download/v0.1.196 --out candidate-manifest.json
       - uses: actions/upload-artifact@v5
         with:
           name: candidate-native-integrity
