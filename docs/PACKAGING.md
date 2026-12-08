@@ -265,6 +265,9 @@ Windows 安装器保留本次事务及最近 **3** 个成功备份；没有完�
 - `python3 -B /tmp/scout-retention-smoke.py`：实际通过；覆盖 13 个操作的旧载荷淘汰、
   当前 build、rollback_of、needs_operator、无标记历史、助手持锁、回执可读、未知目录、
   符号链接和 backup/backups/skill-backups 哨兵保护。
+- `python3 -B /tmp/scout-version-commit-smoke.py`：实际通过；脏 BUILD 拒绝、
+  更新成功与回滚成功的身份确认/终态标记，均保留 version=0.1.177 配置的原始字节。
+- `python3 -B scripts/check_environment_boundaries.py`：实际通过环境/身份隔离检查。
 - `python3 -B scripts/check_update_precedence.py`：实际通过；版本次序、旧更新降级/未知版本拒绝、
   同版本修复，拒绝发生于安装与配置写入之前。
 
