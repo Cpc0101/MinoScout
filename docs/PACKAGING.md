@@ -193,3 +193,89 @@ CLI 恢复也须旧进程退出；不能通过删除锁文件清除维护状态�
 bootstrap、install、运行时必须选同一根；bootstrap/install 向子命令导出 MINO_SCOUT_HOME，launchd/systemd/Windows 启动器持久携带该根。删除 macOS MinoScout 及 Windows LOCALAPPDATA 的存在性回退，不自动复制、合并或读取旧目录凭据。自定义根的直接 CLI 调用需携带相同 MINO_SCOUT_HOME。
 
 0.1.120 现场：安装输出落在 MinoScout，进程按 Mino/scout 读取，has_token=false，launchd last exit code=2。Workbench 的 0.1.119 是最后成功上报记录，并非 0.1.120 正在运行。源码修复后须重新发布包含两个 bootstrap/install 脚本的安装产物；仅更新 app 层不足以修复远程入口脚本。使用 Workbench 新安装命令向当前目录写入新接入凭证；旧目录不自动迁移。文件安装成功不等于节点接入成功。
+
+## 更新元数据与产物保留（0.1.195 源码审计）
+
+审计基线：`v0.1.195` = `45a478742cd50599fa9948fc5a34d2026631af0e`。
+现场摘要只有“新进程 0.1.195、config.version 0.1.177、updates 20+ 目录”等线索，
+没有原始回执；以下解释是源码可证明的路径，不是对现场写入者的认定，不使用 mtime 归因。
+
+### config.json.version 不是运行版本
+
+- `packaging/bootstrap.sh`（jq/Python 两分支）与 `bootstrap.ps1` 把所选 manifest
+  版本写入此字段，**发生在安装脚本运行之前**；安装失败不能据此字段宣称成功。
+- `tools/update/self_update.py:run_update` 在旧更新流程全部步骤返回后写版本；
+  up-to-date 分支也会写。优先磁盘 app VERSION，同时保存层指纹。
+  任一步异常会跳过末尾配置提交；磁盘可能已有部分新层，不能认为整计划原子回滚。
+- `tools/update/fixed_update.py` 故意不写配置：准备 candidate，保留 previous-bin，
+  rename 切换，启动独立子进程，以 PID/create_time、BUILD 身份和新注册回执确认成功。
+  更新、失败恢复、自动/显式回滚都不把 config.version 当提交记录，也不重标其值。
+- `tools/update/windows_update.py` 的旧延后助手同样不更新 config.version；
+  `completed` 表示安装器执行完成，不等于固定更新合同的运行版本/注册核验。
+- `config.save_config` 是通用整体保存器。注册接入（transport/node.py）、插件归属、
+  configure、scout_id 生成及 lid 设置等可以重新落盘已有字典而保留旧 version。
+  因而“14:25:30 文件被写过”完全不能证明 version 在那次更新或曾被同步。
+- `service.collect_status` / `app_version.resolve_status_versions` 读取此字段，
+  仅在磁盘与 app 层 semver 均不可读时回退使用（状态异常分支也回退）。
+  正常运行上报用导入内存的 SCOUT_VERSION / 进程 BUILD，而不是 config.version。
+
+所以 0.1.195 进程和 0.1.177 配置可由固定更新成功或旧 Windows 延后更新直接产生；
+也可能是手工换 app、旧流程部分安装后失败、另一写者保存旧配置快照，或对比了不同根目录。
+要认定现场路径，需同一实例的进程身份、配置路径、运行/磁盘 BUILD、operation.json、
+状态与注册回执；当前未访问在线节点，不能在这些可能性中断言唯一原因。
+无需为了“看起来一致”在注册时改写 version，那会把失败/回滚状态伪装成安装提交。
+
+### 提交、失败与回滚
+
+固定更新提交成功必须由 `_confirm_build` 核实对应子进程身份；只有 `succeeded` /
+`rolled_back`（或独立助手根本未能启动的 `failed`）新回执才盖终态保留标记。
+prepare 失败不修改 bin；切换失败尝试恢复原 bin；新版启动核验失败只有发布声明兼容
+才允许自动回退；未能确认旧/新子进程退出或恢复注册失败保留 `needs_operator`。
+这些状态与 helper 存活都阻止回收，不能用目录年龄替代状态。
+
+### 所有权与保留边界
+
+| 路径 | 本仓写者 | 策略 |
+|---|---|---|
+| updates/<operation_id> | fixed_update | 新写者盖 `mino-scout.fixed-update.v1` 标记；回收已终态、助手锁已释放的旧载荷 |
+| updates/<uuid>/backup | 旧 windows_update | 无新所有权/完成标记，原样保护 |
+| update-backups/<guid> | packaging/install.ps1 | 全脚本成功才盖 `mino-scout.install-ps1.v1` 标记；安装锁串行化回收 |
+| backup / backups / skill-backups | 本仓未找到根目录写者 | 归属未核实，不迁移、不回收、不根据名字认领 |
+
+固定更新在下一次通过安装身份检查的新提交时，持有 install.lock 执行回收。
+保留当前 build 的所有操作、任何 rollback_of 引用、全部非终态、无标记旧操作，
+并保留另外最近 **3** 个可回收操作的载荷，按终态回执时间排序而非 mtime。
+删除仅限已知载荷名称；保留 operation.json 与 helper.lock，保持 operation_id 幂等性、
+审计和原参数冲突检测；已回收的操作不再占载荷配额。helper 仍持锁时不删。
+未知目录/条目、损坏引用、符号链接或 junction 使固定更新回收 fail closed。
+
+Windows 安装器保留本次事务及最近 **3** 个成功备份；没有完成标记、失败/恢复中的事务、
+链接/junction、未知内容不删。安装器自身的恢复只引用本次 BackupRoot，当前事务永不进入删除集。
+固定更新不执行下载的安装脚本，其 previous-bin 不受这个 Windows 安装备份策略管理。
+
+这是**可证明归属、终态且无引用的载荷有界**，不是强制总目录数/总磁盘字节上限：
+未知历史目录、在途/回滚引用和小型幂等回执允许超过配额；不存在安全且同时删除未知数据的硬上限。
+本改动不追溯认领现场 20+ 旧目录，因此没有证据证明它会直接清掉现场积压。
+
+### 隔离验证与限制
+
+开发仅在隔离 worktree；fixture 全部使用 TemporaryDirectory，没有运行节点、安装器主流程、
+服务操作、实际目录删除、发布部署或 Hi3d 交互。
+
+- `python3 -B /tmp/scout-retention-smoke.py`：实际通过；覆盖 13 个操作的旧载荷淘汰、
+  当前 build、rollback_of、needs_operator、无标记历史、助手持锁、回执可读、未知目录、
+  符号链接和 backup/backups/skill-backups 哨兵保护。
+- `python3 -B /tmp/scout-version-commit-smoke.py`：实际通过；脏 BUILD 拒绝、
+  更新成功与回滚成功的身份确认/终态标记，均保留 version=0.1.177 配置的原始字节。
+- `python3 -B scripts/check_environment_boundaries.py`：实际通过环境/身份隔离检查。
+- `python3 -B scripts/check_update_precedence.py`：实际通过；版本次序、旧更新降级/未知版本拒绝、
+  同版本修复，拒绝发生于安装与配置写入之前。
+
+- 临时便携 PowerShell 7.7.0（仅解包在 /tmp，非特权安装）执行
+  `pwsh -NoProfile -File /tmp/scout-backup-retention-smoke.ps1`：实际通过；
+  完整 install.ps1 AST 无语法错误；提取真实 Complete-Backups 函数在临时目录验证
+  本次事务 + 3 个成功备份、未完成/未知内容保护、重复回收幂等。首次 fixture 因
+  误用 PowerShell 只读 HOME 变量失败，更名为 fixtureHome 后重跑通过。
+
+未验证：现场实例、真实 Windows 文件替换/服务注册与跨进程 PowerShell 锁、真实冻结包更新、
+Nexus 在线注册、失败后的真实进程恢复。离线 fixture 不代表真机或正式业务测试通过。
