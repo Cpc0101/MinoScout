@@ -76,17 +76,31 @@ class LocalRuntime:
     def start(self):
         exe = self.home / 'bin' / ('mino-scout.exe' if os.name == 'nt' else 'mino-scout')
         self._before_start = self.status().get('process_identity')
+        if self._before_start is not None:
+            raise RuntimeError('a replacement process exists before this start; no signal sent')
         started = time.time()
         subprocess.run([str(exe), 'start'], env={**os.environ, 'MINO_SCOUT_HOME': str(self.home)},
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=30, check=True)
-        return {'after': started, 'previous_process': self._before_start,
-                'process_identity': self.status().get('process_identity')}
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                identity = self.status().get('process_identity')
+            except RuntimeError:
+                identity = None
+            if identity and identity['created'] >= started:
+                return {'after': started, 'previous_process': None, 'process_identity': identity}
+            time.sleep(.1)
+        raise RuntimeError('newly started process identity not confirmed')
 
     def verify(self, node, build, timeout, *, start):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            status = self.status()
+            try:
+                status = self.status()
+            except RuntimeError:
+                time.sleep(.1)
+                continue
             connection = status.get('connection') or {}
             if (status.get('running') is True and status.get('scout_id') == node
                     and (status.get('running_build') or {}).get('build_id') == build
@@ -102,6 +116,27 @@ class LocalRuntime:
 
 def _digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _tree_digest(root):
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob('*')):
+        rel = path.relative_to(root)
+        if '__pycache__' in rel.parts or path.suffix == '.pyc':
+            continue
+        digest.update(str(rel).encode() + b'\0')
+        if path.is_symlink():
+            digest.update(b'link:' + os.readlink(path).encode())
+        elif path.is_file():
+            digest.update(bytes.fromhex(_digest(path)))
+    return digest.hexdigest()
+
+
+def _verified_tree(path, build, commit, expected):
+    result = fixed._checked_install(path, build, commit)
+    if _tree_digest(path) != expected:
+        raise RuntimeError('installation tree differs from the verified staged identity')
+    return result
 
 
 def _identity(status, node, build):
@@ -184,7 +219,7 @@ def _restore(home, directory, data, runtime, timeout, hook):
     # A competing old process with an intact old tree is unchanged, not a fresh restore ACK.
     if current.get('running') and (current.get('running_build') or {}).get('build_id') == old and current_path.exists():
         _identity(current, node, old)
-        fixed._checked_install(current_path, old, data['old_source_commit'])
+        _verified_tree(current_path, old, data['old_source_commit'], data['old_tree_sha256'])
         _save(receipt, data, 'unchanged', observed_registered=(current.get('connection') or {}).get('registered'),
               observed_process=current.get('process_identity'), registered=None)
         return data
@@ -197,7 +232,7 @@ def _restore(home, directory, data, runtime, timeout, hook):
         if current_path.exists():
             build = fixed._checked_install(current_path, target if (directory / 'previous-bin').exists() else old)
             if build['build_id'] == target:
-                fixed._checked_install(current_path, target, data['target_source_commit'])
+                _verified_tree(current_path, target, data['target_source_commit'], data['target_tree_sha256'])
                 failed = directory / 'failed-bin'
                 if failed.exists():
                     raise RuntimeError('failed-bin already exists; preserve both trees for review')
@@ -208,11 +243,11 @@ def _restore(home, directory, data, runtime, timeout, hook):
                 previous = directory / 'restore-bin'
                 if not previous.exists():
                     backup = directory / 'verified-backup-bin'
-                    fixed._checked_install(backup, old, data['old_source_commit'])
+                    _verified_tree(backup, old, data['old_source_commit'], data['old_tree_sha256'])
                     shutil.copytree(backup, previous, symlinks=True)
-            fixed._checked_install(previous, old, data['old_source_commit'])
+            _verified_tree(previous, old, data['old_source_commit'], data['old_tree_sha256'])
             _move(previous, current_path, hook, 'restore_bin')
-        fixed._checked_install(current_path, old, data['old_source_commit'])
+        _verified_tree(current_path, old, data['old_source_commit'], data['old_tree_sha256'])
         _save(receipt, data, 'restore_starting', registered=None)
     start = runtime.start()
     verified = runtime.verify(node, old, timeout, start=start)
@@ -283,6 +318,10 @@ def replace(home, *, maintenance_id, original_operation_id, node_id, old_build, 
             candidate = stage(home, directory, manifest, Path(archive), old_build, target_build)
             data['old_source_commit'] = fixed._checked_install(home / 'bin', old_build)['source_commit']
             data['target_source_commit'] = manifest['source_commit']
+            data['old_tree_sha256'] = _tree_digest(home / 'bin')
+            if _tree_digest(directory / 'verified-backup-bin') != data['old_tree_sha256']:
+                raise RuntimeError('old bin changed while its backup was being prepared')
+            data['target_tree_sha256'] = _tree_digest(candidate)
         except Exception as exc:
             _save(receipt, data, 'preparation_failed', error=type(exc).__name__ + ': ' + str(exc))
             return data
@@ -296,7 +335,7 @@ def replace(home, *, maintenance_id, original_operation_id, node_id, old_build, 
             _save(receipt, data, 'interrupting')
             runtime.stop(fresh)
             with runtime.exclusive():
-                fixed._checked_install(home / 'bin', old_build, data['old_source_commit'])
+                _verified_tree(home / 'bin', old_build, data['old_source_commit'], data['old_tree_sha256'])
                 _save(receipt, data, 'switching')
                 _move(home / 'bin', directory / 'previous-bin', hook, 'old_bin')
                 _move(candidate, home / 'bin', hook, 'candidate_bin')
