@@ -213,6 +213,72 @@ class ScoutCore:
                 self._update_io -= 1
 
 
+    def _update_busy_detail(self, tool_tasks) -> dict[str, Any] | None:
+        """Return structured busy reason when Scout cannot accept a fixed update."""
+        blockers: list[dict[str, Any]] = []
+        if tool_tasks.has_active():
+            blockers.append({"reason_code": "tool_task_active", "reason": "插件或工具后台任务正在运行"})
+        if self._update_io:
+            blockers.append({"reason_code": "update_io_active", "reason": "节点正在执行升级或维护 I/O"})
+        active_runs = [str(r) for r in self._active_runs if self._requests.active(r)]
+        if active_runs:
+            blockers.append({
+                "reason_code": "active_run_in_progress",
+                "reason": f"有 {len(active_runs)} 个在途设备请求尚未结束",
+                "count": len(active_runs),
+                "run_ids": active_runs[:5],
+            })
+        records = getattr(self, "_script_records", None)
+        active_jobs = records.active() if records is not None else []
+        if active_jobs:
+            debug_ids = sorted(records.active_run_ids(execution_kind="debug")) if hasattr(records, "active_run_ids") else []
+            formal_count = max(0, len(active_jobs) - len(debug_ids))
+            if debug_ids and formal_count == 0:
+                blockers.append({
+                    "reason_code": "debug_session_active",
+                    "reason": f"有 {len(debug_ids)} 个活跃调试会话尚未关闭",
+                    "count": len(debug_ids),
+                    "run_ids": debug_ids[:5],
+                })
+            else:
+                blockers.append({
+                    "reason_code": "script_record_active",
+                    "reason": f"有 {len(active_jobs)} 个脚本执行进程正在运行（调试 {len(debug_ids)}，正式 {formal_count}）",
+                    "count": len(active_jobs),
+                    "debug_count": len(debug_ids),
+                    "formal_count": formal_count,
+                    "run_ids": [str(job.get("run_id") or "") for job in active_jobs[:5] if job.get("run_id")],
+                })
+        capacity = self._web_v5.capacity()
+        quarantined = int(capacity.get("lanes_quarantined") or 0)
+        lanes_free = int(capacity.get("lanes_free") or 0)
+        lanes_total = int(capacity.get("lanes_total") or 0)
+        if quarantined:
+            blockers.append({
+                "reason_code": "web_lane_quarantined",
+                "reason": f"有 {quarantined} 条 Web lane 处于安全隔离状态",
+                "lanes_quarantined": quarantined,
+                "lanes_free": lanes_free,
+                "lanes_total": lanes_total,
+            })
+        elif lanes_free != lanes_total:
+            in_use = max(0, lanes_total - lanes_free)
+            blockers.append({
+                "reason_code": "web_lane_in_use",
+                "reason": f"有 {in_use}/{lanes_total} 条 Web lane 仍被占用",
+                "lanes_free": lanes_free,
+                "lanes_total": lanes_total,
+            })
+        if not blockers:
+            return None
+        primary = blockers[0]
+        summary = "；".join(str(item["reason"]) for item in blockers)
+        return {
+            "reason_code": str(primary["reason_code"]),
+            "reason": summary,
+            "blockers": blockers,
+        }
+
     def _fixed_update(self, req):
         from mino_scout.tools.update import fixed_update as updates
         from mino_scout.plugins import tool_tasks
@@ -232,12 +298,10 @@ class ScoutCore:
                         if old["params"] != wanted:
                             raise ValueError("operation_id 参数冲突")
                         data = updates.status(opid, self._loaded_build)
-                    elif tool_tasks.has_active() or self._update_io or any(self._requests.active(r) for r in self._active_runs) or (getattr(self, "_script_records", None) and self._script_records.active()):
-                        data = {"operation_id": opid, "state": "busy"}
                     else:
-                        capacity = self._web_v5.capacity()
-                        if capacity.get("lanes_free", 0) != capacity.get("lanes_total", 0) or capacity.get("lanes_quarantined"):
-                            data = {"operation_id": opid, "state": "busy"}
+                        busy_detail = self._update_busy_detail(tool_tasks)
+                        if busy_detail is not None:
+                            data = {"operation_id": opid, "state": "busy", **busy_detail}
                         else:
                             self._update_busy = True
                             try:

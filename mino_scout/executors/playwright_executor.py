@@ -813,11 +813,29 @@ class PlaywrightExecutor:
                     result = self._write_unknown(event, started_at, t0, RuntimeError("页面脚本执行异常"))
                     result.raw_response["executor_failure"] = _script_failure(exc, phase="evaluate")
                     return result
-                text = "" if value is None else str(value)[:2000]
+                full_text = "" if value is None else str(value)
+                preview = full_text[:2000]
+                truncated = len(full_text) > len(preview)
+                raw: dict[str, Any] = {
+                    "stdout": preview,
+                    "stdout_truncated": truncated,
+                    "stdout_characters": len(full_text),
+                    "stdout_preview_characters": len(preview),
+                    "execution": {"execution_started": "yes", "phase": "completed", "source": "playwright.native.v1"},
+                }
+                if truncated:
+                    sink = (ctx.shared or {}).get("stdout_artifact_sink") if isinstance(ctx.shared, dict) else None
+                    if callable(sink):
+                        try:
+                            artifact_ref = sink(full_text)
+                        except Exception:
+                            artifact_ref = None
+                        if isinstance(artifact_ref, dict) and artifact_ref.get("artifact_id"):
+                            raw["stdout_artifact"] = artifact_ref
                 return make_event_result(
                     event, status=EventStatus.PASS, executor_used=self.id, started_at=started_at,
                     elapsed_ms=int((time.time() - t0) * 1000), summary="已执行页面脚本",
-                    raw_response={"stdout": text, "execution": {"execution_started": "yes", "phase": "completed", "source": "playwright.native.v1"}},
+                    raw_response=raw,
                 )
             if cap == "tap_element":
                 self._forget_focus(focus_key)
