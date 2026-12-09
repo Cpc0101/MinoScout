@@ -99,6 +99,30 @@ def main():
                 else:
                     raise AssertionError('wrong executable was signaled')
                 assert runtime.status()['process_identity'] == captured['process_identity']
+                # Replace a genuine LaunchAgent generation A with B before any maintenance.
+                stale_start = {'after': captured['process_identity']['created'] - .01,
+                    'previous_process': None, 'process_identity': captured['process_identity']}
+                subprocess.run(['/bin/launchctl', 'kickstart', '-k', job], check=True, timeout=15)
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    try:
+                        replacement = runtime.status()
+                        if (replacement.get('process_identity') != captured['process_identity']
+                                and replacement.get('connection', {}).get('registered')):
+                            break
+                    except RuntimeError:
+                        pass
+                    time.sleep(.1)
+                else:
+                    raise AssertionError('temporary supervisor did not replace A')
+                try:
+                    runtime.verify(NODE, OLD, .2, start=stale_start)
+                except RuntimeError as exc:
+                    assert 'replaced' in str(exc)
+                else:
+                    raise AssertionError('real supervisor B accepted as A')
+                assert runtime.status()['process_identity'] == replacement['process_identity']
+                print('PASS: real LaunchAgent A->B replacement rejected; B remains running and unsignaled')
                 if fail:
                     (home / 'fail-target').touch()
                 if args.helper:
