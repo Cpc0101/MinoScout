@@ -94,6 +94,8 @@ class LocalRuntime:
         raise RuntimeError('newly started process identity not confirmed')
 
     def verify(self, node, build, timeout, *, start):
+        if not start.get('process_identity'):
+            raise RuntimeError('start process identity is missing')
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -101,12 +103,15 @@ class LocalRuntime:
             except RuntimeError:
                 time.sleep(.1)
                 continue
+            if status.get('process_identity') and status['process_identity'] != start['process_identity']:
+                raise RuntimeError('started process was replaced; no success or signal for replacement')
             connection = status.get('connection') or {}
             if (status.get('running') is True and status.get('scout_id') == node
                     and (status.get('running_build') or {}).get('build_id') == build
                     and (status.get('running_build') or {}).get('dirty') is False
                     and connection.get('connected') is True and connection.get('registered') is True
                     and connection.get('last_registered_at', 0) >= start['after']
+                    and status.get('process_identity') == start['process_identity']
                     and status.get('process_identity') != start.get('previous_process')
                     and (status.get('process_identity') or {}).get('created', 0) >= start['after']):
                 return status
@@ -256,17 +261,26 @@ def _restore(home, directory, data, runtime, timeout, hook):
     return data
 
 
-def recover(home, *, maintenance_id, runtime=None, timeout=90, fault_hook=None):
+def recover(home, *, maintenance_id, original_operation_id, node_id, old_build, target_build,
+            release_tag, allow_interrupt, runtime=None, timeout=90, fault_hook=None):
     home = _bound_home(home)
     if not fixed.ID.fullmatch(maintenance_id):
         raise ValueError('invalid maintenance identity')
-    runtime = runtime or LocalRuntime(home)
+    expected = dict(original_operation_id=original_operation_id, node_id=node_id, old_build=old_build,
+                    target_build=target_build, release_tag=release_tag, allow_interrupt=allow_interrupt)
+    if allow_interrupt is not True:
+        raise ValueError('administrator interruption authorization required')
     directory = home / 'admin-maintenance' / maintenance_id
     if directory.is_symlink() or directory.parent.is_symlink():
         raise ValueError('maintenance directories cannot be symlinks')
     receipt = directory / 'receipt.json'
+    if json.loads(receipt.read_text()).get('params') != expected:
+        raise ValueError('recovery parameters do not match the immutable maintenance receipt')
+    runtime = runtime or LocalRuntime(home)
     with fixed.lock():
         data = json.loads(receipt.read_text())
+        if data.get('params') != expected:
+            raise ValueError('recovery parameters changed before lock acquisition')
         if data['state'] in {'succeeded', 'restored', 'unchanged', 'preparation_failed'}:
             return data
         try:
@@ -378,7 +392,9 @@ def command(argv):
     os.environ['MINO_SCOUT_DEV_HOME'] = args.home
     _bound_home(args.home)
     if args.recover:
-        result = recover(args.home, maintenance_id=args.maintenance_id, timeout=args.verification_timeout)
+        result = recover(args.home, maintenance_id=args.maintenance_id, original_operation_id=args.original_operation_id,
+            node_id=args.node_id, old_build=args.expected_running_build, target_build=args.build_id,
+            release_tag=args.release_tag, allow_interrupt=args.interrupt_service, timeout=args.verification_timeout)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result['state'] in {'restored', 'unchanged', 'succeeded'} else 1
     # The release origin is the configured official repository; never accept a download URL.

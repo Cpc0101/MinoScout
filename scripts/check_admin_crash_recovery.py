@@ -59,11 +59,13 @@ def main():
             runtime.home, runtime.fail, runtime.race, runtime.process, runtime.starts = home, False, False, None, 0
             try:
                 with patch.dict(os.environ, {'MINO_SCOUT_HOME':str(home), 'MINO_SCOUT_DEV_HOME':str(home)}):
-                    result = admin.recover(home, maintenance_id='crash-maintenance', runtime=runtime)
+                    result = admin.recover(home, maintenance_id='crash-maintenance', runtime=runtime, original_operation_id='original-expired',
+                        node_id='fixture-node', old_build=OLD, target_build=NEW, release_tag='v0.1.196', allow_interrupt=True)
                     assert result['state'] == 'restored', (phase, result)
                     assert runtime.loaded['build_id'] == OLD
                     starts = runtime.starts
-                    assert admin.recover(home, maintenance_id='crash-maintenance', runtime=runtime) == result
+                    assert admin.recover(home, maintenance_id='crash-maintenance', runtime=runtime, original_operation_id='original-expired',
+                        node_id='fixture-node', old_build=OLD, target_build=NEW, release_tag='v0.1.196', allow_interrupt=True) == result
                     assert runtime.starts == starts
                 assert all(hashlib.sha256(p.read_bytes()).hexdigest() == digest for p, digest in preserved.items())
                 print('PASS: SIGKILL at', phase, '-> verified old tree/service restored; repeat recovery idempotent')
@@ -74,7 +76,8 @@ def main():
         home = Path(first); prepare(home)
         with patch.dict(os.environ, {'MINO_SCOUT_HOME':second, 'MINO_SCOUT_DEV_HOME':second}):
             try:
-                admin.recover(home, maintenance_id='crash-maintenance')
+                admin.recover(home, maintenance_id='crash-maintenance', original_operation_id='original-expired',
+                    node_id='fixture-node', old_build=OLD, target_build=NEW, release_tag='v0.1.196', allow_interrupt=True)
             except ValueError as exc:
                 assert 'canonical home' in str(exc)
             else:
