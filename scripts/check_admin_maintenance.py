@@ -27,15 +27,22 @@ class Runtime:
         self.start()
 
     def start(self):
+        started = time.time()
+        previous = self.status().get('process_identity') if self.process else None
         if self.process and self.process.poll() is None:
-            return
+            return {'after': started, 'previous_process': previous}
         self.loaded = json.loads((self.home / 'bin/app/mino_scout/BUILD.json').read_text())
         self.process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
+        self.created = __import__('psutil').Process(self.process.pid).create_time()
         self.registered_at = time.time()
         self.starts += 1
+        return {'after': started, 'previous_process': previous}
 
     def status(self):
+        if self.process is None:
+            return {'running': False, 'scout_id': 'fixture-node'}
         return {'running': self.process.poll() is None, 'pid': self.process.pid, 'scout_id': 'fixture-node',
+                'process_identity': {'pid': self.process.pid, 'created': self.created, 'exe': sys.executable},
                 'running_build': self.loaded, 'connection': {'connected': True, 'registered': True,
                 'last_registered_at': self.registered_at}}
 
@@ -53,18 +60,18 @@ class Runtime:
             raise RuntimeError('supervisor holds singleton lock')
         with (self.home / 'fixture-run.lock').open('a') as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            assert self.process.poll() is not None
+            assert self.process is None or self.process.poll() is not None
             try:
                 yield
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def verify(self, node, build, timeout, *, after):
+    def verify(self, node, build, timeout, *, start):
         status = self.status()
         if self.fail and build == NEW:
             raise RuntimeError('fixture target failed registration')
         assert status['running'] and status['scout_id'] == node and self.loaded['build_id'] == build
-        assert self.registered_at >= after or build == OLD
+        assert self.registered_at >= start['after']
         return status
 
 
@@ -75,7 +82,7 @@ def main():
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     assert manifest['build_id'] == NEW
-    for failure, race, expected in [(False, False, 'succeeded'), (True, False, 'restored'), (False, True, 'restored')]:
+    for failure, race, expected in [(False, False, 'succeeded'), (True, False, 'restored'), (False, True, 'unchanged')]:
         with tempfile.TemporaryDirectory(prefix='scout-admin-real-process-') as directory:
             home = Path(directory)
             (home / 'bin/app/mino_scout').mkdir(parents=True)
@@ -91,7 +98,7 @@ def main():
                 (home / 'accounts/unsynced.json', home / 'updates/original-expired.json', home / 'config.json')}
             runtime = Runtime(home, fail=failure, race=race)
             try:
-                with patch.object(fixed, 'config_dir', return_value=home):
+                with patch.dict(os.environ, {'MINO_SCOUT_HOME':str(home), 'MINO_SCOUT_DEV_HOME':str(home)}):
                     params = dict(maintenance_id='admin-fixture-0001', original_operation_id='original-fixture-0001',
                         node_id='fixture-node', old_build=OLD, target_build=NEW, release_tag='v0.1.196',
                         manifest=manifest, archive=args.archive, allow_interrupt=True, runtime=runtime)

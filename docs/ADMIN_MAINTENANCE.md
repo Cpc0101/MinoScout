@@ -50,3 +50,23 @@ use requires review of the process adapter and a built/reviewed external helper 
 no such artifact exists in the fixed 0.1.195 or 0.1.196 release. Do not invoke source files
 against the live installation to bootstrap this capability. This patch is not yet a
 production maintenance path, and no live service interruption was performed.
+
+## Review hardening
+
+All locks and status roots must equal the explicit canonical home; CLI binds HOME before
+any process operation. Process snapshots include PID, creation time and OS executable;
+the fresh pre-interruption token must equal the preparation token, and stop revalidates
+it before terminate/kill. Registered success requires a newly started process generation
+and a registration after that start, not merely the transaction timestamp.
+
+`maintenance-replace --recover` explicitly restores only validated old/current/backup
+directories. It is separate from ordinary repeated invocation, which never replays work.
+Eight SIGKILL injections cover before/after both forward renames and both restoration
+renames, including a missing bin; fresh-process recovery restores old service and repeated
+recovery is idempotent. A supervisor retaining an intact old process is reported unchanged
+with observed registration, never a fabricated restored/registered=True result.
+
+`check_admin_macos_runtime.py` additionally uses the actual macOS LocalRuntime and an
+isolated, unique temporary LaunchAgent. It verifies both target and fallback process
+creation times and rejects forged generation/executable tokens without signaling the
+live fixture. The fixture writes registration sidecars; this is not a real Nexus test.

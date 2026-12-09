@@ -24,20 +24,30 @@ class LocalRuntime:
 
     def status(self):
         from mino_scout.service import collect_status
-        return collect_status()
+        import psutil
+        status = collect_status()
+        if status.get('running'):
+            proc = psutil.Process(status['pid'])
+            status['process_identity'] = {'pid': proc.pid, 'created': proc.create_time(),
+                                          'exe': str(Path(proc.exe()).resolve())}
+        return status
 
     def stop(self, expected):
         import psutil
-        pid = expected.get('pid')
-        process = psutil.Process(pid)
-        created = process.create_time()
-        if self.status().get('pid') != pid:
-            raise RuntimeError('process identity changed before interruption')
+        identity = expected.get('process_identity')
+        if not identity or self.status().get('process_identity') != identity:
+            raise RuntimeError('process generation/executable changed before interruption')
+        process = psutil.Process(identity['pid'])
+        def same():
+            return (process.create_time() == identity['created']
+                    and str(Path(process.exe()).resolve()) == identity['exe'])
+        if not same():
+            raise RuntimeError('process identity no longer matches captured generation')
         process.terminate()
         try:
             process.wait(timeout=15)
         except psutil.TimeoutExpired:
-            if process.create_time() != created:
+            if not same():
                 raise RuntimeError('process identity changed before forced interruption')
             process.kill()
             process.wait(timeout=15)
@@ -60,11 +70,14 @@ class LocalRuntime:
 
     def start(self):
         exe = self.home / 'bin' / ('mino-scout.exe' if os.name == 'nt' else 'mino-scout')
+        self._before_start = self.status().get('process_identity')
+        started = time.time()
         subprocess.run([str(exe), 'start'], env={**os.environ, 'MINO_SCOUT_HOME': str(self.home)},
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=30, check=True)
+        return {'after': started, 'previous_process': self._before_start}
 
-    def verify(self, node, build, timeout, *, after):
+    def verify(self, node, build, timeout, *, start):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             status = self.status()
@@ -73,7 +86,9 @@ class LocalRuntime:
                     and (status.get('running_build') or {}).get('build_id') == build
                     and (status.get('running_build') or {}).get('dirty') is False
                     and connection.get('connected') is True and connection.get('registered') is True
-                    and connection.get('last_registered_at', 0) >= after):
+                    and connection.get('last_registered_at', 0) >= start['after']
+                    and status.get('process_identity') != start.get('previous_process')
+                    and (status.get('process_identity') or {}).get('created', 0) >= start['after']):
                 return status
             time.sleep(.2)
         raise RuntimeError('loaded build and registered connection not verified')
@@ -124,19 +139,112 @@ def stage(home, directory, manifest, archive, old_build, target):
     return candidate
 
 
+def _bound_home(home):
+    from mino_scout.config import config_dir
+    from mino_scout import service
+    home = Path(home)
+    if (home.is_symlink() or not home.is_dir()
+            or any(Path(root()).resolve() != home.resolve()
+                   for root in (config_dir, fixed.config_dir, service.config_dir))):
+        raise ValueError('all status, installation and run locks must bind one canonical home')
+    if Path(__file__).resolve().is_relative_to((home / 'bin').resolve()):
+        raise ValueError('external stable helper required')
+    return home.resolve()
+
+
+def _save(receipt, data, state, **fields):
+    data.update(state=state, **fields)
+    fixed.save(receipt, data)
+
+
+def _move(source, target, hook, phase):
+    hook('before_' + phase)
+    os.replace(source, target)
+    for parent in {source.parent, target.parent}:
+        fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    hook('after_' + phase)
+
+
+def _restore(home, directory, data, runtime, timeout, hook):
+    receipt = directory / 'receipt.json'
+    params = data['params']
+    old, target, node = params['old_build'], params['target_build'], params['node_id']
+    current = runtime.status()
+    current_path = home / 'bin'
+    # A competing old process with an intact old tree is unchanged, not a fresh restore ACK.
+    if current.get('running') and (current.get('running_build') or {}).get('build_id') == old and current_path.exists():
+        _identity(current, node, old)
+        fixed._checked_install(current_path, old, data['old_source_commit'])
+        _save(receipt, data, 'unchanged', observed_registered=(current.get('connection') or {}).get('registered'),
+              observed_process=current.get('process_identity'), registered=None)
+        return data
+    if current.get('running'):
+        _identity(current, node, target)
+        runtime.stop(current)
+    with runtime.exclusive():
+        if current_path.exists():
+            build = fixed._checked_install(current_path, target if (directory / 'previous-bin').exists() else old)
+            if build['build_id'] == target:
+                fixed._checked_install(current_path, target, data['target_source_commit'])
+                failed = directory / 'failed-bin'
+                if failed.exists():
+                    raise RuntimeError('failed-bin already exists; preserve both trees for review')
+                _move(current_path, failed, hook, 'failed_bin')
+        if not current_path.exists():
+            previous = directory / 'previous-bin'
+            if not previous.exists():
+                previous = directory / 'restore-bin'
+                if not previous.exists():
+                    backup = directory / 'verified-backup-bin'
+                    fixed._checked_install(backup, old, data['old_source_commit'])
+                    shutil.copytree(backup, previous, symlinks=True)
+            fixed._checked_install(previous, old, data['old_source_commit'])
+            _move(previous, current_path, hook, 'restore_bin')
+        fixed._checked_install(current_path, old, data['old_source_commit'])
+        _save(receipt, data, 'restore_starting', registered=None)
+    start = runtime.start()
+    verified = runtime.verify(node, old, timeout, start=start)
+    _save(receipt, data, 'restored', running_build_id=old, registered=True,
+          verified_process=verified.get('process_identity'))
+    return data
+
+
+def recover(home, *, maintenance_id, runtime=None, timeout=90, fault_hook=None):
+    home = _bound_home(home)
+    if not fixed.ID.fullmatch(maintenance_id):
+        raise ValueError('invalid maintenance identity')
+    runtime = runtime or LocalRuntime(home)
+    directory = home / 'admin-maintenance' / maintenance_id
+    if directory.is_symlink() or directory.parent.is_symlink():
+        raise ValueError('maintenance directories cannot be symlinks')
+    receipt = directory / 'receipt.json'
+    with fixed.lock():
+        data = json.loads(receipt.read_text())
+        if data['state'] in {'succeeded', 'restored', 'unchanged', 'preparation_failed'}:
+            return data
+        try:
+            return _restore(home, directory, data, runtime, timeout, fault_hook or (lambda _: None))
+        except Exception as exc:
+            _save(receipt, data, 'needs_operator', registered=None,
+                  restore_error=type(exc).__name__ + ': ' + str(exc))
+            return data
+
+
 def replace(home, *, maintenance_id, original_operation_id, node_id, old_build, target_build,
-            release_tag, manifest, archive, allow_interrupt, runtime=None, timeout=90):
+            release_tag, manifest, archive, allow_interrupt, runtime=None, timeout=90, fault_hook=None):
     if allow_interrupt is not True:
         raise ValueError('administrator interruption authorization required')
     if not fixed.ID.fullmatch(maintenance_id) or not fixed.ID.fullmatch(original_operation_id):
         raise ValueError('maintenance and original operation identities required')
-    home = Path(home)
-    if home.is_symlink() or not home.is_dir() or Path(__file__).resolve().is_relative_to((home / 'bin').resolve()):
-        raise ValueError('run from a stable external helper against a real installation')
+    home = _bound_home(home)
     runtime = runtime or LocalRuntime(home)
+    hook = fault_hook or (lambda _: None)
     params = dict(original_operation_id=original_operation_id, node_id=node_id, old_build=old_build,
                   target_build=target_build, release_tag=release_tag, allow_interrupt=True)
-    # Existing update helpers and administrator transactions share the installation lock.
     with fixed.lock():
         root = home / 'admin-maintenance'
         if root.is_symlink():
@@ -150,65 +258,52 @@ def replace(home, *, maintenance_id, original_operation_id, node_id, old_build, 
             data = json.loads(receipt.read_text())
             if data.get('params') != params:
                 raise ValueError('maintenance identity already has different parameters')
-            return data  # unknown/interrupted transactions are never implicitly rerun
+            return data
         if fixed.active():
             raise RuntimeError('existing installation helper must be reconciled, not replaced')
         status = runtime.status()
         _identity(status, node_id, old_build)
+        if not status.get('process_identity'):
+            raise RuntimeError('captured process creation time and executable required')
         directory.mkdir(mode=0o700)
-        data = {'params': params, 'state': 'preparing', 'created_at': time.time(), 'interrupted_outcomes_remain_unknown': True, 'original_history_modified': False,
+        data = {'params': params, 'state': 'preparing', 'created_at': time.time(),
+                'interrupted_outcomes_remain_unknown': True, 'original_history_modified': False,
+                'registered': None, 'captured_process': status['process_identity'],
                 'automatic_rollback_declared': manifest.get('compatibility', {}).get('automatic_rollback') is True}
-        def save(state, **fields):
-            data.update(state=state, **fields)
-            fixed.save(receipt, data)
-        save('preparing')
+        _save(receipt, data, 'preparing')
         try:
             candidate = stage(home, directory, manifest, Path(archive), old_build, target_build)
+            data['old_source_commit'] = fixed._checked_install(home / 'bin', old_build)['source_commit']
+            data['target_source_commit'] = manifest['source_commit']
         except Exception as exc:
-            save('preparation_failed', error=type(exc).__name__ + ': ' + str(exc))
+            _save(receipt, data, 'preparation_failed', error=type(exc).__name__ + ': ' + str(exc))
             return data
-        save('prepared')
-        # A fresh identity check precedes the first destructive action.
-        _identity(runtime.status(), node_id, old_build)
-        moved = False
-        interrupted = False
+        _save(receipt, data, 'prepared')
+        fresh = runtime.status()
+        _identity(fresh, node_id, old_build)
+        if fresh.get('process_identity') != status['process_identity']:
+            _save(receipt, data, 'unchanged', registered=None, error='process generation changed before interruption')
+            return data
         try:
-            save('interrupting')
-            if status.get('running'):
-                interrupted = True
-                runtime.stop(status)
+            _save(receipt, data, 'interrupting')
+            runtime.stop(fresh)
             with runtime.exclusive():
-                fixed._checked_install(home / 'bin', old_build)
-                save('switching')
-                os.replace(home / 'bin', directory / 'previous-bin')
-                moved = True
-                os.replace(candidate, home / 'bin')
-                save('verifying')
-            started = time.time()
-            runtime.start()
-            verified = runtime.verify(node_id, target_build, timeout, after=started)
-            save('succeeded', running_build_id=target_build, registered=True,
-                 running_pid=verified.get('pid'))
+                fixed._checked_install(home / 'bin', old_build, data['old_source_commit'])
+                _save(receipt, data, 'switching')
+                _move(home / 'bin', directory / 'previous-bin', hook, 'old_bin')
+                _move(candidate, home / 'bin', hook, 'candidate_bin')
+                _save(receipt, data, 'verifying')
+            start = runtime.start()
+            verified = runtime.verify(node_id, target_build, timeout, start=start)
+            _save(receipt, data, 'succeeded', running_build_id=target_build, registered=True,
+                  verified_process=verified.get('process_identity'))
         except Exception as exc:
-            save('restore_required', error=type(exc).__name__ + ': ' + str(exc))
+            _save(receipt, data, 'restore_required', registered=None, error=type(exc).__name__ + ': ' + str(exc))
             try:
-                if moved:
-                    current = runtime.status()
-                    if current.get('running'):
-                        _identity(current, node_id, target_build)
-                        runtime.stop(current)
-                    with runtime.exclusive():
-                        if (home / 'bin').exists():
-                            os.replace(home / 'bin', directory / 'failed-bin')
-                        fixed._checked_install(directory / 'previous-bin', old_build)
-                        os.replace(directory / 'previous-bin', home / 'bin')
-                if interrupted or moved:
-                    started = time.time()
-                    runtime.start()
-                    runtime.verify(node_id, old_build, timeout, after=data['created_at'])
-                save('restored', running_build_id=old_build, registered=True)
+                _restore(home, directory, data, runtime, timeout, hook)
             except Exception as restore:
-                save('needs_operator', restore_error=type(restore).__name__ + ': ' + str(restore))
+                _save(receipt, data, 'needs_operator', registered=None,
+                      restore_error=type(restore).__name__ + ': ' + str(restore))
         return data
 
 
@@ -219,6 +314,8 @@ def command(argv):
     from mino_scout.tools.update.http_fetch import fetch_json, download_file
     from mino_scout.tools.update.self_update import pick_manifest_item
     parser = argparse.ArgumentParser(prog='mino-scout maintenance-replace')
+    parser.add_argument('--home', required=True)
+    parser.add_argument('--recover', action='store_true')
     parser.add_argument('--maintenance-id', required=True)
     parser.add_argument('--original-operation-id', required=True)
     parser.add_argument('--node-id', required=True)
@@ -227,6 +324,13 @@ def command(argv):
     parser.add_argument('--release-tag', required=True)
     parser.add_argument('--interrupt-service', action='store_true', required=True)
     args = parser.parse_args(argv)
+    os.environ['MINO_SCOUT_HOME'] = args.home
+    os.environ['MINO_SCOUT_DEV_HOME'] = args.home
+    _bound_home(args.home)
+    if args.recover:
+        result = recover(args.home, maintenance_id=args.maintenance_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result['state'] in {'restored', 'unchanged', 'succeeded'} else 1
     # The release origin is the configured official repository; never accept a download URL.
     manifest = fetch_json(fixed.fixed_url(args.release_tag))
     if manifest.get('build_id') != args.build_id:
