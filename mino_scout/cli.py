@@ -434,6 +434,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status()
     if sub == "stop":
         return cmd_stop()
+    if sub == "maintenance-replace":
+        from mino_scout.tools.update.admin_maintenance import command
+        return command(raw[1:])
     if sub == "update":
         return cmd_update(raw[1:])
     if sub == "update-check":
