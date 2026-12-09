@@ -33,7 +33,7 @@ def worker(home):
             data = {'pid': os.getpid(), 'imported_version': build['build_id'].split('-')[0],
                     'process_build': build, 'updated_at': now,
                     'connection': {**connection, 'updated_at': now},
-                    'runtime_identity': {'config_dir': str(home), 'executable': sys.executable}}
+                    'runtime_identity': {'config_dir': str(home), 'executable': __import__('psutil').Process().exe()}}
             temp = home / 'sidecar.tmp'
             temp.write_text(json.dumps(data)); temp.replace(home / 'scout_runtime.json')
             time.sleep(.1)
@@ -57,7 +57,7 @@ def main():
     for fail in (False, True):
         with tempfile.TemporaryDirectory(prefix='mino-isolated-launchagent-') as directory:
             home = Path(directory); prepare(home)
-            (home / 'config.json').write_text(json.dumps({'scout_id': NODE}))
+            (home / 'config.json').write_text(json.dumps({'scout_id': NODE, **({'nexus_url':'https://fixture.invalid'} if args.helper else {})}))
             label = 'com.mino.fixture.admin.' + uuid.uuid4().hex
             job = domain + '/' + label
             os.environ.update(MINO_SCOUT_HOME=str(home), MINO_SCOUT_DEV_HOME=str(home))

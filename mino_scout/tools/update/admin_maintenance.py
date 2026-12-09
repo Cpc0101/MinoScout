@@ -30,6 +30,11 @@ class LocalRuntime:
             proc = psutil.Process(status['pid'])
             status['process_identity'] = {'pid': proc.pid, 'created': proc.create_time(),
                                           'exe': str(Path(proc.exe()).resolve())}
+            identity = status.get('running_identity') or {}
+            if (Path(identity.get('config_dir', '/missing')).resolve() != self.home.resolve()
+                    or str(Path(identity.get('executable', '/missing')).resolve()) != status['process_identity']['exe']
+                    or (status.get('connection') or {}).get('last_registered_at', 0) < status['process_identity']['created']):
+                raise RuntimeError('runtime sidecar is not bound to this process executable/generation/home')
         return status
 
     def stop(self, expected):
