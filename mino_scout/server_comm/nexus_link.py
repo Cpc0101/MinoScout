@@ -74,6 +74,8 @@ def pipe_call(pipe, request, timeout):
 
 
 _ACCOUNT_REJECTIONS = {
+    "account_claim_reconcile_required": ("claim_outcome_unknown", "原账号认领只读核对，不重放"),
+    "account_claim_unresolved": ("claim_outcome_unknown", "原槽位存在未知认领，不另领账号"),
     "resource_account_lease_held": ("account_occupied", "所需账号已被租用"),
     "account_queue_ahead": ("account_occupied", "所需账号正在为较早任务排队"),
     "resource_account_missing": ("no_eligible_account", "没有可用账号或原租约已失效"),
@@ -132,25 +134,29 @@ def call(case, capability: str, params: dict[str, Any], timeout: float) -> dict[
                 **({"task_id": case._recorder.task_id, "attempt_id": case._recorder.attempt_id} if case._recorder else {}), **params},
         timeout_sec=timeout,
     )
+    claim = ({key: params[key] for key in ("claim_request_id", "outer_request_id", "claim_ordinal")
+              if key in params} if account_call else {})
     try:
         reply = ask(request, timeout)
     except Exception as exc:
         code = exc.code if isinstance(exc, NexusCallbackError) else "nexus_transport_error"
         raise ScriptAbort("Nexus 回调传输失败（未重试）", reason_code=code, status="blocked",
                           details={"nexus_error": {"capability_id": capability,
-                                   "exception_type": type(exc).__name__, "outcome": "unknown"}}) from None
+                                   "exception_type": type(exc).__name__, "outcome": "unknown", **claim}}) from None
     if reply is None:
         raise ScriptAbort("Nexus 回调未取得应答（结果未知，未重试）",
                           reason_code="nexus_unreachable", status="blocked",
-                          details={"nexus_error": {"capability_id": capability, "outcome": "unknown"}})
+                          details={"nexus_error": {"capability_id": capability, "outcome": "unknown", **claim}})
     try:
         validate_reply(request, reply)
     except NexusCallbackError as exc:
-        raise ScriptAbort("Nexus 回调应答无效或身份不匹配", reason_code=exc.code, status="blocked") from None
+        raise ScriptAbort("Nexus 回调应答无效或身份不匹配", reason_code=exc.code, status="blocked",
+                          details={"nexus_error": {"capability_id": capability, "outcome": "unknown", **claim}}) from None
     status = str(getattr(getattr(reply, "status", None), "value", getattr(reply, "status", "")) or "")
     if status != "pass":
         if account_call:
             summary, diagnostic = _account_rejection(reply, case.run_id)
+            diagnostic.update(claim)
             raise ScriptAbort(summary, reason_code="nexus_rejected", status="blocked",
                               details={"nexus_error": diagnostic})
         from mino_scout.runtime.secret_redaction import sanitize

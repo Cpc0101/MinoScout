@@ -136,6 +136,7 @@ def run(core, payload, store, stop):
         os.chdir(fragment_output)
         case.output_dir = fragment_output
         case._debug_request_id = request
+        case._account_claim_sequence = 0
         case.stop = FragmentStop(stop, store, payload.task_id, payload.attempt_id, request)
         case.deadline = time.monotonic() + max(0, command["started_at"] + command["timeout_sec"] - time.time())
         case._latched_error = None

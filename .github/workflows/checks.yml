@@ -20,6 +20,7 @@ jobs:
       - run: python -B scripts/check_worker_start.py
       - run: python -B scripts/check_capacity_admission.py
       - run: python -B scripts/check_account_blocker.py
+      - run: python -B scripts/check_account_claim_receipts.py
       - run: python -B scripts/check_dynamic_account_stop_proof.py
       - run: python -B scripts/check_cli_dispatch.py
       - run: python -B scripts/check_case_lifecycle.py

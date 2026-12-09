@@ -93,7 +93,11 @@ def account(
             if not isinstance(rows, list) or any(not isinstance(row, dict) or set(row) - {"facet", "op", "value"} or not row.get("facet") or not row.get("op") for row in rows):
                 raise ScriptAbort("账号筛选条件无效", reason_code="account_requirements_invalid", status="blocked")
         params["requirements"] = filters
+    from mino_scout.server_comm.account_claims import identify
+    params.update(identify(case, wanted_slot))
     data = dict(case._callback("script.callback", params, 15) or {})
+    receipt = data.get("claim_receipt")
+    acknowledged = isinstance(receipt, dict) and receipt.get("claim_request_id") == params["claim_request_id"]
     from mino_scout.runtime.secret_redaction import remember
     for key in ("password", "otp", "token"):
         remember(data.get(key))
@@ -102,10 +106,14 @@ def account(
         raise ScriptAbort("这条用例没有租到账号", reason_code="resource_account_missing", status="blocked")
     if wanted_id and identity != wanted_id:
         raise ScriptAbort("Nexus 返回账号与 account_id 不一致", reason_code="account_identity_mismatch", status="blocked")
+    from mino_scout.server_comm.account_claims import received
+    received(case, {key: params[key] for key in ("claim_request_id", "outer_request_id", "claim_ordinal")}, acknowledged)
     case._mail_to = str(data.get("email") or "")
     policy = dict(data.get("login_policy") or {})
     result = SimpleNamespace(
         id=identity,
+        claim_request_id=params["claim_request_id"],
+        claim_receipt_supported=acknowledged,
         project_id=str(data.get("project_id") or ""),
         slot=str(data.get("slot") or wanted_slot),
         app_id=str(data.get("app_id") or app_id or ""),
