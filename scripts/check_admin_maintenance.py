@@ -30,13 +30,13 @@ class Runtime:
         started = time.time()
         previous = self.status().get('process_identity') if self.process else None
         if self.process and self.process.poll() is None:
-            return {'after': started, 'previous_process': previous}
+            return {'after': started, 'previous_process': previous, 'process_identity': self.status().get('process_identity')}
         self.loaded = json.loads((self.home / 'bin/app/mino_scout/BUILD.json').read_text())
         self.process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
         self.created = __import__('psutil').Process(self.process.pid).create_time()
         self.registered_at = time.time()
         self.starts += 1
-        return {'after': started, 'previous_process': previous}
+        return {'after': started, 'previous_process': previous, 'process_identity': self.status().get('process_identity')}
 
     def status(self):
         if self.process is None:

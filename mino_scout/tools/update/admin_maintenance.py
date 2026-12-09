@@ -80,7 +80,8 @@ class LocalRuntime:
         subprocess.run([str(exe), 'start'], env={**os.environ, 'MINO_SCOUT_HOME': str(self.home)},
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=30, check=True)
-        return {'after': started, 'previous_process': self._before_start}
+        return {'after': started, 'previous_process': self._before_start,
+                'process_identity': self.status().get('process_identity')}
 
     def verify(self, node, build, timeout, *, start):
         deadline = time.monotonic() + timeout
@@ -189,6 +190,8 @@ def _restore(home, directory, data, runtime, timeout, hook):
         return data
     if current.get('running'):
         _identity(current, node, target)
+        if not data.get('started_process') or current.get('process_identity') != data['started_process']:
+            raise RuntimeError('current target process was not bound to this maintenance start; no signal sent')
         runtime.stop(current)
     with runtime.exclusive():
         if current_path.exists():
@@ -298,7 +301,9 @@ def replace(home, *, maintenance_id, original_operation_id, node_id, old_build, 
                 _move(home / 'bin', directory / 'previous-bin', hook, 'old_bin')
                 _move(candidate, home / 'bin', hook, 'candidate_bin')
                 _save(receipt, data, 'verifying')
+            _save(receipt, data, 'starting_target', registered=None)
             start = runtime.start()
+            _save(receipt, data, 'verifying_target', started_process=start.get('process_identity'), registered=None)
             verified = runtime.verify(node_id, target_build, timeout, start=start)
             _save(receipt, data, 'succeeded', running_build_id=target_build, registered=True,
                   verified_process=verified.get('process_identity'))
