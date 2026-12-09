@@ -316,6 +316,7 @@ def command(argv):
     parser = argparse.ArgumentParser(prog='mino-scout maintenance-replace')
     parser.add_argument('--home', required=True)
     parser.add_argument('--recover', action='store_true')
+    parser.add_argument('--verification-timeout', type=int, choices=range(1,301), default=90)
     parser.add_argument('--maintenance-id', required=True)
     parser.add_argument('--original-operation-id', required=True)
     parser.add_argument('--node-id', required=True)
@@ -328,7 +329,7 @@ def command(argv):
     os.environ['MINO_SCOUT_DEV_HOME'] = args.home
     _bound_home(args.home)
     if args.recover:
-        result = recover(args.home, maintenance_id=args.maintenance_id)
+        result = recover(args.home, maintenance_id=args.maintenance_id, timeout=args.verification_timeout)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result['state'] in {'restored', 'unchanged', 'succeeded'} else 1
     # The release origin is the configured official repository; never accept a download URL.
@@ -350,6 +351,6 @@ def command(argv):
             original_operation_id=args.original_operation_id, node_id=args.node_id,
             old_build=args.expected_running_build, target_build=args.build_id,
             release_tag=args.release_tag, manifest=manifest, archive=archive,
-            allow_interrupt=args.interrupt_service)
+            allow_interrupt=args.interrupt_service, timeout=args.verification_timeout)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['state'] == 'succeeded' else 1

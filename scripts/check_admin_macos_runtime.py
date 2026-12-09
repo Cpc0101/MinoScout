@@ -42,9 +42,12 @@ def worker(home):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--worker-home', type=Path)
+    ap.add_argument('--helper', type=Path)
     ap.add_argument('--manifest', type=Path)
     ap.add_argument('--archive', type=Path)
     args = ap.parse_args()
+    if args.helper or os.environ.get('MINO_ADMIN_FIXTURE_FROZEN') == '1':
+        sys.frozen = True
     if args.worker_home:
         worker(args.worker_home); return
     from check_admin_crash_recovery import prepare
@@ -64,7 +67,7 @@ def main():
             plist = home / 'fixture.plist'
             plist.write_bytes(plistlib.dumps({'Label': label,
                 'ProgramArguments': [sys.executable, str(Path(__file__).resolve()), '--worker-home', str(home)],
-                'EnvironmentVariables': {'MINO_SCOUT_HOME': str(home), 'MINO_SCOUT_DEV_HOME': str(home)},
+                'EnvironmentVariables': {'MINO_SCOUT_HOME': str(home), 'MINO_SCOUT_DEV_HOME': str(home), 'MINO_ADMIN_FIXTURE_FROZEN': '1' if args.helper else '0'},
                 'RunAtLoad': True, 'KeepAlive': False,
                 'StandardErrorPath': str(home / 'worker.err')}))
             subprocess.run(['/bin/launchctl', 'bootstrap', domain, str(plist)], check=True)
@@ -98,10 +101,20 @@ def main():
                 assert runtime.status()['process_identity'] == captured['process_identity']
                 if fail:
                     (home / 'fail-target').touch()
-                result = admin.replace(home, maintenance_id='actual-localruntime', original_operation_id='original-expired',
-                    node_id=NODE, old_build=OLD, target_build=NEW, release_tag='v0.1.196',
-                    manifest=json.loads(args.manifest.read_text()), archive=args.archive, allow_interrupt=True,
-                    runtime=runtime, timeout=3)
+                if args.helper:
+                    completed = subprocess.run([str(args.helper), 'maintenance-replace', '--home', str(home),
+                        '--maintenance-id', 'actual-localruntime', '--original-operation-id', 'original-expired',
+                        '--node-id', NODE, '--expected-running-build', OLD, '--build-id', NEW,
+                        '--release-tag', 'v0.1.196', '--interrupt-service', '--verification-timeout', '3'],
+                        capture_output=True, text=True, timeout=180)
+                    if not completed.stdout.strip():
+                        raise RuntimeError(completed.stderr)
+                    result = json.loads(completed.stdout)
+                else:
+                    result = admin.replace(home, maintenance_id='actual-localruntime', original_operation_id='original-expired',
+                        node_id=NODE, old_build=OLD, target_build=NEW, release_tag='v0.1.196',
+                        manifest=json.loads(args.manifest.read_text()), archive=args.archive, allow_interrupt=True,
+                        runtime=runtime, timeout=3)
                 assert result['state'] == ('restored' if fail else 'succeeded'), result
                 final = runtime.status()
                 assert final['connection']['registered'] and final['connection']['connected']
