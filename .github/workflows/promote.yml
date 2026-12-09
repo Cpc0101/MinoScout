@@ -1,4 +1,4 @@
-name: Publish verified native artifacts
+name: Validate fixed Scout 197 artifacts without publication
 on:
   workflow_dispatch:
     inputs:
@@ -9,10 +9,10 @@ on:
 permissions:
   contents: read
 jobs:
-  publish:
+  validate:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       actions: read
     steps:
       - uses: actions/github-script@v8
@@ -24,6 +24,7 @@ jobs:
             if (!/^\d+$/.test(process.env.SOURCE_RUN)) throw new Error('Invalid run ID');
             const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN});
             if (run.conclusion !== 'success' || run.status !== 'completed' || run.event !== 'push' || run.head_branch !== 'main' || run.path !== '.github/workflows/release.yml' || run.head_repository.full_name !== `${context.repo.owner}/${context.repo.repo}`) throw new Error('Only successful main native builds can be promoted');
+            if (run.head_sha !== '6b5f4867db4b5b275f0b8289efa6d1a00d841ba7' || process.env.SOURCE_RUN !== '48218898242') throw new Error('Fixed candidate identity mismatch');
             core.setOutput('sha', run.head_sha);
       - uses: actions/checkout@v5
         with:
@@ -61,14 +62,23 @@ jobs:
           manifest = json.loads(pathlib.Path('dist/manifest.json').read_text())
           assert {(row['os'],row['arch']) for row in manifest['items']} == {('darwin','arm64'),('win32','x64'),('linux','x64')}
           PYCODE
-      - uses: softprops/action-gh-release@v3
+      - name: Verify fixed manifest identity without running candidate
+        run: |
+          python - <<'PYCODE'
+          import json,hashlib
+          from pathlib import Path
+          p=Path('dist/manifest.json');m=json.loads(p.read_text())
+          assert m['version']=='0.1.197' and m['source_commit']=='6b5f4867db4b5b275f0b8289efa6d1a00d841ba7'
+          assert m['build_id']=='0.1.197-6b5f4867db4b'
+          receipt={'ok':True,'source_run':48218898242,'source_commit':m['source_commit'],'build_id':m['build_id'],
+            'manifest_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'platforms':[[i['os'],i['arch']] for i in m['items']],
+            'all_package_bytes_and_sha256_verified':True,'published':False,'installed':False,'production_updated':False}
+          Path('candidate-receipt.json').write_text(json.dumps(receipt,indent=2))
+          print(json.dumps(receipt))
+          PYCODE
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          target_commitish: ${{ steps.source.outputs.sha }}
-          files: |
-            dist/*.zip
+          name: scout197-candidate-validation
+          path: |
+            candidate-receipt.json
             dist/manifest.json
-            packaging/bootstrap.sh
-            packaging/bootstrap.ps1
-          fail_on_unmatched_files: true
-          generate_release_notes: true
