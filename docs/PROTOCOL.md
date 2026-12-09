@@ -1629,3 +1629,13 @@ Scout `case.flow` 的 additive features 新增 `investigation_progress`、`autom
 ### 动态账号安全重排队（`dynamic_account_requeue_v1`）
 
 Scout 在 `case.execution` 上声明该能力时必须同时支持 `admission_store_v1`。Nexus 的可排队账号拒绝可含 `reason_detail.dynamic_account_retry_candidate=true`；这本身不授予重跑权限。对应的原 Scout 封存摘要可含 `dynamic_account_proof={contract,code,external_write}`；`contract` 为 `dynamic_account_requeue_v1`，`code` 是原拒绝码，`external_write` 为 `none` 或 `unconfirmed`。只有现有范围与记录库校验通过、原 worker 停止且（Web）浏览器关闭、两侧缺号证据一致且无外部写证据为 `none` 时，Nexus 才可按原执行单元重排队。停止进程本身不证明业务写入结果，未知写入不重放。
+
+### 账号认领请求回执（`account_claim_receipt_v1`）
+
+复用 `script.callback/op=account` 的 params，可带 `claim_request_id`（1..200字）、`outer_request_id`、`claim_ordinal`。Scout 在发送前持久写 `account/claim_intent`：inner ID 为 session、外层 debug request（正式执行为 session）和该外层的独立认领序号的 SHA256。相同载荷的重连/重复投递不得生成新 inner ID；同一外层多次独立认领使用不同序号。传输 Envelope.msg_id 和 IPC callback_request_id 只是应答匹配标识，不是认领标识。未收到有效账号响应的 slot 在 Scout 本地保持未知并禁止再次认领；重启恢复仍读原意图，不自动重放。
+
+Nexus 在调用分配逻辑前为 inner ID 持久保留 unknown 回执，分配时与账号租约/执行资源 fence 在同一事务写 allocated（不含凭据）。同 ID 重复调用不再执行分配，参数变化拒绝；同 slot 尚有 unknown 时拒绝新 ID。已绑定 slot 的明确返回核验原租约后补齐该次回执，不换号。响应中的 `claim_receipt` 表示该端支持回执，不是业务 PASS。历史未携带 inner ID 的调用保留旧行为，不倒造历史映射。
+
+`script.callback/op=account_claim_get` 按原 session/run/node/claim_request_id 只读核对；只允许原已认证节点连接且节点认证账号为原执行账号；不以节点 ID 代替账号授权。HTTP `GET /case-runner/account-claims/{session_id}/{claim_request_id}` / MCP `resource_account_claim_get` 只允许原执行账号，结束后仍可读，不依赖活动 admission。未记录返回 unknown/recorded=false，不推断未执行。allocated 是历史分配事实；lease_owner 保留原归属，current_lease_matches 仅比较当前租约字段，不保证租约仍有效；close 的 stop_confirmed/lease_released 不改变原 claim 结果。凭据不落回执、不在只读核对中返回。
+
+兼容发布先 Nexus 后 Scout。旧 Scout 到新 Nexus 不获得 retroactive 回执；新 Scout 到旧 Nexus 仍单次发送，claim_receipt_supported=false，未知后本地 slot fence 禁止第二次领用。旧端不能只读核对新回执，应先升级，不以缺回执重试。15 秒 Scout 回调、30 秒 Nexus 入站/SQLite busy、外层 debug 60 秒是独立预算；超时不证明请求是否提交、事务是否提交或所等待资源。迟到应答不能满足后续传输请求，不延长预算或自动补发。
