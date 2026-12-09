@@ -20,6 +20,13 @@ from mino_scout.runtime.records import scrub
 from mino_scout.runtime.workspaces import authoring_workspace, attempt_workspace, source_snapshot
 
 WEB_DEBUG_IDLE_SEC = 30 * 60
+DEBUG_IDLE_SEC = WEB_DEBUG_IDLE_SEC
+
+
+def _idle_timeout_sec(platform: str) -> float:
+    if platform == "web":
+        return WEB_DEBUG_IDLE_SEC
+    return DEBUG_IDLE_SEC if DEBUG_IDLE_SEC != 30 * 60 else WEB_DEBUG_IDLE_SEC
 
 
 class SnapshotImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -117,12 +124,12 @@ def run(core, payload, store, stop):
         "execution_kind": "debug", "run_purpose": "authoring", "workspace": str(root),
         "execution_workspace": str(work), "output_workspace": str(output), "debug_state": "ready"})
     config_hash = hashlib.sha256((root / "config.yaml").read_bytes()).hexdigest()
-    idle_deadline = time.monotonic() + WEB_DEBUG_IDLE_SEC
+    idle_deadline = time.monotonic() + _idle_timeout_sec(payload.platform)
     idle_expired = False
     while not stop.is_set() and not recorder.cancelled():
         command = commands.take(store, payload.task_id, payload.attempt_id)
         if not command:
-            if (payload.platform == "web" and time.monotonic() >= idle_deadline
+            if (time.monotonic() >= idle_deadline
                     and commands.close_idle(store, payload.task_id, payload.attempt_id)):
                 idle_expired = True
                 break
@@ -318,9 +325,14 @@ def run(core, payload, store, stop):
             receipt = commands.finish(store, payload.task_id, payload.attempt_id, request, outcome)
             store.update_metadata(payload.task_id, payload.attempt_id, {
                 "debug_state": "write_stopped" if case._debug_write_error else "ready", "debug_last_command": receipt})
-            idle_deadline = time.monotonic() + WEB_DEBUG_IDLE_SEC
+            idle_deadline = time.monotonic() + _idle_timeout_sec(payload.platform)
+    idle_summary = (
+        "Web 调试会话空闲超时，已退出；不产生正式测试结论"
+        if payload.platform == "web"
+        else f"{payload.platform} 调试会话空闲超时，已退出；不产生正式测试结论"
+    )
     return {"status": "cancelled",
             "reason_code": "debug_idle_timeout" if idle_expired else "debug_session_closed",
-            "summary": "Web 调试会话空闲超时，已退出；不产生正式测试结论" if idle_expired else "调试会话已结束；不产生正式测试结论",
+            "summary": idle_summary if idle_expired else "调试会话已结束；不产生正式测试结论",
             "execution_started": "unknown" if case._debug_write_error else "yes" if case.touched else "no",
             "resource_isolated": bool(case._debug_write_error)}

@@ -1567,6 +1567,70 @@ class App:
     def close(self) -> ActionResult:
         return self._device("close_app", {"package": self._package, "bundle": self._package, "bundle_id": self._package})
 
+    def reset_context(self) -> ActionResult:
+        """Web: close the current browser context and launch a fresh unauthenticated one.
+
+        Clears client-side cookies/storage without injecting saved auth snapshots.
+        Does not revoke server-side sessions or replace explicit product logout assertions.
+        """
+        if self._platform != "web":
+            raise ScriptAbort("reset_context 仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        closed = self.close()
+        if not closed.ok:
+            return closed
+        launched = self.launch()
+        if isinstance(launched.data, dict):
+            launched.data = {**launched.data, "context_reset": True}
+        return launched
+
+    def inspect_interactive(self, *, offset: int = 0, limit: int = 15, selector: str = "") -> ActionResult:
+        """Web: read-only, privacy-redacted paginated interactive DOM candidate inspector.
+
+        Includes roleless <a>, <button>, <input>, <textarea>, <select>, ARIA buttons/links/tabs
+        and tabindex/onclick elements, without reading input values or raw href query strings.
+        """
+        if self._platform != "web":
+            raise ScriptAbort("inspect_interactive 仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
+        if type(offset) is not int or offset < 0:
+            raise ScriptAbort("offset 必须是非负整数", reason_code="invalid_argument", status="blocked")
+        if type(limit) is not int or not 1 <= limit <= 30:
+            raise ScriptAbort("limit 必须在 1..30 之间", reason_code="invalid_argument", status="blocked")
+        root_selector = str(selector or "").strip()[:256]
+        js = (
+            "(function(off, lim, rootSel){"
+            "const root = rootSel ? document.querySelector(rootSel) : document;"
+            "if (!root) return JSON.stringify({total:0,offset:off,limit:lim,next_offset:off,has_more:false,items:[],root_found:false});"
+            "const sel = 'a,button,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],[tabindex]:not([tabindex=\"-1\"]),[onclick]';"
+            "const visible = (el) => { const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden'; };"
+            "const all = Array.from(root.querySelectorAll(sel)).filter(visible);"
+            "const tagId = (el) => { let s = el.tagName.toLowerCase(); if (el.id) s += '#' + el.id.slice(0,32); const r = el.getAttribute('role'); if (r) s += '[role=' + r.slice(0,20) + ']'; return s; };"
+            "const items = [];"
+            "let budget = 1750;"
+            "for (let i = off; i < all.length && items.length < lim; i++) {"
+            "  const el = all[i];"
+            "  const anc = []; let p = el.parentElement; for (let d = 0; p && d < 4; d++, p = p.parentElement) anc.push(tagId(p));"
+            "  const txt = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? '' : String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60);"
+            "  const row = {idx:i, tag:el.tagName.toLowerCase(), role:el.getAttribute('role')||'', type:el.getAttribute('type')||'', id:(el.id||'').slice(0,48), name:(el.getAttribute('name')||'').slice(0,48), testid:(el.getAttribute('data-testid')||'').slice(0,48), aria:(el.getAttribute('aria-label')||'').slice(0,60), text:txt, disabled:Boolean(el.disabled || el.getAttribute('aria-disabled')==='true'), ancestors:anc};"
+            "  const est = JSON.stringify(row).length + 2;"
+            "  if (items.length > 0 && budget - est < 0) break;"
+            "  budget -= est; items.push(row);"
+            "}"
+            "const next = off + items.length;"
+            "return JSON.stringify({total:all.length,offset:off,limit:lim,next_offset:next,has_more:next<all.length,items:items,root_found:true});"
+            f"}})({offset}, {limit}, {json.dumps(root_selector)})"
+        )
+        res = self.exec(js)
+        if res.ok and isinstance(res.data, dict):
+            stdout = res.data.get("stdout")
+            if isinstance(stdout, str) and stdout.strip():
+                try:
+                    parsed = json.loads(stdout)
+                    if isinstance(parsed, dict):
+                        res.data = {**res.data, "interactive": parsed}
+                except ValueError:
+                    pass
+        return res
+
     def kill(self) -> ActionResult:
         return self._device("kill_app", {"package": self._package, "bundle": self._package, "bundle_id": self._package})
 
@@ -2270,13 +2334,31 @@ class App:
                            executor_order=[_EXECUTOR[self._platform]], selected_impl={"executor": _EXECUTOR[self._platform]})
         started = time.perf_counter()
         router = getattr(self.core, "router", None)
+        def _save_stdout_artifact(full_text: str) -> dict[str, Any] | None:
+            recorder = self._case._recorder
+            if recorder is None or not isinstance(full_text, str):
+                return None
+            from mino_scout.runtime.secret_redaction import sanitize
+            redacted = str(sanitize(full_text))
+            encoded = redacted.encode("utf-8", errors="replace")
+            max_bytes = 4 * 1024 * 1024
+            capped = len(encoded) > max_bytes
+            if capped:
+                encoded = encoded[:max_bytes]
+            ref = dict(recorder.store.artifact(recorder.task_id, recorder.attempt_id, encoded, "text/plain; charset=utf-8"))
+            if capped:
+                ref["artifact_truncated"] = True
+                ref["artifact_max_bytes"] = max_bytes
+            return ref
+
         shared = {"write_stopped": lambda: bool(self._case._latched_error or self._case._debug_write_error)
                   or (getattr(self.core, "_record_connection_changed", None) is not None
                       and self.core._record_connection_changed.is_set())
                   or (getattr(self.core, "_record_connection", None) is not None
                       and not self.core._record_connection.is_set()),
                   "web_observer_sink": self._web_observer_sink,
-                  "network_guard": self._network_guard}
+                  "network_guard": self._network_guard,
+                  "stdout_artifact_sink": _save_stdout_artifact}
         if router is not None:
             result = router.dispatch(event, self._device_ref(), run_id=self.run_id, step_idx=self._seq,
                                      shared=shared)

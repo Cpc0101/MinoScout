@@ -243,6 +243,80 @@ class CaseFlow:
         self._name(name)
         return Phase(self, name, inputs, timeout_sec)
 
+    def wait_until(
+        self,
+        predicate,
+        *,
+        timeout_sec: float = 60.0,
+        interval_sec: float = 1.0,
+        progress_interval_sec: float = 10.0,
+        label: str = "wait",
+        on_progress=None,
+    ):
+        """Poll a read-only predicate with automatic throttled script/note heartbeats.
+
+        Respects case stop/deadline guards, never collides with the reserved ``phase``
+        note keyword, and returns ``(matched: bool, last_value)`` without inventing PASS.
+        """
+        if not callable(predicate):
+            raise ValueError("wait_predicate_not_callable")
+        if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or not 0 < timeout_sec <= 3600:
+            raise ValueError("wait_timeout_invalid")
+        if type(interval_sec) not in (int, float) or not math.isfinite(interval_sec) or not 0.1 <= interval_sec <= 60:
+            raise ValueError("wait_interval_invalid")
+        if (type(progress_interval_sec) not in (int, float)
+                or not math.isfinite(progress_interval_sec)
+                or not 2.0 <= progress_interval_sec <= 300):
+            raise ValueError("wait_progress_interval_invalid")
+        tag = str(label or "wait").strip()[:80] or "wait"
+        started = time.monotonic()
+        deadline = started + float(timeout_sec)
+        case_deadline = getattr(self.case, "deadline", None)
+        if isinstance(case_deadline, (int, float)) and case_deadline > 0:
+            deadline = min(deadline, float(case_deadline))
+        last_note_at = started
+        attempt = 0
+        last_value = None
+        stop_ev = getattr(self.case, "stop", None)
+        while True:
+            self.case._guard()
+            attempt += 1
+            last_value = predicate()
+            if last_value:
+                return True, last_value
+            now = time.monotonic()
+            if now >= deadline:
+                return False, last_value
+            if now - last_note_at >= float(progress_interval_sec):
+                last_note_at = now
+                extra = {}
+                if callable(on_progress):
+                    try:
+                        detail = on_progress(last_value)
+                        if isinstance(detail, dict):
+                            extra = {str(k): v for k, v in detail.items() if str(k) != "phase"}
+                    except Exception:
+                        extra = {}
+                try:
+                    self.case.nexus.note(
+                        f"Waiting: {tag}",
+                        progress_phase=tag,
+                        elapsed_ms=int((now - started) * 1000),
+                        attempt=attempt,
+                        **extra,
+                    )
+                except Exception:
+                    pass
+            sleep_for = min(float(interval_sec), max(0.0, deadline - time.monotonic()))
+            if sleep_for <= 0:
+                return False, last_value
+            if stop_ev is not None and hasattr(stop_ev, "wait"):
+                if stop_ev.wait(sleep_for):
+                    self.case._guard()
+                    return False, last_value
+            else:
+                time.sleep(sleep_for)
+
 
 class Phase(AbstractContextManager):
     def __init__(self, flow, name, inputs, timeout):
