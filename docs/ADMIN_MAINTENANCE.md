@@ -70,3 +70,17 @@ with observed registration, never a fabricated restored/registered=True result.
 isolated, unique temporary LaunchAgent. It verifies both target and fallback process
 creation times and rejects forged generation/executable tokens without signaling the
 live fixture. The fixture writes registration sidecars; this is not a real Nexus test.
+
+## Fixed full-tree administrator replacement
+
+The administrator helper additionally accepts an official combined package when runtime changes.
+It verifies the entire archive against the fixed platform item, requires declared runtime/app
+layer consistency and matching preserved browser, then stages both runtime and app in a cloned
+complete bin. The same complete-bin backup, process generation guards, atomic renames and verified
+restoration apply; this does not enable or declare ordinary updater automatic rollback.
+`--archive` selects a pre-staged local official combined file but does not bypass manifest origin,
+size, digest or installed identity checks. No source overlays enter the managed Scout installation;
+only the external helper contains administrator tooling.
+`check_admin_fulltree197.py` executes both actual frozen 196 and 197 identity commands in temporary
+installations, exercises successful full runtime/app replacement and forced target verification
+failure restoring 196. Registration in that fixture is simulated, not real Nexus.

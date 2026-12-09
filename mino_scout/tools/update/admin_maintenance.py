@@ -161,20 +161,37 @@ def stage(home, directory, manifest, archive, old_build, target):
         raise ValueError('node protocol mismatch')
     item = pick_manifest_item(manifest)
     app = item['layers']['app']
-    if archive.stat().st_size != app['bytes'] or _digest(archive) != app['sha256']:
-        raise ValueError('app artifact size or digest mismatch')
+    size, digest = archive.stat().st_size, _digest(archive)
+    combined = size == item['bytes'] and digest == item['sha256']
+    if not combined and (size != app['bytes'] or digest != app['sha256']):
+        raise ValueError('fixed complete/app artifact size or digest mismatch')
     current = home / 'bin'
     previous = fixed._checked_install(current, old_build)
     installed = parse_layers_txt((current / 'layers.txt').read_text()) or {}
-    if (installed.get('runtime') != app['requires_runtime']
-            or installed.get('browser') != app.get('requires_browser')):
-        raise ValueError('app-only administrator replacement requires matching runtime/browser')
+    if installed.get('browser') != app.get('requires_browser'):
+        raise ValueError('administrator replacement requires matching preserved browser')
+    if not combined and installed.get('runtime') != app['requires_runtime']:
+        raise ValueError('app-only administrator replacement requires matching runtime')
     payload = fixed.unpack(archive, directory / 'payload')
     incoming = parse_layers_txt((payload / 'layers.txt').read_text()) or {}
     if incoming.get('app') != app['key']:
         raise ValueError('artifact app layer differs from fixed manifest')
     candidate = directory / 'candidate-bin'
     shutil.copytree(current, candidate, symlinks=True)
+    if combined:
+        runtime_key = item['layers']['runtime']['key']
+        if incoming.get('runtime') != runtime_key or runtime_key != app['requires_runtime']:
+            raise ValueError('complete artifact runtime/app contract mismatch')
+        if not (payload / 'runtime').is_dir():
+            raise ValueError('complete artifact has no runtime payload')
+        for child in list(candidate.iterdir()):
+            if child.name not in {'app', 'ms-playwright', 'layers.txt'}:
+                fixed.remove_staged(child)
+        for child in (payload / 'runtime').iterdir():
+            if child.name in {'app', 'ms-playwright', 'layers.txt'}:
+                raise ValueError('runtime payload crosses layer boundary')
+            fixed.copy_path(child, candidate / child.name)
+        installed['runtime'] = runtime_key
     shutil.rmtree(candidate / 'app')
     shutil.copytree(payload / 'app', candidate / 'app', symlinks=False)
     (candidate / 'layers.txt').write_text(''.join(f'{k} {v}\n' for k, v in {**installed, 'app': app['key']}.items()))
@@ -378,6 +395,7 @@ def command(argv):
     from mino_scout.tools.update.self_update import pick_manifest_item
     parser = argparse.ArgumentParser(prog='mino-scout maintenance-replace')
     parser.add_argument('--home', required=True)
+    parser.add_argument('--archive', type=Path, help='Pre-staged official complete archive; manifest digest is mandatory')
     parser.add_argument('--recover', action='store_true')
     parser.add_argument('--verification-timeout', type=int, choices=range(1,301), default=90)
     parser.add_argument('--maintenance-id', required=True)
@@ -402,7 +420,7 @@ def command(argv):
     if manifest.get('build_id') != args.build_id:
         raise ValueError('release tag does not contain the requested fixed build')
     item = pick_manifest_item(manifest)
-    layer = item['layers']['app']
+    layer = item  # Administrator replacement stages the full fixed runtime/app package.
     from urllib.parse import urlsplit
     origin = urlsplit(fixed.fixed_url(args.release_tag))
     url = urlsplit(layer['url'])
@@ -410,8 +428,9 @@ def command(argv):
             or not url.path.startswith(origin.path.rsplit('/', 1)[0] + '/')):
         raise ValueError('artifact URL is not in the fixed official release')
     with tempfile.TemporaryDirectory(prefix='scout-admin-artifact-') as directory:
-        archive = Path(directory) / 'app.zip'
-        download_file(layer['url'], archive)
+        archive = args.archive or (Path(directory) / 'complete.zip')
+        if args.archive is None:
+            download_file(layer['url'], archive)
         result = replace(config_dir(), maintenance_id=args.maintenance_id,
             original_operation_id=args.original_operation_id, node_id=args.node_id,
             old_build=args.expected_running_build, target_build=args.build_id,
