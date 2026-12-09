@@ -33,7 +33,7 @@ class LocalRuntime:
             identity = status.get('running_identity') or {}
             if (Path(identity.get('config_dir', '/missing')).resolve() != self.home.resolve()
                     or str(Path(identity.get('executable', '/missing')).resolve()) != status['process_identity']['exe']
-                    or (status.get('connection') or {}).get('last_registered_at', 0) < status['process_identity']['created']):
+                    or (status.get('connection') or {}).get('updated_at', 0) < status['process_identity']['created']):
                 raise RuntimeError('runtime sidecar is not bound to this process executable/generation/home')
         return status
 
