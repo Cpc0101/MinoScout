@@ -60,13 +60,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
+        if: runner.os == 'macOS'
         with:
           python-version: '3.12'
       - if: runner.os == 'macOS'
         run: python -m pip install psutil && python scripts/check_managed_crash_rollback.py
-      - name: Verify rollback with the hosted VM systemd
-        if: runner.os == 'Linux'
-        run: |
-          test "$(cat /proc/1/comm)" = systemd
-          python -m pip install psutil
-          sudo -n "$(command -v python)" -B scripts/check_managed_crash_rollback.py
+      - if: runner.os == 'Linux'
+        run: bash scripts/check_linux_managed_crash.sh
