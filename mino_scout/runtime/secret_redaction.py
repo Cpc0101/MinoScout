@@ -8,13 +8,15 @@ import threading
 from typing import Any
 
 _lock = threading.RLock()
-_values: set[str] = set()
+_values: dict[str, None] = {}
 _ordered_values: tuple[str, ...] | None = None
 _otp_key = os.urandom(32)
 _otp_values: dict[bytes, None] = {}
 _otp_hashes: frozenset[bytes] = frozenset()
 _otp_pattern = re.compile(r"[0-9]{4,8}")
 _digit_run = re.compile(r"[0-9]{4,}")
+_MIN_COLD_SECRET_LEN = 12
+_COLD_SUFFIX_MAX_LEN = 16
 class _FingerprintSet:
     """Fixed memory, append-only; false positives only cause additional redaction."""
     def __init__(self):
@@ -38,16 +40,20 @@ class _FingerprintSet:
 
 
 _sensitive_runs = _FingerprintSet()
-_cold_prefixes: dict[int, _FingerprintSet] = {}
+_cold_suffixes: dict[int, _FingerprintSet] = {}
 _cold_otps = _FingerprintSet()
 _has_cold_otps = False
 
 
-def _remember_cold(value):
-    size = min(8, len(value))
-    if size not in _cold_prefixes:
-        _cold_prefixes[size] = _FingerprintSet()
-    _cold_prefixes[size].add(value[:size])
+def _remember_cold(value: str) -> None:
+    if len(value) < _MIN_COLD_SECRET_LEN:
+        return
+    size = min(_COLD_SUFFIX_MAX_LEN, len(value))
+    if size not in _cold_suffixes:
+        _cold_suffixes[size] = _FingerprintSet()
+    # Suffixes of tokens/JWTs/API keys carry high entropy unlike shared prefixes
+    # such as "Bearer ", "eyJhbGci", "sk-proj-", or "https://".
+    _cold_suffixes[size].add(value[-size:])
 
 _keys = {"password", "passwd", "secret", "secret_value", "api_key", "access_token", "authorization"}
 _opaque_keys = {"credential", "storage_state", "session_storage"}
@@ -59,13 +65,21 @@ def remember(value: Any) -> None:
         from mino_scout.tools.keep_alive.log import current_run_id
         digest = hmac.digest(_otp_key, value.encode("ascii"), "sha256") if _otp_pattern.fullmatch(value) else None
         with _lock:
-            if digest not in _otp_hashes and value not in _values:
-                if len(value) > 4096:
+            if digest not in _otp_hashes:
+                if value in _values:
+                    # Refresh recency in LRU order.
+                    del _values[value]
+                    _values[value] = None
+                elif len(value) > 4096:
                     _remember_cold(value)
                 else:
-                    if len(_values) >= 256:
-                        _remember_cold(_values.pop())
-                    _values.add(value)
+                    while len(_values) >= 256:
+                        victim = next((item for item in _values if len(item) >= _MIN_COLD_SECRET_LEN), None)
+                        if victim is None:
+                            victim = next(iter(_values))
+                        del _values[victim]
+                        _remember_cold(victim)
+                    _values[value] = None
                     _ordered_values = None
             _sensitive_runs.add(current_run_id.get())
 
@@ -79,7 +93,7 @@ def remember_otp(value: Any) -> None:
     digest = hmac.digest(_otp_key, value.encode("ascii"), "sha256")
     with _lock:
         if value in _values:
-            _values.discard(value)
+            del _values[value]
             _ordered_values = None
         _otp_values.pop(digest, None)
         _otp_values[digest] = None
@@ -120,11 +134,17 @@ def sanitize(value: Any) -> Any:
                 _ordered_values = tuple(sorted(_values, key=len, reverse=True))
             secrets = _ordered_values
             otps = _otp_hashes
-            cold_lengths = tuple(_cold_prefixes.items())
+            cold_lengths = tuple(_cold_suffixes.items())
             cold_otps = _has_cold_otps
-        for size, prefixes in cold_lengths:
-            if any(value[i:i + size] in prefixes for i in range(len(value) - size + 1)):
-                return "[REDACTED]"
+        if cold_lengths:
+            def redact_cold_token(match):
+                token = match[0]
+                tlen = len(token)
+                for size, suffixes in cold_lengths:
+                    if tlen >= size and any(token[i:i + size] in suffixes for i in range(tlen - size + 1)):
+                        return "[REDACTED]"
+                return token
+            value = re.sub(r"\S{12,}", redact_cold_token, value)
         if otps or cold_otps:
             def redact_otp(match):
                 digits = match[0].encode("ascii")

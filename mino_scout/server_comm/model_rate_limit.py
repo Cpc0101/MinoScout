@@ -77,7 +77,8 @@ def _secure(path, *, directory):
 class ModelRateLimiter:
     def __init__(self, directory=None, *, burst=_BURST, rate=None):
         if rate is None:
-            rate = float(os.environ.get("MINO_SCOUT_MODEL_RATE_PER_SECOND", _RATE))
+            raw_rate = str(os.environ.get("MINO_SCOUT_MODEL_RATE_PER_SECOND", "")).strip()
+            rate = float(raw_rate) if raw_rate else _RATE
         if not (type(burst) is int and 1 <= burst <= 8 and type(rate) in (int, float) and 0 < rate <= 20):
             raise ValueError("invalid model limiter parameters")
         self.directory = Path(directory) if directory is not None else None
@@ -288,7 +289,8 @@ class ModelRateLimiter:
             connection.execute("UPDATE bucket SET penalty=? WHERE scope=?", (until, scope))
             self._touch(connection, now, wall)
 
-        until = min(deadline, time.monotonic() + _LOCK_RETRY)
+        # Persist provider 429 cooldown even if the caller's request deadline just expired.
+        until = max(deadline, time.monotonic()) + _LOCK_RETRY
         while True:
             try:
                 self._tx(save)

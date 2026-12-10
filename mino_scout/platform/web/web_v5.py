@@ -309,8 +309,9 @@ class WebV5Runtime:
         self._prune_at = now + 1.0
         live = self._live_runs_locked()
         for run, (expires, unknown) in list(self.closed_runs.items()):
-            if not unknown and expires <= now and run not in live and self._terminal(run):
-                self.closed_runs.pop(run)
+            if expires <= now and run not in live and self._terminal(run):
+                if not unknown or self._retain_terminal is not None:
+                    self.closed_runs.pop(run)
 
     def _new_run_forbidden_locked(self) -> bool:
         # Active/queued v5 runs reserve a future closed-run entry.

@@ -19,7 +19,7 @@
 | 端点 | 正式 `wss://<nexus-public-host>/node`，由明确配置的公网 HTTPS origin 派生 |
 | 环境 | 正式无本机服务默认值；开发仅 `ws://127.0.0.1:50101/node`，配置、凭据与数据目录独立 |
 | 鉴权 | 首帧 `REGISTER` 携带 `token`（配对时由 Nexus 下发）。Nexus 校验失败即关闭连接，close code `1008` |
-| 重连 | Scout 侧指数退避（1s → 2s → 4s → … 上限 30s），无限重试 |
+| 重连 | Scout 侧指数退避（1s → 2s → 4s → … 上限 30s），无限重试；Nexus 停机主动发 close code `1012` 触发快速重连 |
 | 心跳 | Scout 每 15s 发 `HEARTBEAT`；Nexus 45s 未收到视为节点掉线 |
 | 大载荷 | 截图以 base64 放在 JSON 里。单帧上限 32 MiB；超限时 Scout 必须降质重发而不是分片 |
 
@@ -75,7 +75,7 @@
 {
   "node_id": "3f8a1c0e9b2d4f71",
   "token": "<pair-token>",
-  "platform": "darwin",
+  "host_os": "darwin",
   "arch": "arm64",
   "scout_version": "0.1.0",
   "protocol_version": 2,
@@ -183,7 +183,7 @@ Scout 重装保留 `scout_id` 和已有长期 token，先以 `pending_install_to
 
 `runtime_capabilities` 可省略。省略表示这台正在运行的进程没有上报输入契约，Nexus 不凭版本号猜测它是否支持当前焦点输入。列表只含执行器实际实现的组合；`REGISTER` 与 `HEARTBEAT` 使用同一份列表，心跳带上它，重启后的新进程才会被当成支持新契约。输入合同使用 `supported_combinations`（`target_mode` + `write_modes`）；未知附加字段可忽略，不放宽已知模式或平台校验。Web 执行合同必须恰好有一条 `id=web.capabilities`、`executor=playwright`、`platform=web`、整数 `contract_version=1` 的记录。Web 和 `api.testing` 的 `features` 是最多 64 个非空、不重复、每项最多 128 字符的字符串列表，必须包含对应 v1 基线（`WEB_CAPABILITIES_V1_REQUIRED` / `API_TESTING_FEATURES_V1_REQUIRED`），顺序不限；未知附加项不授予任何已知动作，也不影响注册。Web 合同缺失、重复、格式畸形或字段不合法时返回 `web_runtime_capability_required`；能力集合缺少基线或不能满足当前请求时返回 `web_runtime_capability_unsupported`。两者都在设备动作前以 `execution_started=no` 拒绝，不能靠 Scout 版本号猜测支持。添加能力时保持 v1 基线不变；严格比较完整集合的既有旧端应先升级兼容读取再开启新增广播。
 
-`device_delta` 只报**变化**的设备；无变化时可省略。Nexus 据此更新连通性，并在下一次组装菜单时生效。权威设备状态以心跳为准；`EXECUTE node.device_*` 是即时通知。
+`device_delta` 只报**变化**的设备；无变化时可省略。Nexus 排队合并未消费心跳时，标量快照取最新帧，但**必须按设备 `sn` 合并 `device_delta`**，不得用后续空增量帧覆盖尚未落库的设备变化。权威设备状态以心跳为准；`EXECUTE node.device_*` 是即时通知。
 
 ### 4.4 `EXECUTE`（双向，ACK 必须，幂等）
 
@@ -841,7 +841,12 @@ Nexus scout_updates 表持久保存 operation/参数/等待截止/门禁和最�
 已准入批次继续，RouterProxy 每次发送核对冻结 device_targets/allowed_node_ids。
 准备操作同门禁，已运行和未确认 IDE 操作阻止安装；未派发排队项不算活动项。
 默认等待1800秒；取消/过期只释放本操作，派发后不按等待期限强杀。
-派发记录先落库；重启及重注册后查询原操作，结果未知不重复安装。
+派发记录先落库（同时固化派发前的 `baseline_process_generation`）；重启及重注册后查询原操作，结果未知不重复安装。
+首次派发前以同一操作的只读 status 核对已认证连接的 RESULT.execution_identity，并记录当前运行的基线 build。
+needs_operator 不做后台轮询；显式查询原节点、原操作时才核验。终态的目标 build 必须等于原申请。
+成功须 helper 已核验的 build 与当前节点/连接/进程实际加载的 build 均为目标；自动回滚须二者等于派发前记录的基线且等于回执 previous_build_id。
+failed 仅在以下两种有证明情形且具备当前认证连接身份时可解除门禁：（1）`helper_launch_fenced`、`execution_started=no`；（2）显式 `reconcile-unstarted` 核验当前连接仍为派发前同一 `baseline_process_generation` 且运行基线一致，Scout 在本机 `install.lock` 内确认原操作从未创建且无其他安装、写入 `unstarted_fenced`（`execution_started=no`）终止围栏防延迟重放。
+不满足上述证明（如进程代次已变、旧回执缺失必要字段或回滚无原始基线）时继续保留门禁；不得据此重派、改写原回执或手工删数据库行。
 
 Scout 在同一锁内核对设备/IDE 活动及隔离 lane，再封闭本地新操作。
 独立助手使用保留 runtime/app，等待原 PID+create_time 退出，持有运行锁后安装。
@@ -849,7 +854,8 @@ Scout 在同一锁内核对设备/IDE 活动及隔离 lane，再封闭本地新�
 app requires_runtime/requires_browser 必须通过；只接受声明已验证 rollback_build_ids 的组合。
 暂存树替换后保留 previous-bin，配置/凭据不参与替换。未知或中断保留 needs_operator。
 运行确认使用进程启动时捕获的 BUILD，通过已连接 Scout 的 status 回执完成；磁盘版本不算成功。
-新版启动失败先协作停止，确认退出后回退保留旧层；失败不得强杀或删除维护记录。
+新版进程崩溃、未拉起、运行 build 不符或收到 `registration_rejected` 时先协作停止，确认退出后回退保留旧层；失败不得强杀或删除维护记录。
+若新版进程存活、受管归属一致、本地 sidecar 新鲜且运行 build 严格匹配目标，仅因控制面暂不可达（如 Nexus 重部署，处于 `connecting`/`disconnected`/`registering`）尚未完成注册，则保留运行进程于 `verifying`（`phase=awaiting_control_plane`），不误判坏包回滚，待控制面恢复重连后通过原操作 `status` 自动完成在线核验。
 CLI update-recover <operation_id> 仅恢复原旧层，不重下或重放安装；助手锁防并发恢复。
 update-status <operation_id> 只读，不能自行宣布在线核验通过。
 

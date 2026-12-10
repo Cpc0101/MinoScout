@@ -118,7 +118,10 @@ class AssetCache:
             if handle is not None:
                 # A dead worker releases its OS lock; no active input copy is evicted.
                 handle.close()
-                shutil.rmtree(directory)
+                try:
+                    shutil.rmtree(directory)
+                except OSError:
+                    continue
 
     def _files(self):
         return [path for folder in ("library", "pending", "scratch") for path in (self.root / folder).rglob("*") if path.is_file()]

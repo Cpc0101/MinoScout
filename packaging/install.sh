@@ -396,27 +396,38 @@ elif [[ "$(uname -s)" == "Darwin" ]]; then
 elif command -v systemctl >/dev/null 2>&1; then
   if [[ "$(id -u)" -eq 0 ]]; then
     UNIT="/etc/systemd/system/mino-scout.service"
+    WANTED_BY="multi-user.target"
+    ROOT_WANTS="Wants=network-online.target"
   else
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
     UNIT="$UNIT_DIR/mino-scout.service"
+    WANTED_BY="default.target"
+    ROOT_WANTS=""
   fi
+  SERVICE_PATH="${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
   cat > "$UNIT" <<EOF
 [Unit]
 Description=Mino Scout
 After=network-online.target
+${ROOT_WANTS}
 
 [Service]
 Type=simple
 ExecStart=${BIN} service-run
 WorkingDirectory=${PREFIX}
 Environment="MINO_SCOUT_HOME=${PREFIX}"
+Environment="HOME=${HOME}"
+Environment="PLAYWRIGHT_BROWSERS_PATH=${PREFIX}/bin/ms-playwright"
+Environment="PATH=${SERVICE_PATH}"
+${SSL_CERT_FILE:+Environment="SSL_CERT_FILE=${SSL_CERT_FILE}"}
+${REQUESTS_CA_BUNDLE:+Environment="REQUESTS_CA_BUNDLE=${REQUESTS_CA_BUNDLE}"}
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
 
 [Install]
-WantedBy=default.target
+WantedBy=${WANTED_BY}
 EOF
   if [[ "$(id -u)" -eq 0 ]]; then
     systemctl daemon-reload

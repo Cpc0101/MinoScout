@@ -80,8 +80,12 @@ class RequestGuard:
     def _archived(self, key):
         if self._archive is None or key is None or key[2] is not None:
             return None
-        row = self._archive.execute("SELECT sn, device_write, proven, boundary FROM retired WHERE run=? AND step=?",
-                                    (key[0], str(key[1]))).fetchone()
+        try:
+            row = self._archive.execute("SELECT sn, device_write, proven, boundary FROM retired WHERE run=? AND step=?",
+                                        (key[0], str(key[1]))).fetchone()
+        except sqlite3.Error:
+            self._archive_full = self._latches_unavailable = True
+            return None
         return None if row is None else dict(expired=True, sn=row[0], device_write=bool(row[1]),
                                              completion_proven=bool(row[2]), completion_boundary=row[3])
 
@@ -233,9 +237,13 @@ class RequestGuard:
             if run_id in self.runs:
                 return dict(self.runs[run_id])
             if self._archive is not None:
-                row = self._archive.execute("SELECT state FROM latches WHERE run=?", (run_id,)).fetchone()
-                if row:
-                    return json.loads(row[0])
+                try:
+                    row = self._archive.execute("SELECT state FROM latches WHERE run=?", (run_id,)).fetchone()
+                except sqlite3.Error:
+                    self._latches_unavailable = self._archive_full = True
+                else:
+                    if row:
+                        return json.loads(row[0])
             if self._latches_unavailable:
                 return {"state": "write_stopped", "reason_code": "request_history_capacity", "action_ref": {}}
             return {}

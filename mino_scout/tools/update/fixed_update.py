@@ -138,6 +138,47 @@ def status(opid, running=None):
     return result
 
 
+def fence_unstarted(opid, build_id, *, running=None):
+    """Write a terminal tombstone when proving an operation never started on this node.
+
+    Must execute under install.lock. If the operation directory already exists,
+    never overwrite it — return the real persisted receipt instead.
+    """
+    with lock():
+        old = read(opid)
+        if old:
+            return receipt(old)
+        other = active()
+        if other:
+            return {"operation_id": opid, "state": "busy", "reason_code": "other_update_active",
+                    "reason": "已有未完成更新：" + str(other.get("operation_id") or "")}
+        current_build = running if isinstance(running, dict) else loaded_build()
+        previous = str(current_build.get("build_id") or "")
+        if not previous or current_build.get("dirty") is not False:
+            raise RuntimeError("当前运行进程缺少洁净 BUILD 身份，无法签发未开始围栏")
+        current = config_dir() / "bin"
+        if getattr(sys, "frozen", False):
+            installed_build = json.loads((current / "app/mino_scout/BUILD.json").read_text())
+            if any(installed_build.get(key) != current_build.get(key) for key in ("build_id", "source_commit", "dirty")):
+                raise RuntimeError("磁盘安装与当前进程身份不一致，拒绝签发未开始围栏")
+        directory = op_path(opid)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        now = time.time()
+        data = {
+            "operation_id": opid,
+            "build_id": str(build_id or ""),
+            "previous_build_id": previous,
+            "state": "failed",
+            "phase": "unstarted_fenced",
+            "execution_started": "no",
+            "reason": "已在本机安装锁内确认该操作从未创建且无其他安装，已写入终止围栏防止延迟重放",
+            "created_at": now,
+            "retention": {"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": now},
+        }
+        write(data)
+        return receipt(data)
+
+
 def _matches_child(data, pid, created):
     return (data.get("child_pid") == pid and data.get("child_created") == created
             and data.get("state") in {"verifying", "rollback_verifying"})
@@ -171,6 +212,35 @@ def registration_matches(side, *, pid, created, now):
                 and created <= float(connection.get("last_registered_at", 0)) <= now
                 and max(created, now - 90) <= float(side.get("updated_at", 0)) <= now)
     except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _candidate_locally_healthy(data, pid, created, *, rollback: bool) -> bool:
+    """True when the candidate process is alive with the exact target build and
+    actively retrying connection (not registration_rejected) while Nexus is down."""
+    from mino_scout.tools.keep_alive.runtime_sidecar import read_runtime_sidecar
+    try:
+        proc = psutil.Process(pid)
+        if proc.create_time() != created or not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        side = read_runtime_sidecar(expect_pid=pid)
+        if not isinstance(side, dict) or side.get("pid") != pid:
+            return False
+        now = time.time()
+        if not (max(created, now - 90) <= float(side.get("updated_at", 0)) <= now):
+            return False
+        conn = side.get("connection") or {}
+        if not isinstance(conn, dict):
+            return False
+        if conn.get("state") not in {"connecting", "disconnected", "registering"}:
+            return False
+        running = side.get("process_build") or {}
+        expected = data["previous_build_id"] if rollback else data["build_id"]
+        commit = data.get("previous_source_commit" if rollback else "source_commit")
+        return (running.get("build_id") == expected
+                and running.get("dirty") is False
+                and (not commit or running.get("source_commit") == commit))
+    except (OSError, ValueError, TypeError, psutil.Error):
         return False
 
 
@@ -539,6 +609,13 @@ def _start_and_verify(data, rollback=False):
         if child.poll() is not None:
             break
         time.sleep(1)
+    if child.poll() is None and _candidate_locally_healthy(data, child.pid, created, rollback=rollback):
+        with lock():
+            write(read(data["operation_id"]),
+                  state="rollback_verifying" if rollback else "verifying",
+                  phase="awaiting_control_plane",
+                  reason="新版进程健康且本地 build 匹配，控制面暂不可达；保留运行进程等待重连后自动完成在线核验")
+        return "awaiting_control_plane"
     from mino_scout.tools.keep_alive.process_control import request_local_stop
     if child.poll() is None:
         try:
@@ -563,7 +640,15 @@ def _start_managed_and_verify(data, service, *, rollback):
         subprocess.run(service.command("reset-failed"), check=False, capture_output=True, timeout=15)
     start_error = None
     try:
-        requested_at = service.bootstrap() if not service.systemd and data.get("service_booted_out") else service.start()
+        if not service.systemd and data.get("service_booted_out"):
+            unload_deadline = time.monotonic() + 5
+            while not service.unloaded() and time.monotonic() < unload_deadline:
+                time.sleep(.1)
+            requested_at = service.bootstrap()
+            with lock():
+                write(read(opid), service_booted_out=False)
+        else:
+            requested_at = service.start()
     except subprocess.CalledProcessError as exc:
         start_error = exc
     deadline = time.monotonic() + (120 if start_error is None else 0)
@@ -599,18 +684,31 @@ def _start_managed_and_verify(data, service, *, rollback):
                 candidate_exited = True
                 break
         time.sleep(.4)
+    if (not candidate_exited and start_error is None and candidate is not None
+            and service.owns(candidate[0].pid)
+            and _candidate_locally_healthy(data, candidate[0].pid, candidate[1], rollback=rollback)):
+        with lock():
+            write(read(opid),
+                  state="rollback_verifying" if rollback else "verifying",
+                  phase="awaiting_control_plane",
+                  reason="新版进程健康且本地 build 匹配，控制面暂不可达；保留运行进程等待重连后自动完成在线核验")
+        return "awaiting_control_plane"
     if candidate_exited and not rollback:
         with lock():
             write(read(opid), candidate_exit={"pid": candidate[0].pid, "created_at": candidate[1],
                                               "observed_at": time.time(), "service_owner": service.kind})
     # Disable KeepAlive / Restart=on-failure before touching the installed bin.
-    subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=30)
+    stopped_res = subprocess.run(service.command("stop"), check=False, capture_output=True, timeout=30)
+    if stopped_res.returncode != 0 and (service.systemd or not service.unloaded()):
+        if start_error is None:
+            raise subprocess.CalledProcessError(stopped_res.returncode, service.command("stop"), stopped_res.stdout, stopped_res.stderr)
     if not service.systemd:
         with lock():
             write(read(opid), service_booted_out=True)
     if service.main_pid():
         raise RuntimeError("服务进程未确认停止，不切换安装目录")
-    _startup_failure(opid, "服务未完成连接及运行版本核验", rollback)
+    reason = f"服务启动失败 ({start_error.returncode})" if start_error is not None else "服务未完成连接及运行版本核验"
+    _startup_failure(opid, reason, rollback)
     return False
 
 
@@ -679,7 +777,8 @@ def _helper(opid, *, recover=False):
                             write(data, state="restarting", phase="switched")
         finally:
             run_lock.release()
-        if _start_and_verify(data, rollback=recover):
+        outcome = _start_and_verify(data, rollback=recover)
+        if outcome:
             return 0
         if recover:
             raise RuntimeError("旧版未能重新连接，保留人工维护状态")

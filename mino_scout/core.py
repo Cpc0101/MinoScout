@@ -310,6 +310,17 @@ class ScoutCore:
         try:
             if params.get("action") == "status":
                 data = updates.status(opid, self._loaded_build)
+            elif params.get("action") == "fence_unstarted":
+                with self._lock:
+                    busy_detail = None
+                    if self._update_busy:
+                        busy_detail = {"reason_code": "scout_updating", "reason": "已有更新正在准备或等待退出"}
+                    elif self._update_io or self._sleep_transition or self._shutting_down:
+                        busy_detail = {"reason_code": "update_io_active", "reason": "节点正在执行升级或维护 I/O"}
+                if busy_detail is not None:
+                    data = {"operation_id": opid, "state": "busy", **busy_detail}
+                else:
+                    data = updates.fence_unstarted(opid, str(params.get("build_id", "")), running=self._loaded_build)
             else:
                 old = updates.read(opid)
                 if old:
@@ -497,13 +508,15 @@ class ScoutCore:
                 raise
         else:
             serial = _android_execute_serial(req, node_id=self.node_id)
+            canonical_cap = _canonical_cap(req.capability_id)
             native = (req.platform in {"ios", "mac", "win"}
-                      and not _canonical_cap(req.capability_id).startswith(("node.", "plugin."))
-                      and req.capability_id not in {"probe", "cancel_run", "write_stop_status"})
+                      and not canonical_cap.startswith(("node.", "plugin."))
+                      and canonical_cap not in {"probe", "cancel_run", "write_stop_status"})
             if serial or native:
                 registry = native_activity if native else android_device_activity
                 key_sn = native_key(req.platform, req.device_id or req.sn, req.device_hint) if native else serial
-                android_claim = registry.claim(key_sn, observation=req.capability_id in {"screenshot", "hierarchy", "probe_device_state"})
+                observation_caps = {"screenshot", "hierarchy", "probe_device_state", "get_foreground_app"}
+                android_claim = registry.claim(key_sn, observation=canonical_cap in observation_caps)
                 if android_claim is None:
                     result = make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
                         executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="设备正在使用或已隔离",
@@ -531,9 +544,14 @@ class ScoutCore:
             try:
                 value = future.result()
                 if android_claim is not None:
+                    canonical = _canonical_cap(req.capability_id)
                     observed = value.status is EventStatus.PASS and bool(
-                        value.raw_response.get("image_base64") if req.capability_id == "screenshot" else
-                        value.raw_response.get("hierarchy_text") if req.capability_id == "hierarchy" else False)
+                        value.raw_response.get("image_base64") if canonical == "screenshot" else
+                        value.raw_response.get("hierarchy_text") if canonical == "hierarchy" else
+                        (isinstance(value.raw_response, dict) and (
+                            "apps" in value.raw_response or "foreground_package" in value.raw_response
+                            or "package" in value.raw_response or "foreground_source" in value.raw_response
+                        )) if canonical == "get_foreground_app" else False)
                     control = value.raw_response.get("execution_control")
                     started = execution_started(value.raw_response)
                     isolate_device = ((isinstance(control, dict) and control.get("resource_isolated") is True)

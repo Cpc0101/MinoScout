@@ -327,7 +327,10 @@ def cmd_records(argv: list[str]) -> int:
             result = export_database(root, ns.task_id, target)
         else:
             if not root.is_dir():
-                raise ValueError("record_path_invalid")
+                if legacy is not None and legacy.is_dir():
+                    root, legacy = legacy, None
+                else:
+                    raise ValueError("record_path_invalid")
             from mino_scout.runtime.records import RecordStore
             from mino_scout.runtime.record_dead_letters import list_rejected, requeue
             store = RecordStore(root, legacy_root=legacy)
@@ -405,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_records(raw[1:])
     if sub == "mobile-network-sdk":
         parser = argparse.ArgumentParser(prog="mino-scout mobile-network-sdk")
-        parser.add_argument("operation", choices=["export", "dead-letters", "redrive"])
+        parser.add_argument("operation", choices=["export"])
         parser.add_argument("--platform", required=True, choices=["android", "ios"])
         parser.add_argument("--destination", required=True)
         ns = parser.parse_args(raw[1:])

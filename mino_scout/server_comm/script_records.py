@@ -339,37 +339,31 @@ class ScriptRecords:
         """Fresh stop proof for an explicit Web isolation review, never a verdict rewrite."""
         from mino_scout.runtime.process_retirement import foreign_runtime_processes, process_started_at
         from mino_scout.service import run_lock_held
+        summary = self.store.status(task_id, attempt_id, expected_store_id=expected_store_id)
+        meta = self.store.metadata(task_id, attempt_id, expected_store_id=expected_store_id)
+        generation = self.core.binding_guard.process_generation
+        original_generation = str(meta.get("scout_process_generation") or "")
+        started = process_started_at()
+        finished = meta.get("finished_at")
+        if not finished and summary.get("finished_at"):
+            from datetime import datetime
+            finished = datetime.fromisoformat(summary["finished_at"]).timestamp()
+        lock_held = run_lock_held()
+        same_process = (original_generation == generation
+                        and summary.get("execution_stopped") is True
+                        and summary.get("browser_closed") is True
+                        and not meta.get("worker_process_stop"))
+        needs_legacy_scan = (not same_process and not original_generation
+                             and type(finished) in (int, float)
+                             and started > finished + 120 and lock_held)
+        foreign_count = foreign_runtime_processes(summary["sn"]) if needs_legacy_scan else 0
         with self.lock:
-            summary = self.store.status(task_id, attempt_id, expected_store_id=expected_store_id)
-            meta = self.store.metadata(task_id, attempt_id, expected_store_id=expected_store_id)
-            generation = self.core.binding_guard.process_generation
-            original_generation = str(meta.get("scout_process_generation") or "")
             active = self.jobs.get(attempt_id, {}).get("task_id") == task_id
             lane_active = self.core._web_v5.lane_index(attempt_id) is not None
-            same_process = (original_generation == generation
-                            and summary.get("execution_stopped") is True
-                            and summary.get("browser_closed") is True
-                            and not meta.get("worker_process_stop"))
-            started = process_started_at()
-            finished = meta.get("finished_at")
-            if not finished and summary.get("finished_at"):
-                from datetime import datetime
-                finished = datetime.fromisoformat(summary["finished_at"]).timestamp()
-            lock_held = run_lock_held()
-            # A recorded, different generation identifies the old execution. The
-            # current single Scout has no worker or lane for that exact attempt,
-            # which is target-scoped retirement evidence. Do not let unrelated
-            # runtime processes on the node block a known old generation forever.
             generation_retired = (not same_process and bool(original_generation)
                                   and original_generation != generation and lock_held
                                   and not active and not lane_active)
-            # Legacy records without a generation cannot identify the old worker.
-            # Keep the stricter process-start and node-wide orphan checks for them.
-            legacy_retired = (not same_process and not original_generation
-                              and type(finished) in (int, float)
-                              and started > finished + 120 and lock_held
-                              and not active and not lane_active
-                              and foreign_runtime_processes(summary["sn"]) == 0)
+            legacy_retired = (needs_legacy_scan and not active and not lane_active and foreign_count == 0)
             retired = generation_retired or legacy_retired
             from mino_scout.runtime.worker_stop import stopped as tree_stopped
             tree_proof = meta.get("worker_process_stop")
@@ -378,8 +372,6 @@ class ScriptRecords:
             confirmed = (summary["platform"] == "web" and summary["sealed"]
                          and not active and (same_process or retired or terminated))
             if confirmed and lane_active:
-                # Only the exact external attempt claim can be cleared; no v5
-                # worker or another execution sharing a device is affected.
                 confirmed = self.core._web_v5.release_stopped_external(
                     attempt_id, run_id=summary["run_id"], kind="script")
             return {**summary, "resource_stop": {
@@ -512,8 +504,9 @@ class ScriptRecords:
         task_id, attempt_id = payload.task_id, payload.attempt_id
         if self.store.preaccept_cancelled(task_id, attempt_id, payload.session_id, self.owner, expected_store_id=store_id):
             return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", metadata)
-        if attempt_id in self.jobs or attempt_id in self._admitting:
-            raise ValueError("attempt_identity_conflict")
+        with self.lock:
+            if attempt_id in self.jobs or attempt_id in self._admitting:
+                raise ValueError("attempt_identity_conflict")
         if getattr(self.core, "_update_busy", False):
             return P.script_admission_receipt("deferred", "scout_updating", metadata)
         pool = self.core._web_v5
@@ -533,7 +526,9 @@ class ScriptRecords:
             return summary
         except Exception:
             # Never free an owned lane once a child may have started.
-            if attempt_id not in self.jobs:
+            with self.lock:
+                still_unstarted = attempt_id not in self.jobs
+            if still_unstarted:
                 pool.release_external(attempt_id)
             raise
 
@@ -672,12 +667,16 @@ class ScriptRecords:
                 if endpoint is not None:
                     endpoint.close()
             started = process is not None and process.pid is not None
+            stopped_proof = None
             try:
                 if started:
-                    _terminate(process)
+                    stopped_proof = _terminate(process)
             finally:
                 if device_claim is not None:
-                    device_claim.settle(isolated=started)
+                    device_claim.settle(
+                        isolated=started,
+                        stopped=not started or bool(isinstance(stopped_proof, dict) and stopped_proof.get("process_tree_stopped") is True),
+                    )
             if lane_key and claim_state == "created":
                 if started:
                     self.core._web_v5.quarantine_external(lane_key)
