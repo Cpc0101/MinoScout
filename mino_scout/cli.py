@@ -235,8 +235,7 @@ def cmd_run() -> int:
 
 
 def _install_signals(transport) -> None:
-    def _handle(signum, _frame):
-        SLog.i(TAG, f"收到信号 {signum}，准备退出")
+    def _handle(_signum, _frame):
         transport.request_shutdown()
 
     signal.signal(signal.SIGTERM, _handle)
@@ -325,6 +324,18 @@ def main(argv: list[str] | None = None) -> int:
     import multiprocessing
     multiprocessing.freeze_support()
     raw = list(argv) if argv is not None else sys.argv[1:]
+    if raw and raw[0] == "service-restart":
+        parser = argparse.ArgumentParser(prog="mino-scout service-restart")
+        parser.add_argument("owner")
+        parser.add_argument("pid", type=int)
+        parser.add_argument("created_at", type=float)
+        parser.add_argument("delay", type=float)
+        try:
+            args = parser.parse_args(raw[1:])
+        except SystemExit as exc:
+            return int(exc.code)
+        from mino_scout.tools.update.reexec_spawn import restart_service
+        return restart_service(args.owner, args.pid, args.created_at, args.delay)
     if raw and raw[0] == "service-run":
         parser = argparse.ArgumentParser(prog="mino-scout service-run")
         try:
@@ -334,7 +345,12 @@ def main(argv: list[str] | None = None) -> int:
         from mino_scout.runtime.service_logs import supervise
         from mino_scout.config import config_dir
         from mino_scout.tools.keep_alive.process_control import run_argv
-        return supervise(run_argv(), config_dir() / "logs", capture_parent=True)
+        from mino_scout.tools.update.fixed_update import startup_allowed
+        if not startup_allowed():
+            # A managed crash-loop must not contend with the fixed helper.
+            return 0
+        code = supervise(run_argv(), config_dir() / "logs", capture_parent=True)
+        return 0 if code == 3 and not startup_allowed() else code
     from mino_scout.config import configure_proxy_bypass
     from mino_scout.runtime.startup import configure_tls_environment
 

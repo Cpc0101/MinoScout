@@ -4,6 +4,7 @@ from __future__ import annotations
 import email
 import hashlib
 import imaplib
+import multiprocessing
 import errno
 import socket
 import ssl
@@ -55,10 +56,18 @@ def _transport_error(exc, phase):
         return 'otp_imap_dns_failed', exc.errno == socket.EAI_AGAIN
     if isinstance(exc, TimeoutError):
         return ('otp_imap_connect_timeout' if phase == 'connect' else 'otp_imap_read_timeout'), True
-    if isinstance(exc, imaplib.IMAP4.abort):
-        return 'otp_imap_connection_lost', True
     if isinstance(exc, imaplib.IMAP4.error):
-        return ('otp_imap_auth_failed' if phase == 'login' else 'otp_imap_protocol_failed'), False
+        # Provider responses can contain account text. Only classify known signals.
+        text = " ".join(str(value)[:512] for value in exc.args[:2]).lower()
+        if ("[limit]" in text or "too many simultaneous connections" in text
+                or "too many connections" in text or "rate limit exceeded" in text
+                or "too many requests" in text):
+            return 'otp_imap_rate_limited', True
+        if phase == 'login' and re.search(r"(?:^|[\s\[])authenticationfailed(?:$|[\s\]])", text):
+            return 'otp_imap_auth_failed', False
+        if isinstance(exc, imaplib.IMAP4.abort):
+            return 'otp_imap_connection_lost', True
+        return 'otp_imap_protocol_failed', False
     if isinstance(exc, ConnectionRefusedError):
         return 'otp_imap_connection_refused', True
     if isinstance(exc, ConnectionError):
@@ -277,9 +286,39 @@ def _close(mail) -> None:
             pass
 
 
+_MAX_MAIL_LITERAL = 256 * 1024
+
+
+class _BoundedIMAP(imaplib.IMAP4_SSL):
+    _response_bytes = 512 * 1024
+
+    def _command(self, name, *args):
+        self._response_bytes = 512 * 1024
+        return super()._command(name, *args)
+
+    def read(self, size):
+        if size > _MAX_MAIL_LITERAL or size > self._response_bytes:
+            raise imaplib.IMAP4.error("literal exceeds size bound")
+        self._response_bytes -= size
+        return super().read(size)
+
+    def readline(self):
+        line = super().readline()
+        self._response_bytes -= len(line)
+        if self._response_bytes < 0:
+            raise imaplib.IMAP4.error("response exceeds size bound")
+        return line
+
+
 def _open_inbox(host: str, port: int, inbox_address: str, password: str, *, guard, io_timeout, stats):
+    if multiprocessing.parent_process() is not None:
+        raise MailOtpError("otp_broker_unavailable")
     stats['phase'] = 'connect'
-    mail = imaplib.IMAP4_SSL(host, port, ssl_context=_tls_context(), timeout=io_timeout())
+    mail = _BoundedIMAP(host, port, ssl_context=_tls_context(), timeout=io_timeout())
+    # imaplib maintains a private buffer of recent commands (including LOGIN).
+    # With debug off it is unnecessary; never retain a credential there.
+    mail.debug = 0
+    mail._log = lambda _line: None
     try:
         guard(mail)
         stats['phase'] = 'login'

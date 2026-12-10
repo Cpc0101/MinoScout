@@ -13,10 +13,11 @@ import json
 import math
 import ntpath
 import platform
+import subprocess
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
@@ -26,6 +27,10 @@ SDK_VERSION = "0.34.1"
 # 装包/卸载不依赖图形桌面：不需要 Cua 会话、截图或独占租约。
 _INSTALL_CAPS = frozenset({"install", "install_apk", "install_app", "uninstall_app"})
 INSTALL_CAPS = _INSTALL_CAPS
+_READ_ACTIONS = frozenset({"get_foreground_app", "hierarchy"})
+_HEALTH_TIMEOUT = 8
+_ACTION_TIMEOUT = 15
+_LAUNCH_TIMEOUT = 25
 
 
 def host_os(ctx) -> str:
@@ -53,6 +58,25 @@ class DesktopUnavailable(RuntimeError):
     def __init__(self, message: str, *, data: dict[str, Any] | None = None):
         super().__init__(message)
         self.data = dict(data or {})
+
+
+def _lane_error(code, message, *, started="no", phase="admission"):
+    data = {"execution": {
+        "execution_started": started, "phase": phase, "reason_code": code, "source": "desktop.cua.v1",
+    }}
+    if started == "unknown":
+        data["execution_control"] = {"stop_run": True, "resource_isolated": True,
+                                     "stop_confirmed": False, "reason_code": code}
+    return DesktopUnavailable(message, data=data)
+
+
+class _NativeCall:
+    def __init__(self, write_stopped):
+        self.abandoned = False
+        self.write_stopped = write_stopped
+
+    def stopped(self):
+        return callable(self.write_stopped) and bool(self.write_stopped())
 
 
 def host_session() -> dict[str, Any]:
@@ -147,7 +171,11 @@ class DesktopRuntime:
         self._lock = threading.RLock()
         self._driver = None
         self._loop = None
-        self._disabled = False
+        self._closed = False
+        self._active_call: _NativeCall | None = None
+        self._worker_call: _NativeCall | None = None
+        self._observe_before_write: str | None = None
+        self._last_state: dict[str, Any] | None = None
         self._observations: dict[str, dict[str, Any]] = {}
         self._cancelled: set[str] = set()
         self._sessions: set[str] = set()
@@ -175,11 +203,14 @@ class DesktopRuntime:
 
     def state(self) -> dict[str, Any]:
         try:
-            return self._submit(self._state, timeout=8)
+            return self._submit(self._state, timeout=_HEALTH_TIMEOUT, use_cached_when_busy=True)
         except Exception as exc:
             state = host_session()
-            state.update(state="probe_failed", session_key="console", session_generation=self._generation,
-                         blocked_reason=f"Cua 桌面健康检查失败（{type(exc).__name__}）；请检查节点诊断并重新探测")
+            with self._lock:
+                generation = self._generation
+            reason = str(exc) if isinstance(exc, DesktopUnavailable) else f"Cua 桌面健康检查失败（{type(exc).__name__}）"
+            state.update(state="probe_failed", session_key="console", session_generation=generation,
+                         blocked_reason=reason)
             return state
 
     def _state(self) -> dict[str, Any]:
@@ -210,19 +241,13 @@ class DesktopRuntime:
             state["health_checks"] = rows
             state["health_source"] = "cua"
         with self._lock:
+            self._check_native_call()
             identity = f"{state['os']}:{state['state']}"
             if identity != self._identity:
-                self._identity = identity
-                self._epoch += 1
-                self._generation = hashlib.sha256(f"{self._boot}:{self._epoch}:{identity}".encode()).hexdigest()[:24]
-                self._observations.clear()
-                self._targets.clear()
-                self._clear_focus()
-            if self._disabled:
-                state["state"] = "probe_failed"
-                state["probe_error"] = "桌面健康检查超时且结果未知；请确认桌面状态后重启 Scout"
-            return {**state, "session_key": "console", "session_generation": self._generation,
-                    "blocked_reason": state.get("probe_error") or _REASONS[state["state"]]}
+                self._change_generation(identity)
+            self._last_state = {**state, "session_key": "console", "session_generation": self._generation,
+                                "blocked_reason": _REASONS[state["state"]]}
+            return dict(self._last_state)
 
     def manifest(self, node_id: str) -> P.DeviceManifest | None:
         from mino_scout.runtime.platform_contract import host_os_from_system, native_sn
@@ -253,33 +278,122 @@ class DesktopRuntime:
                             "session_key": dev.session_key, "session_generation": dev.session_generation,
                             "readiness": dev.readiness}}
 
-    def _submit(self, fn, *args, timeout=15):
-        if threading.get_ident() == self._worker_ident:
-            if self._disabled:
-                raise DesktopUnavailable(_REASONS["probe_failed"])
+    def _clear_admission(self):
+        self._observations.clear()
+        self._targets.clear()
+        self._clear_focus()
+
+    def _change_generation(self, identity):
+        self._identity = identity
+        self._epoch += 1
+        self._generation = hashlib.sha256(f"{self._boot}:{self._epoch}:{identity}".encode()).hexdigest()[:24]
+        self._clear_admission()
+
+    def _invalidate_admission(self, write_target):
+        self._change_generation("desktop_lane_invalidated")
+        self._last_state = self._health_cache = None
+        if write_target is not None:
+            self._observe_before_write = write_target
+
+    def _drained(self, call):
+        with self._lock:
+            if self._active_call is call:
+                # Work from the old epoch may have finished updating local caches.
+                self._clear_admission()
+                self._last_state = self._health_cache = None
+                self._active_call = None
+
+    def _check_native_call(self):
+        with self._lock:
+            call = self._worker_call
+            if call is not None and (call.abandoned or self._closed):
+                raise _lane_error("desktop_lane_draining", "旧桌面操作已撤销后续步骤，等待底层调用返回")
+            if call is not None and call.stopped():
+                raise _lane_error("desktop_write_stopped", "上游已停止写入，先前桌面结果未知；须重新观察",
+                                  started="unknown", phase="executor")
+
+    def _submit(self, fn, *args, timeout=15, use_cached_when_busy=False,
+                write_target=None, observation_target=None, write_stopped=None):
+        if threading.get_ident() == self._worker_ident and self._worker_call is not None:
+            self._check_native_call()
             return fn(*args)
         with self._lock:
-            if self._disabled:
-                raise DesktopUnavailable(_REASONS["probe_failed"])
-            future = self._pool.submit(self._run, fn, args)
+            if self._closed:
+                raise _lane_error("desktop_lane_closed", "桌面执行通道正在关闭")
+            if self._active_call is not None:
+                if self._active_call.abandoned or self._active_call.stopped():
+                    raise _lane_error("desktop_lane_draining", "旧桌面调用仍在执行，暂不准入新操作")
+                if use_cached_when_busy and self._last_state is not None:
+                    return dict(self._last_state)
+                raise _lane_error("desktop_lane_busy", "桌面执行通道繁忙，未提交新操作")
+            if write_target is not None and self._observe_before_write is not None:
+                raise _lane_error("desktop_observation_required", "上一桌面写入结果未知，请重新观察目标后再决定是否写入")
+            call = _NativeCall(write_stopped if write_target is not None else None)
+            if call.stopped():
+                raise _lane_error("desktop_write_stopped", "上游已停止写入，未提交桌面操作")
+            self._active_call = call
+            try:
+                future = self._pool.submit(self._run, fn, args, call)
+            except BaseException:
+                self._active_call = None
+                raise
         try:
-            return future.result(timeout=timeout)
-        except TimeoutError as exc:
-            if future.cancel():
-                raise DesktopUnavailable("桌面执行通道繁忙，请重新观察后重试") from exc
+            wait((future,), timeout=timeout)
             with self._lock:
-                # Do not reuse an uncertain native operation or reset its lane.
-                self._disabled = True
-                self._observations.clear()
-                self._targets.clear()
-                self._clear_focus()
-            raise DesktopUnavailable("桌面操作超时，结果未知；请观察实际状态并重启 Scout") from exc
+                if not future.done():
+                    if future.cancel():
+                        raise _lane_error("desktop_lane_busy", "桌面执行通道繁忙，未提交新操作")
+                    call.abandoned = True
+                    self._invalidate_admission(write_target)
+                    future.add_done_callback(lambda _: self._drained(call))
+                    if write_target is not None:
+                        raise _lane_error("desktop_write_timeout", "桌面写入超时，结果未知；底层返回后须重新观察",
+                                          started="unknown", phase="executor")
+                    raise _lane_error("desktop_read_timeout", "桌面读取超时；底层调用返回前隔离通道")
+                result = future.result()
+                if call.stopped():
+                    raise _lane_error("desktop_write_stopped", "上游已停止写入，先前桌面结果未知；须重新观察",
+                                      started="unknown", phase="executor")
+                if (observation_target is not None and self._observe_before_write is not None
+                        and self._observe_before_write in ("", observation_target)
+                        and isinstance(result, dict) and result.get("session_generation") == self._generation):
+                    self._observe_before_write = None
+                return result
+        except TimeoutError as exc:
+            if write_target is None:
+                raise _lane_error("desktop_read_timeout", "桌面读取超时，请重新探测") from exc
+            with self._lock:
+                self._invalidate_admission(write_target)
+            raise _lane_error("desktop_write_timeout", "桌面写入超时，结果未知；须重新观察",
+                              started="unknown", phase="executor") from exc
+        except DesktopUnavailable as exc:
+            command_timeout = isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            execution = exc.data.get("execution")
+            if (not call.abandoned and write_target is not None
+                    and (call.stopped() or command_timeout
+                         or isinstance(execution, dict) and execution.get("execution_started") == "unknown")):
+                with self._lock:
+                    self._invalidate_admission(write_target)
+                if command_timeout or call.stopped():
+                    raise _lane_error("desktop_write_timeout" if command_timeout else "desktop_write_stopped",
+                                      "桌面写入结果未知；须重新观察", started="unknown", phase="executor") from exc
+            raise
+        finally:
+            with self._lock:
+                if self._active_call is call and not call.abandoned:
+                    self._active_call = None
 
-    def _run(self, fn, args):
+    def _run(self, fn, args, call):
         self._worker_ident = threading.get_ident()
-        return fn(*args)
+        self._worker_call = call
+        try:
+            self._check_native_call()
+            return fn(*args)
+        finally:
+            self._worker_call = None
 
     def _sdk(self):
+        self._check_native_call()
         if self._driver is None:
             import cua_driver as sdk
             self._sdk_module = sdk
@@ -290,12 +404,20 @@ class DesktopRuntime:
 
     def _await(self, awaitable):
         try:
-            return self._loop.run_until_complete(awaitable)
+            self._check_native_call()
+        except DesktopUnavailable:
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            raise
+        try:
+            result = self._loop.run_until_complete(awaitable)
         except self._sdk_module.DriverError.Tool as exc:
             code = str(exc.error_code or "driver_refused")[:80]
             raise DesktopUnavailable(f"Cua 拒绝 {exc.tool}（{code}）；请重新观察并查看节点诊断", data={
                 "cua_action": {"effect": "refused", "error": {"code": code}},
             }) from exc
+        self._check_native_call()
+        return result
 
     def _session(self, run_id):
         sdk, driver = self._sdk()
@@ -423,7 +545,13 @@ class DesktopRuntime:
                 "window_bounds": bounds, "screenshot_scale": data.get("screenshot_scale")}
 
     def observe(self, hint: dict[str, Any], run_id: str, compress_ratio: float = 1.0) -> dict[str, Any]:
-        return self._submit(self._observe, hint, run_id, compress_ratio)
+        return self._submit(self._observe, hint, run_id, compress_ratio,
+                            observation_target=self._observation_target(hint.get("target_package")))
+
+    @staticmethod
+    def _observation_target(package) -> str:
+        target = str(package or "").strip()
+        return target.casefold() if platform.system() == "Windows" else target
 
     def _observe(self, hint, run_id, compress_ratio):
         self._observations.pop(run_id, None)
@@ -446,8 +574,20 @@ class DesktopRuntime:
 
     def action(self, capability: str, params: dict[str, Any], hint: dict[str, Any], run_id: str, *,
                guard=None, write_stopped=None):
+        package = hint.get("target_package")
+        dialog = params.get("native_dialog")
+        if capability in ("close_app", "kill_app"):
+            package = params.get("package") or package
+        elif capability == "exec_script":
+            package = None
+        elif capability == "tap_element" and isinstance(dialog, dict):
+            package = dialog.get("owner_package") or package
+        target = self._observation_target(package)
         return self._submit(self._action, capability, params, hint, run_id, guard, write_stopped,
-                            timeout=25 if capability == "launch_app" else 15)
+                            timeout=_LAUNCH_TIMEOUT if capability == "launch_app" else _ACTION_TIMEOUT,
+                            write_target=target if capability not in _READ_ACTIONS else None,
+                            observation_target=target if capability == "get_foreground_app" else None,
+                            write_stopped=write_stopped)
 
     def _launch_failure(self, message, result, hint, obs, *, stage, package, pid=0, diagnostics=None):
         payload = tool_payload(result)
@@ -574,9 +714,11 @@ class DesktopRuntime:
                     "summary": f"close_app pid={pid}", "session_generation": hint.get("session_generation")}
         if capability == "get_foreground_app":
             active = self._active_apps(sdk, driver, os_name)
+            self._check(hint, run_id)
             package = str(hint.get("target_package") or "")
             return {"apps": [{**public_record(a), "active": True} for a in active],
                     "target_active": bool(package and any(application_matches(a, package, os_name) for a in active)),
+                    "session_generation": hint["session_generation"],
                     "foreground_source": "cua",
                     "foreground_pid": int(getattr(active[0], "pid", 0) or 0) if active else 0,
                     "foreground_package": str(active[0].bundle_id or active[0].launch_path or "") if active else ""}
@@ -589,6 +731,7 @@ class DesktopRuntime:
                 from mino_scout.platform.mac.actions import run_command
             else:
                 from mino_scout.platform.win.actions import run_command
+            self._check_native_call()
             outcome = run_command(str(params.get("script") or ""), timeout_ms=timeout_ms)
             return {"execution": {"execution_started": "yes", "phase": "completed", "source": "desktop.cua.v1"},
                     "summary": "已执行脚本", "stdout": outcome.get("stdout") or "",
@@ -714,7 +857,7 @@ class DesktopRuntime:
                     self._targets.pop(rid, None)
             self._cancelled.add(run_id)
             self._clear_focus(run_id)
-            if not self._disabled:
+            if not self._closed:
                 self._pool.submit(self._end_run, run_id)
 
     def _end_run(self, run_id: str):
@@ -733,13 +876,10 @@ class DesktopRuntime:
 
     def shutdown(self):
         with self._lock:
-            if getattr(self, "_closed", False):
+            if self._closed:
                 return
             self._closed = True
-            self._disabled = True
-            self._observations.clear()
-            self._targets.clear()
-            self._clear_focus()
+            self._clear_admission()
             closing = self._pool.submit(self._close_sdk)
         try:
             closing.result(timeout=5)

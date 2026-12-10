@@ -9,6 +9,8 @@ import threading
 import traceback
 from pathlib import Path
 
+import psutil
+
 MAX_BYTES = 8 * 1024 * 1024
 BACKUPS = 3
 
@@ -56,6 +58,10 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
         try:
             child = subprocess.Popen(argv, stdout=pipes[0][1] if pipes else subprocess.PIPE,
                                      stderr=pipes[1][1] if pipes else subprocess.PIPE)
+            try:
+                child_created = psutil.Process(child.pid).create_time()
+            except psutil.Error:
+                child_created = None
             if pipes:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -121,6 +127,10 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
                 os.dup2(null.fileno(), 2)
         for thread in threads:
             thread.join()
+        if code < 0 and child_created is not None:
+            from mino_scout.tools.keep_alive.process_control import stop_requested_for
+            if stop_requested_for(child.pid, child_created):
+                return 0
         return 1 if failures else (128 - code if code < 0 else code)
     finally:
         for sig, handler in previous.items():

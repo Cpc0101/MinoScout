@@ -52,12 +52,19 @@ def request_local_stop(pid: int) -> None:
 
 
 def local_stop_requested() -> bool:
+    import psutil
     try:
-        import psutil
+        return stop_requested_for(os.getpid(), psutil.Process().create_time())
+    except psutil.Error:
+        return False
+
+
+def stop_requested_for(pid: int, created: float) -> bool:
+    try:
         data = json.loads(stop_path().read_text(encoding="utf-8-sig"))
-        return (data.get("pid") == os.getpid()
-                and abs(float(data.get("created_at", 0)) - psutil.Process().create_time()) < 0.01)
-    except (OSError, ValueError, TypeError, psutil.Error):
+        return (isinstance(data, dict) and data.get("pid") == pid
+                and abs(float(data.get("created_at", 0)) - created) < 0.01)
+    except (OSError, ValueError, TypeError):
         return False
 
 

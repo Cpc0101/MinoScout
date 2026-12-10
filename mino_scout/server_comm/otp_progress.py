@@ -13,7 +13,8 @@ _ERRORS = {'otp_wait_stopped', 'otp_prepare_timeout', 'otp_request_expired', 'ot
            'otp_mailbox_changed', 'otp_mailbox_boundary_unavailable', 'otp_mailbox_boundary_invalid',
            'otp_imap_host_invalid', 'otp_imap_tls_certificate_failed', 'otp_imap_tls_failed',
            'otp_imap_dns_failed', 'otp_imap_connect_timeout', 'otp_imap_read_timeout',
-           'otp_imap_connection_lost', 'otp_imap_auth_failed', 'otp_imap_protocol_failed',
+           'otp_imap_connection_lost', 'otp_imap_auth_failed', 'otp_imap_protocol_failed', 'otp_imap_rate_limited',
+           'otp_broker_capacity', 'otp_broker_unavailable', 'otp_request_invalid', 'otp_request_in_progress',
            'otp_imap_connection_refused', 'otp_imap_network_unreachable', 'otp_imap_connection_failed',
            'otp_environment_unavailable', 'cancelled', 'script_timeout'}
 

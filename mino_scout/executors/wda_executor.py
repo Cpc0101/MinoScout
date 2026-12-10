@@ -53,15 +53,13 @@ class WdaExecutor:
         WDA 按设备探测：局域网走 CoreDevice 隧道，USB 走 iproxy，不再只认
         全局 ``127.0.0.1:8100``。
         """
-        from mino_scout.platform.ios.wda_reach import candidate_urls, probe_url
         from mino_scout.platform.ios.wda_session import device_wda_ready
 
-        devices = [d for d in list_attached_devices() if str(d.get("state") or "") == "connected"]
+        devices = [d for d in list_attached_devices(enrich=False) if str(d.get("state") or "") == "connected"]
         self._attached = bool(devices)
         ready_names: list[str] = []
         for row in devices:
-            # Cheap path first (tunnel / configured URL); fall back to iproxy bring-up.
-            if any(probe_url(url) for url in candidate_urls(row)) or device_wda_ready(row):
+            if device_wda_ready(row):
                 ready_names.append(str(row.get("name") or row.get("udid") or ""))
         self._wda_ready = bool(ready_names)
         if self._attached:

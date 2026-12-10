@@ -244,19 +244,11 @@ def _login_field_from_params(params: dict | None) -> str:
 class PlaywrightExecutor:
     id = "playwright"
 
-    def __init__(self) -> None:
-        self._focus_actions: dict[
-            tuple[str, str, str, str, str], tuple[Any, list[tuple[Any, str, Any]]]
-        ] = {}
-
     def _forget_focus(self, key: tuple[str, str, str, str, str]) -> None:
-        old = self._focus_actions.pop(key, None)
-        if old is not None:
-            for _, _, document in old[1]:
-                try:
-                    document.dispose()
-                except Exception:
-                    pass
+        from mino_scout.platform.web.playwright_hub import PlaywrightHub
+        hub = get_hub()
+        if isinstance(hub, PlaywrightHub):
+            hub.forget_focus(key)
 
     @staticmethod
     def _focused_element(page):
@@ -293,14 +285,18 @@ class PlaywrightExecutor:
             element, frames = self._focused_element(page)
             for frame in frames:
                 documents.append((frame, frame.url, frame.evaluate_handle("document")))
-            self._focus_actions[key] = (page, documents)
+            from mino_scout.platform.web.playwright_hub import PlaywrightHub
+            hub = get_hub()
+            if isinstance(hub, PlaywrightHub) and hub.remember_focus(key, page, documents):
+                documents = []
         except Exception:
+            pass
+        finally:
             for _, _, document in documents:
                 try:
                     document.dispose()
                 except Exception:
                     pass
-        finally:
             if element is not None:
                 try:
                     element.dispose()
@@ -308,7 +304,9 @@ class PlaywrightExecutor:
                     pass
 
     def _focus_page_error(self, key, page) -> str:
-        record = self._focus_actions.get(key)
+        from mino_scout.platform.web.playwright_hub import PlaywrightHub
+        hub = get_hub()
+        record = hub.focus_proof(key) if isinstance(hub, PlaywrightHub) else None
         if record is None:
             return "focus_unavailable: page_context_missing"
         if record[0] is not page:

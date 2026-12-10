@@ -66,8 +66,8 @@ def check():
             return context
     page, context = Page(), Context()
     page.context = context
-    hub = playwright_hub.PlaywrightHub.__new__(playwright_hub.PlaywrightHub)
-    hub.close_case = lambda *a, **k: calls.append("close_case")
+    hub = playwright_hub.PlaywrightHub()
+    hub.close_case = lambda *a, **k: calls.append("close_case") or True
     hub._browser = lambda *a, **k: Browser()
     hub._publish_session = lambda *a, **k: calls.append("publish") or True
     uri = "https://example.test/orders/123#detail"

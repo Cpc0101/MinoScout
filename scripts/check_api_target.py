@@ -161,6 +161,8 @@ def main():
             return P.Result(run_id=request.run_id, step_idx=request.step_idx, status=P.EventStatus.PASS, executor_used='nexus', data=data)
         core.nexus_call = nexus_call
         manager = ScriptRecords(core, store, owner, 'api-fixture-profile')
+        core.binding_guard.set_connection("api-fixture-generation")
+        manager.connection(True, "api-fixture-generation")
         def payload(name, number, *, script_revision=revision, request_path='submit', plan=True):
             p = P.ScriptRun(run_id='api-run', session_id=name, task_id='api-run', attempt_id=name,
                 case_id='C1', sn='apiapifixture', platform='api', repo_url=str(repo), revision=script_revision,
@@ -217,7 +219,8 @@ def main():
                 assert token not in json.dumps(events), 'credential leaked into execution record'
                 metadata = store.metadata(p.task_id, p.attempt_id)
                 assert not list(repo.rglob('allure-results')) and not list(repo.rglob('report.zip'))
-                assert Path(metadata['source_workspace']).is_relative_to(base)
+                assert 'source_workspace' not in metadata
+                assert not list((base / 'script-scratch').glob('[0-9a-f]' * 32))
                 results.append({'summary': result, 'events': events, 'metadata': metadata})
             assert counts['submit'] == counts['auth'] == 2, counts
             # Actual lost write acknowledgement is isolated and never retried.

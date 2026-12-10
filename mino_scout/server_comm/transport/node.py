@@ -17,6 +17,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import json
 import random
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -40,6 +41,14 @@ _DEVICE_FULL_SYNC_MIN_SEC = 300.0
 _DEVICE_TOMBSTONE_MAX = 64
 # 单帧上限（协议 §1）。超了要降质重发而不是分片 —— 这里只负责拦住并报错。
 _MAX_FRAME_BYTES = 32 * 1024 * 1024
+_WAIT_CAPABILITIES = frozenset({"record.wait", "debug.wait"})
+_CONTROL_CAPABILITIES = frozenset({
+    "cancel_run", "write_stop_status", "record.cancel", "record.status",
+    "record.resource_status", "debug.cancel", "debug.close", "debug.status",
+})
+_WAIT_WORKERS = 8
+_RECORD_SYNC_BATCH = 16
+_RECORD_SYNC_CONCURRENCY = 4
 
 
 class _HeartbeatSendTimeout(asyncio.TimeoutError):
@@ -144,6 +153,7 @@ class NodeTransport:
         self._session_token = ""
         self._stop = asyncio.Event()
         self._intentional_stop = False
+        self._connection_registered = False
         self._seen_register = False
         self._last_devices: dict[str, P.DeviceManifest] = {}
         # 心跳先发缓存。正常只占用一个探针线程，第二个仅供看门狗恢复；
@@ -176,6 +186,10 @@ class NodeTransport:
             max_workers=min(32, (os.cpu_count() or 1) + 4),
             thread_name_prefix="scout-request",
         )
+        self._control_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="scout-control")
+        self._wait_pool = ThreadPoolExecutor(max_workers=_WAIT_WORKERS, thread_name_prefix="scout-wait")
+        self._wait_inflight = 0
+        self._build_identity = dict(getattr(core, "_loaded_build", None) or process_build_identity())
 
     # ---------------- 生命周期 ----------------
 
@@ -264,14 +278,16 @@ class NodeTransport:
             from mino_scout.plugins import progress as plugin_progress
 
             plugin_progress.set_progress_hook(None)
-            try:
-                self.core.shutdown()
-            except Exception as exc:
-                SLog.w(TAG, f"playwright 退出清理: {exc}")
             await self._cancel_device_refresh()
             await self._cancel_record_sync()
-            self._execution_pool.shutdown(wait=False)
-            self._device_pool.shutdown(wait=False)
+            self._execution_pool.shutdown(wait=False, cancel_futures=True)
+            self._control_pool.shutdown(wait=False, cancel_futures=True)
+            self._wait_pool.shutdown(wait=False, cancel_futures=True)
+            self._device_pool.shutdown(wait=False, cancel_futures=True)
+            try:
+                await asyncio.to_thread(self.core.shutdown)
+            except Exception as exc:
+                SLog.w(TAG, f"playwright 退出清理: {exc}")
             guard.release(HOLDER_NEXUS)
 
     def _keep_power(self) -> None:
@@ -287,10 +303,19 @@ class NodeTransport:
 
     def request_shutdown(self) -> None:
         """人主动停（SIGTERM / `mino-scout stop`）。断线重连不要走这条。"""
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._request_shutdown)
+        else:
+            self._request_shutdown()
+
+    def _request_shutdown(self) -> None:
+        if self._intentional_stop:
+            return
         self._intentional_stop = True
         self._stop.set()
         ws = self._ws
-        if ws is not None:
+        if ws is not None and not self._connection_registered:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -324,7 +349,7 @@ class NodeTransport:
         self._connection("connecting")
         SLog.i(TAG, f"dial {self.nexus_url}")
         # Frozen macOS builds often lack a usable system CA store; pin certifi.
-        connect_kw: dict[str, Any] = {"max_size": _MAX_FRAME_BYTES}
+        connect_kw: dict[str, Any] = {"max_size": _MAX_FRAME_BYTES, "close_timeout": 2}
         if str(self.nexus_url or "").startswith("wss://"):
             connect_kw["ssl"] = ssl.create_default_context(cafile=certifi.where())
         self._last_disconnect = {}
@@ -345,7 +370,10 @@ class NodeTransport:
                     {recv, stopper, hb}, return_when=asyncio.FIRST_COMPLETED,
                 )
                 if stopper in done:
-                    await self._announce_shutdown()
+                    try:
+                        await asyncio.wait_for(self._announce_shutdown(), timeout=3)
+                    except asyncio.TimeoutError:
+                        pass
                     await ws.close()
                 elif hb in done:
                     # Propagate heartbeat failures to the reconnect loop, too.
@@ -484,7 +512,7 @@ class NodeTransport:
         _apply_registered_credentials(reg, self.core, self)
         from mino_scout.server_comm.script_records import bind as bind_records
         records = await asyncio.to_thread(bind_records, self.core, reg.owner_user_id, self.nexus_url)
-        records.connection(True)
+        records.connection(True, reg.node_connection_generation)
         self._connection_registered = True
         self._connection("registered", connected=True, registered=True)
         self._start_record_sync()
@@ -556,6 +584,10 @@ class NodeTransport:
         device_delta: Optional[list[P.DeviceManifest]] = None,
     ) -> P.Heartbeat:
         """统一附带 host 采样与桌面状态，避免 REGISTER 后的瘦心跳把 Hub 上的指标冲掉。"""
+        if self._build_identity.get("identity_kind") == "source":
+            # Recheck source diagnostics off the reply path; the process build
+            # does not change when the working tree is edited.
+            self._build_identity = process_build_identity()
         hb = self.core.heartbeat()
         hb.host = _announce_host(self.core.node_id, devices, mode=self.core.host_mode())
         if device_delta is not None:
@@ -800,7 +832,7 @@ class NodeTransport:
         await asyncio.gather(task, return_exceptions=True)
 
     def _start_record_sync(self) -> None:
-        if not self._seen_register or self._ws is None:
+        if not self._connection_registered or self._ws is None:
             return
         if getattr(self.core, "_script_records", None) is None:
             return
@@ -823,7 +855,7 @@ class NodeTransport:
     async def _record_sync_once(self) -> None:
         try:
             await self._sync_records()
-        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
+        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, sqlite3.Error) as exc:
             SLog.w(TAG, f"后台同步收据失败: {type(exc).__name__}: {exc}")
 
     async def _cancel_record_sync(self) -> None:
@@ -881,7 +913,7 @@ class NodeTransport:
                 await asyncio.wait_for(self._emit_device_delta(prev, devices), timeout=15.0)
             except Exception as exc:
                 SLog.w(TAG, f"设备变化事件发送失败（已由心跳 delta 兜底）: {type(exc).__name__}: {exc}")
-        # 输入法维护是 adb shell 同步调用，只放在后台任务里，且失败不影响心跳。
+        # 这里只能只读检查：先于 EXECUTE 的 Nexus 设备租约无法在本地证明为空闲。
         from mino_scout.core import serials_adb_just_connected
 
         try:
@@ -916,6 +948,14 @@ class NodeTransport:
             return
         try:
             env = P.loads(data)
+        except P.UnsupportedProtocolVersion as exc:
+            SLog.w(TAG, "Nexus 协议版本不兼容，断开并退避重连")
+            for waiter in self._waiters.values():
+                if not waiter.done():
+                    waiter.set_exception(exc)
+            if self._ws is not None:
+                await self._ws.close(code=1008, reason=str(exc))
+            raise
         except P.UnknownMessageType as exc:
             # 协议 §7：未知 type 记 warn 并忽略，不可关连接
             SLog.w(TAG, f"未知消息类型 {exc}，忽略（协议 §7）")
@@ -972,6 +1012,11 @@ class NodeTransport:
     async def _on_execute(self, env: P.Envelope) -> None:
         await self._run_execute(env, env.payload)
 
+    def _record_wait_finished(self, future: asyncio.Future) -> None:
+        self._wait_inflight -= 1
+        if not future.cancelled():
+            future.exception()
+
     async def _run_execute(self, env: P.Envelope, req: P.Execute) -> None:
         # core 是同步的（executor 全是阻塞 IO），丢线程池，别卡住事件循环
         received = time.perf_counter()
@@ -984,32 +1029,53 @@ class NodeTransport:
                 return self.core.execute(req)
             finally:
                 timing["core_ms"] = (time.perf_counter() - entered) * 1000
-        if req.capability_id in {"cancel_run", "write_stop_status", "script.submit"} or req.capability_id.startswith(("record.", "debug.")):
-            result = await asyncio.to_thread(execute)
+        loop = asyncio.get_running_loop()
+        context = contextvars.copy_context()
+        if req.capability_id in _WAIT_CAPABILITIES:
+            if self._wait_inflight >= _WAIT_WORKERS:
+                await self._reply_result(env, P.Result(
+                    run_id=req.run_id, step_idx=req.step_idx, status=EventStatus.BLOCKED,
+                    summary="record_wait_busy", executor_used="transport",
+                    data={"reason_code": "record_wait_busy", "retry_after_sec": 1},
+                ))
+                return
+            future = loop.run_in_executor(self._wait_pool, context.run, execute)
+            self._wait_inflight += 1
+            future.add_done_callback(self._record_wait_finished)
+            result = await asyncio.shield(future)
         else:
-            context = contextvars.copy_context()
-            result = await asyncio.get_running_loop().run_in_executor(
-                self._execution_pool, context.run, execute)
-        SLog.i(TAG, f"RESULT run={req.run_id} step={req.step_idx} sn={req.sn} cap={req.capability_id} "
-                    f"executor={result.executor_used} status={result.status.value} elapsed_ms={result.elapsed_ms}")
-        reply_started = time.perf_counter()
-        if self._ws is not request_connection:
-            SLog.w(TAG, "执行回执属于旧连接，禁止向重连后的会话补发；保留原执行收据")
-            return
-        await self._reply_result(env, _result_from_event(req, result))
-        SLog.i(TAG, f"PERF run={req.run_id} step={req.step_idx} cap={req.capability_id} "
-                    f"queue_ms={timing['queue_ms']:.2f} core_ms={timing['core_ms']:.2f} "
-                    f"reply_ms={(time.perf_counter() - reply_started) * 1000:.2f} "
-                    f"total_ms={(time.perf_counter() - received) * 1000:.2f}")
-        self._apply_node_side_effects(result)
+            pool = self._control_pool if req.capability_id in _CONTROL_CAPABILITIES else self._execution_pool
+            result = await loop.run_in_executor(pool, context.run, execute)
+        try:
+            SLog.i(TAG, f"RESULT run={req.run_id} step={req.step_idx} sn={req.sn} cap={req.capability_id} "
+                        f"executor={result.executor_used} status={result.status.value} elapsed_ms={result.elapsed_ms}")
+            reply_started = time.perf_counter()
+            if self._ws is not request_connection:
+                SLog.w(TAG, "执行回执属于旧连接，禁止向重连后的会话补发；保留原执行收据")
+                return
+            if (result.raw_response or {}).get("_scout_shutdown"):
+                try:
+                    async with asyncio.timeout(2):
+                        await self._reply_result(env, _result_from_event(req, result))
+                except asyncio.TimeoutError:
+                    SLog.w(TAG, "退出回执发送超时；继续本地退出")
+            else:
+                await self._reply_result(env, _result_from_event(req, result))
+            SLog.i(TAG, f"PERF run={req.run_id} step={req.step_idx} cap={req.capability_id} "
+                        f"queue_ms={timing['queue_ms']:.2f} core_ms={timing['core_ms']:.2f} "
+                        f"reply_ms={(time.perf_counter() - reply_started) * 1000:.2f} "
+                        f"total_ms={(time.perf_counter() - received) * 1000:.2f}")
+        finally:
+            # The accepted helper waits for this process, not for WebSocket ACK.
+            await self._apply_node_side_effects(result)
 
-    def _apply_node_side_effects(self, ev) -> None:
+    async def _apply_node_side_effects(self, ev) -> None:
         extra = dict(getattr(ev, "raw_response", None) or {})
         if extra.get("_scout_reexec"):
             # 热更 app 层后必须从磁盘加载本模块，不能 import 已缓存的旧 service.schedule_reexec
             from importlib import import_module
 
-            import_module("mino_scout.tools.update.reexec_spawn").schedule_reexec()
+            await asyncio.to_thread(import_module("mino_scout.tools.update.reexec_spawn").schedule_reexec)
         if extra.get("_scout_shutdown"):
             self.request_shutdown()
 
@@ -1031,9 +1097,10 @@ class NodeTransport:
         records = getattr(self.core, "_script_records", None)
         if records is None or self._ws is None:
             return
-        pending = await asyncio.to_thread(records.store.pending, 4, getattr(self, "_record_sync_cursor", None))
-        if pending:
-            self._record_sync_cursor = (pending[-1]["task_id"], pending[-1]["attempt_id"])
+        pending, cursor = await asyncio.to_thread(records.store.pending_page, _RECORD_SYNC_BATCH,
+                                                  getattr(self, "_record_sync_cursor", None),
+                                                  owner=getattr(records, "owner", None))
+        self._record_sync_cursor = cursor
 
         async def send_summary(summary):
             if self._ws is None:
@@ -1053,19 +1120,22 @@ class NodeTransport:
                 if (ack.get("attempt_id") == summary["attempt_id"]
                         and type(ack.get("ack_version")) is int
                         and ack["ack_version"] >= summary["summary_version"]):
-                    await asyncio.to_thread(records.store.acknowledge, summary["task_id"], summary["attempt_id"], summary["summary_version"])
+                    await asyncio.to_thread(records.store.acknowledge, summary["task_id"], summary["attempt_id"],
+                                            summary["summary_version"], expected_store_id=summary.get("record_store_id", ""))
                     SLog.i(TAG, f"record.sync ack task={summary['task_id']} attempt={summary['attempt_id']} "
                            f"sent_version={summary['summary_version']} ack_version={ack['ack_version']} "
                            f"status={summary['status']} sealed={summary['sealed']}")
                 else:
                     SLog.w(TAG, f"record.sync pending task={summary['task_id']} attempt={summary['attempt_id']} "
                            f"version={summary['summary_version']} cause=ack_mismatch")
-            except (OSError, ValueError, TypeError, RuntimeError, asyncio.TimeoutError) as exc:
+            except (OSError, ValueError, TypeError, RuntimeError, asyncio.TimeoutError, sqlite3.Error) as exc:
                 SLog.w(TAG, f"record.sync pending task={summary['task_id']} attempt={summary['attempt_id']} "
                        f"version={summary['summary_version']} cause={type(exc).__name__}")
                 return
 
-        await asyncio.gather(*(send_summary(summary) for summary in pending))
+        for offset in range(0, len(pending), _RECORD_SYNC_CONCURRENCY):
+            batch = pending[offset:offset + _RECORD_SYNC_CONCURRENCY]
+            await asyncio.gather(*(send_summary(summary) for summary in batch))
 
     async def _reply_result(self, req_env: P.Envelope, result: P.Result) -> None:
         request_connection = self._ws
@@ -1075,7 +1145,7 @@ class NodeTransport:
                 "schema_version": 1, "node_id": self.core.node_id,
                 "scout_process_generation": self.core.binding_guard.process_generation,
                 "node_connection_generation": generation,
-                "build": await asyncio.to_thread(process_build_identity),
+                "build": dict(self._build_identity),
             }}
             if self._ws is not request_connection or self.core.binding_guard.connection_generation != generation:
                 SLog.w(TAG, "生成回执期间连接已改变，保留收据但不跨连接发送")

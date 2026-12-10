@@ -6,6 +6,7 @@ configuration; only validated release payloads enter the staged installation.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -69,7 +70,7 @@ def write(data, **changes):
 
 
 @contextmanager
-def lock(name="install.lock"):
+def lock(name="install.lock", *, wait_sec=0):
     path = root() / name
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
@@ -80,11 +81,22 @@ def lock(name="install.lock"):
             import msvcrt
             if not os.fstat(fd).st_size:
                 os.write(fd, b"0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            def acquire():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def acquire():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + wait_sec
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK} or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         yield
     finally:
         os.close(fd)
@@ -203,13 +215,15 @@ def _resume_live_verification(data):
     pid, created = data.get("child_pid"), data.get("child_created")
     if not pid or not created:
         return None
+    from mino_scout.tools.keep_alive.supervisor import saved_supervisor
+    service = saved_supervisor(data.get("service_owner"))
     try:
         proc = psutil.Process(pid)
         if proc.create_time() != created or not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
             return None
     except psutil.NoSuchProcess:
         return None
-    if _confirm_registered_process(data["operation_id"], pid, created):
+    if (service is None or service.owns(pid)) and _confirm_registered_process(data["operation_id"], pid, created):
         return 0
     with lock():
         current = read(data["operation_id"])
@@ -235,6 +249,7 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
     if development():
         raise ValueError("源码 Scout 不执行安装包更新，请更新源码并重启")
     from mino_scout.service import read_pid, pid_alive
+    from mino_scout.tools.keep_alive.supervisor import find_supervisor
     if not BUILD.fullmatch(build_id) or build_id.lower() == "latest":
         raise ValueError("必须指定有效的固定 build_id")
     if action not in {"update", "rollback"}:
@@ -271,6 +286,7 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
             if previous != source.get("build_id") or not (op_path(rollback_of) / "previous-bin").is_dir():
                 raise RuntimeError("当前版本或保留旧层与回退来源不匹配")
         from mino_scout.tools.update.retention import prune_locked
+        service = find_supervisor(parent_pid) if parent_pid else None
         prune_locked(config_dir(), current_build=previous)
         directory = op_path(opid)
         directory.mkdir(mode=0o700)
@@ -279,6 +295,8 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
             "manifest_url": url, "state": "installing",
             "created_at": time.time(), "retention": {"owner": "mino-scout.fixed-update.v1"}, "parent_pid": parent_pid,
             "parent_created": psutil.Process(parent_pid).create_time() if parent_pid else 0}
+        if service is not None:
+            data["service_owner"] = service.kind
         write(data)
         try:
             # The helper runtime/app must outlive replacement of bin. Browser payload
@@ -289,11 +307,15 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
             kwargs = {"env": {**os.environ, "MINO_SCOUT_HOME": str(config_dir())},
                       "cwd": str(directory), "stdin": subprocess.DEVNULL,
                       "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
-            if os.name == "nt":
+            if service is not None:
+                service.launch_helper(args, cwd=directory, env=kwargs["env"],
+                                      unit_suffix=hashlib.sha256(opid.encode()).hexdigest()[:24])
+            elif os.name == "nt":
                 kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                subprocess.Popen(args, **kwargs)
             else:
                 kwargs["start_new_session"] = True
-            subprocess.Popen(args, **kwargs)
+                subprocess.Popen(args, **kwargs)
         except Exception as exc:
             write(data, state="failed", reason="独立助手启动失败：" + type(exc).__name__,
                   retention={"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": time.time()})
@@ -473,11 +495,16 @@ def _startup_failure(opid, reason, rollback):
 
 
 def _start_and_verify(data, rollback=False):
+    from mino_scout.tools.keep_alive.supervisor import saved_supervisor
+
+    service = saved_supervisor(data.get("service_owner"))
     exe = config_dir() / "bin" / ("mino-scout.exe" if os.name == "nt" else "mino-scout")
     with lock():
         data = read(data["operation_id"])
         write(data, state="rollback_verifying" if rollback else "verifying",
               child_pid=None, child_created=None)
+    if service is not None:
+        return _start_managed_and_verify(data, service, rollback=rollback)
     kwargs = {"cwd": str(config_dir()), "env": {**os.environ, "MINO_SCOUT_HOME": str(config_dir())},
               "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
@@ -520,6 +547,55 @@ def _start_and_verify(data, rollback=False):
     return False
 
 
+def _start_managed_and_verify(data, service, *, rollback):
+    from mino_scout.service import read_pid
+    from mino_scout.tools.keep_alive.process_control import request_local_stop, stop_requested_for
+
+    opid = data["operation_id"]
+    if stop_requested_for(data["parent_pid"], data["parent_created"]):
+        raise RuntimeError("Scout 已收到本机停止请求，未自动重启服务")
+    requested_at = service.start()
+    deadline = time.monotonic() + 120
+    candidate = None
+    while time.monotonic() < deadline:
+        if candidate is None:
+            pid = read_pid()
+            if pid > 1:
+                try:
+                    process = psutil.Process(pid)
+                    created = process.create_time()
+                    old = (pid, created) == (data["parent_pid"], data["parent_created"])
+                    if not old and created >= requested_at - 0.05 and service.owns(pid):
+                        candidate = (process, created)
+                        with lock():
+                            write(read(opid), child_pid=pid, child_created=created)
+                except psutil.NoSuchProcess:
+                    pass
+        if candidate is not None:
+            process, created = candidate
+            if service.owns(process.pid) and _confirm_registered_process(opid, process.pid, created):
+                return True
+            try:
+                if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+                    break
+            except psutil.NoSuchProcess:
+                break
+        time.sleep(.4)
+    if service.systemd:
+        # Stop the unit before rollback; a failed child may already be queued
+        # for restart by Restart=on-failure.
+        subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=30)
+    elif candidate is not None:
+        process, created = candidate
+        if process.is_running() and process.create_time() == created and service.owns(process.pid):
+            request_local_stop(process.pid)
+            process.wait(timeout=30)
+    if service.main_pid():
+        raise RuntimeError("服务进程未确认停止，不切换安装目录")
+    _startup_failure(opid, "服务未完成连接及运行版本核验", rollback)
+    return False
+
+
 def helper(opid, *, recover=False):
     directory = op_path(opid)
     if getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent != (directory / "helper-bin").resolve():
@@ -536,7 +612,7 @@ def _helper(opid, *, recover=False):
         return 0
     if data.get("helper_started") and not recover:
         return 1  # explicit recovery only; never replay a partially installed op
-    with lock():
+    with lock(wait_sec=15):
         data = read(opid)
         if data["state"] in FINAL:
             return 0

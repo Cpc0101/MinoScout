@@ -172,7 +172,7 @@ CLI 恢复也须旧进程退出；不能通过删除锁文件清除维护状态�
 ### D1 P0 收口（2026-10-17）
 
 - 下载、清单、哈希或兼容检查在切换前失败时，助手验证原 bin 身份并重新启动旧版；只有旧版重新注册且运行 build 核验通过才记 `rolled_back`。保留原失败原因和暂存目录；启动或身份核验失败继续 `needs_operator`。这条路径仍有停机窗口，并非无停机预下载。
-- 助手检查自身启动的子进程 PID/创建时间、注册时间、连接状态及进程加载的 build/source_commit。CLI 操作无需 Nexus 同名操作记录即可完成；`update-status` 本身仍只读。旧 sidecar、仅磁盘版本、未注册或不匹配 build 均不能确认成功。
+- 助手检查本次启动的 Scout PID/创建时间、注册时间、连接状态及进程加载的 build/source_commit。在线 Scout 若属于 launchd / systemd，先按子进程与服务主进程的真实祖先关系记录原托管方，更新后只由同一托管方启动，并检查新进程仍归它所有。systemd 更新助手在独立的 transient service 单元运行，不留在被停掉的执行单元内。新生成的 launchd 和 systemd 服务使用 `service-run`（有界日志）；已有 Linux 服务定义在下一次安装或服务启动修复时采用新定义，固定更新不覆盖服务定义。CLI 操作无需 Nexus 同名操作记录即可完成；`update-status` 本身仍只读。旧 sidecar、仅磁盘版本、未注册或不匹配 build 均不能确认成功。
 - 发布 workflow_dispatch 增加 `rollback_evidence_json`，经环境变量传入 manifest 生成器，避免把输入拼入 shell。tag 自动发布默认无兼容声明。可选择已实测提交/tag 手动运行工作流，绑定该提交产物的 build_id；发布操作由发布负责人执行。
 - 输入为 JSON 数组，每项包含 `build_id`（本次目标）、`previous_build_id`、`platforms`。每个平台项包含 `os`、`arch`、`update_passed: true`、`rollback_passed: true`、`config_preserved: true` 和 `evidence_url`（可审计的 HTTPS 实测报告）。必须覆盖本次全部发布平台，禁止重复平台、重复旧版、同版回退和目标不匹配。
 - manifest 保留 `rollback_evidence` 并从有效记录生成 `rollback_build_ids`。原 `--rollback-build-id` 参数只能与证据列表一致，不能凭参数直接放行。空证据仍为 `automatic_rollback=false`。证据字段校验不代替真实演练；本次不预填任何兼容 build，也未发布正式包。

@@ -70,29 +70,32 @@ def main():
         assert api['executor'] == api['platform'] == 'api'
         assert api in runtime_input_capabilities()
         if len(sys.argv) > 1:
+            import types
+
             nexus = Path(sys.argv[1])
-            spec = importlib.util.spec_from_file_location('nexus_api_contract_fixture', nexus / 'mino_nexus/core/api_contract.py')
-            contract = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(contract)
             node = SimpleNamespace(node_id='fixture', executors={'api': SimpleNamespace(**api_executor)},
                 devices={row['sn']: SimpleNamespace(**row) for row in register['devices']}, runtime_capabilities=register['runtime_capabilities'])
-            # Load the pure platform contract only; no Nexus services or database.
-            import types
-            package = types.ModuleType('mino_nexus.core')
-            platform_spec = importlib.util.spec_from_file_location('mino_nexus.core.platform_contract', nexus / 'mino_nexus/core/platform_contract.py')
-            platform_contract = importlib.util.module_from_spec(platform_spec)
-            sys.modules['mino_nexus.core'] = package
-            sys.modules['mino_nexus.core.platform_contract'] = platform_contract
-            platform_spec.loader.exec_module(platform_contract)
-            assert contract.runtime_error(node, 'apifixture') == ''
-            api['features'] = ['http']
-            assert contract.runtime_error(node, 'apifixture') == 'api_testing_contract_required'
-            api['features'] = contract.FEATURES
-            node.runtime_capabilities = []
-            assert contract.runtime_error(node, 'apifixture') == 'api_testing_contract_required'
-            node.runtime_capabilities = register['runtime_capabilities']
-            node.executors['api'].available = False
-            assert contract.runtime_error(node, 'apifixture') == 'api_runtime_unavailable'
+            # Load only these stdlib contract modules, not the Nexus app or database.
+            with patch.dict(sys.modules, {name: types.ModuleType(name) for name in ('mino_nexus', 'mino_nexus.core')}):
+                for name in ('protocol', 'platform_contract', 'api_contract'):
+                    full_name = f'mino_nexus.core.{name}'
+                    spec = importlib.util.spec_from_file_location(full_name, nexus / f'mino_nexus/core/{name}.py')
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[full_name] = module
+                    setattr(sys.modules['mino_nexus.core'], name, module)
+                    spec.loader.exec_module(module)
+                contract = sys.modules['mino_nexus.core.api_contract']
+                assert contract.runtime_error(node, 'apifixture') == ''
+                api['features'] = ['new_feature', *reversed(contract.FEATURES)]
+                assert contract.runtime_error(node, 'apifixture') == ''
+                api['features'] = ['http']
+                assert contract.runtime_error(node, 'apifixture') == 'api_testing_contract_required'
+                api['features'] = contract.FEATURES
+                node.runtime_capabilities = []
+                assert contract.runtime_error(node, 'apifixture') == 'api_testing_contract_required'
+                node.runtime_capabilities = register['runtime_capabilities']
+                node.executors['api'].available = False
+                assert contract.runtime_error(node, 'apifixture') == 'api_runtime_unavailable'
 
         env = {**os.environ, 'PYTHONPATH': str(ROOT)}
         result = subprocess.run([sys.executable, '-c',

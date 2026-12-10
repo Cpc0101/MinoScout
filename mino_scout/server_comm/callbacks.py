@@ -142,11 +142,11 @@ def account(
 def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=None) -> str:
     import time
 
-    from mino_scout.plugins.mail_otp import MailOtpError, fetch_otp_via_imap
-    from mino_scout.server_comm.mail_requests import consume, finish
+    from mino_scout.plugins.mail_otp import MailOtpError
+    from mino_scout.server_comm.mail_requests import consume, finish, wait_code
     from mino_scout.server_comm.otp_progress import Progress
     from mino_scout.runtime.script_exec import ScriptAbort
-    from mino_scout.runtime.secret_redaction import remember
+    from mino_scout.runtime.secret_redaction import remember_otp
 
     case._guard()
     policy = policy if isinstance(policy, dict) else {}
@@ -158,7 +158,7 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
     except (TypeError, ValueError, OverflowError):
         raise ScriptAbort("验证码轮询预算无效", reason_code="otp_policy_invalid", status="blocked") from None
     recipient = str(getattr(case, "_mail_to", "") if to_address is None else to_address).strip()
-    config, window = consume(case, policy, recipient, account_id, request)
+    _, window = consume(case, policy, recipient, account_id, request)
     t0 = time.monotonic()
     end = min(window["expires"], t0 + min(wait_ms, _OTP_WAIT_CEILING_MS) / 1000)
     if case.deadline:
@@ -167,22 +167,11 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
     tracker = Progress(case, state='waiting', deadline=end, request=request).start()
     diagnostics, progress = tracker.diagnostics, tracker.stats
 
-    def stopped() -> bool:
-        case._guard()
-        return False
-
     try:
         if remain_ms <= 0:
             raise MailOtpError('otp_request_expired')
-        code = fetch_otp_via_imap(
-            **config, since_ts=window["started"], mailbox_boundary=window["boundary"],
-            from_allowlist=list(policy.get("otp_from_allowlist") or []),
-            subject_contains=str(policy.get("otp_subject_contains") or ""),
-            poll_interval_ms=poll_ms, max_wait_ms=remain_ms, deadline_monotonic=end,
-            should_stop=stopped, diagnostics=diagnostics, progress=progress,
-            consumed_messages=case._otp_messages.setdefault(tuple(config[key].lower() for key in
-                ("imap_host", "inbox_address", "to_address")), set()),
-        )
+        code = wait_code(case, account_id=account_id, request=request, end=end,
+                         diagnostics=diagnostics, progress=progress)
         case._guard()
         if time.monotonic() >= end:
             raise MailOtpError('otp_request_expired')
@@ -190,7 +179,7 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
         if not code:
             raise MailOtpError('otp_mail_code_not_found')
         # Register before reporting or any further callback can expose the value.
-        remember(code)
+        remember_otp(code)
         tracker.finish('succeeded')
         _record_gmail_wait(case, t0, remain_ms, diagnostics, progress)
         return code
@@ -270,11 +259,8 @@ def _otp_source(case, account):
             status="blocked",
         )
     if mode in {"gmail", "auto"}:
-        from mino_scout.plugins.state import plain_value, secret_value
-        node_id = str(getattr(case.core, "node_id", "") or "")
-        inbox = str(policy.get("otp_inbox_address") or "").strip() or plain_value("mail", "gmail", "inbox_address")
-        password = secret_value(node_id, "mail", "gmail", "app_password")
-        if inbox and password:
+        from mino_scout.server_comm.mail_requests import available
+        if available(case, getattr(account, "id", "")):
             return "mail", policy
 
     fixed = ""
@@ -305,10 +291,11 @@ def otp(case, account=None, *, request=None) -> str:
     from mino_scout.runtime.secret_redaction import remember
 
     mode, source = _otp_source(case, account)
-    code = source if mode == "fixed" else _gmail_code(case, source, to_address=getattr(account, "email", ""),
-                                                      account_id=getattr(account, "id", ""), request=request)
-    remember(code)
-    return code
+    if mode == "fixed":
+        remember(source)
+        return source
+    return _gmail_code(case, source, to_address=getattr(account, "email", ""),
+                       account_id=getattr(account, "id", ""), request=request)
 
 
 def otp_mail(case, *, slot="default", request=None) -> str:
@@ -329,11 +316,7 @@ def otp_mail(case, *, slot="default", request=None) -> str:
         )
     # Old scripts called otp_mail() without leasing. Preserve that node-configured
     # IMAP path only when no slot account exists; never lease implicitly here.
-    from mino_scout.runtime.secret_redaction import remember
-
-    code = _gmail_code(case, {}, request=request)
-    remember(code)
-    return code
+    return _gmail_code(case, {}, request=request)
 
 
 def llm(case, prompt: str, text: str = "", schema: dict | None = None) -> Any:

@@ -9,7 +9,8 @@ class NexusCallbackError(RuntimeError):
     """Local transport diagnosis; never implies a callback can be replayed."""
 
     CODES = frozenset({"nexus_unreachable", "nexus_disconnected", "nexus_timeout",
-                       "nexus_transport_error", "nexus_invalid_reply", "nexus_invalid_budget", "nexus_reply_identity_mismatch"})
+                       "nexus_transport_error", "nexus_invalid_reply", "nexus_invalid_budget",
+                       "nexus_reply_identity_mismatch", "nexus_revalidation_rejected"})
 
     def __init__(self, code):
         self.code = code if isinstance(code, str) and code in self.CODES else "nexus_transport_error"

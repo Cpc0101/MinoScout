@@ -44,7 +44,7 @@ def fixture(pipe, directory, browser, callback, launch):
         time.sleep(0.05)
 
 
-def run(directory, browser=False, timeout=False):
+def run(directory, *, browser=False, mode):
     ctx = mp.get_context('spawn')
     parent, child = ctx.Pipe()
     callback = '--callback' in sys.argv
@@ -89,20 +89,31 @@ def run(directory, browser=False, timeout=False):
         store.start('task', 'attempt')
         manager.store = store
         stop = ctx.Event()
-        if not timeout:
-            stop.set()
         job = dict(task_id='task', attempt_id='attempt', run_id='task', sn='web-fixture', platform='web',
                    execution_kind='case', stop=stop, process=proc, tree=tree, lane_key='attempt', claim_state='created')
         manager.jobs['attempt'] = job
+        if mode == 'cancel':
+            manager.cancel_run('task')
+            assert stop.is_set() and store.status('task', 'attempt')['cancel_requested']
+        elif mode == 'bare-stop':
+            stop.set()
+            assert not store.status('task', 'attempt')['cancel_requested']
         began = time.monotonic()
-        manager._monitor(job, parent, 0.1 if timeout else 30)
+        manager._monitor(job, parent, 0.1 if mode == 'timeout' else 30)
         if callback:
             assert called.is_set(), 'callback fixture was not dispatched'
             assert time.monotonic() - began < 12, 'callback blocked cancellation monitor'
         result = store.status('task', 'attempt')
         assert result['sealed'] and result['resource_isolated']
         assert result['execution_started'] == 'unknown' and result.get('browser_closed') is not True
-        assert result['reason_code'] == ('script_timeout' if timeout else 'cancelled'), result
+        expected_status, expected_reason = {
+            'cancel': ('cancelled', 'cancelled'),
+            'bare-stop': ('blocked', 'worker_interrupted'),
+            'timeout': ('blocked', 'script_timeout'),
+        }[mode]
+        assert (result['status'], result['reason_code']) == (expected_status, expected_reason), result
+        assert result['cancel_requested'] == (mode == 'cancel'), result
+        assert result['execution_stopped'] is True, result
         assert not proc.is_alive()
         assert runtime.capacity()['lanes_free'] == 1, runtime.capacity()
         proof = manager.resource_status('task', 'attempt')
@@ -132,7 +143,7 @@ def run(directory, browser=False, timeout=False):
             output = Path(sys.argv[sys.argv.index('--wire-output') + 1])
             output.write_text(json.dumps({'summary': result, 'proof': proof,
                 'events': store.events('task', 'attempt', limit=200)}))
-        print('PASS:', 'chromium' if browser else 'native child', 'timeout' if timeout else 'cancel',
+        print('PASS:', 'chromium' if browser else 'native child', mode,
               'verified process stop, immutable UNKNOWN, same-generation recovery, next claim')
     finally:
         gate.set()
@@ -143,7 +154,7 @@ def run(directory, browser=False, timeout=False):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='scout-worker-stop-') as tmp:
-        for index, timeout in enumerate((False, True)):
+        for index, mode in enumerate(('cancel', 'bare-stop', 'timeout')):
             path = Path(tmp) / str(index)
             path.mkdir()
-            run(path, browser='--browser' in sys.argv, timeout=timeout)
+            run(path, browser='--browser' in sys.argv, mode=mode)

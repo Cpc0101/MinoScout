@@ -406,11 +406,12 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN} run
+ExecStart=${BIN} service-run
 WorkingDirectory=${PREFIX}
 Environment="MINO_SCOUT_HOME=${PREFIX}"
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

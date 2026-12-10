@@ -8,10 +8,11 @@ def run() -> int:
         import copy
         import json
         import threading
+        import uuid
         import time
         from types import SimpleNamespace
         from unittest.mock import patch
-        from mino_scout.plugins import mail_otp, state
+        from mino_scout.plugins import mail_otp
         from mino_scout.server_comm import callbacks, mail_requests, otp_progress
         from mino_scout.runtime.script_exec import ScriptAbort, ScriptHalt
         
@@ -43,13 +44,14 @@ def run() -> int:
         account=SimpleNamespace(id='account-fixture', email='recipient@example.invalid', otp='', otp_policy=policy)
         settings={'inbox_address':'inbox@example.invalid', 'imap_host':'imap.example.invalid:993',
                   'app_password':'fixture-secret-no-print', 'to_address':account.email}
-        boundary={'uid_validity':7,'min_uid':501}
+        def prepare_boundary(_case, *, account_id, end, expires, progress):
+            return uuid.uuid4().hex, expires
+
         def prepared(c):
-            with patch.object(mail_requests, 'settings', return_value=dict(settings)), patch.object(mail_otp, 'capture_otp_boundary', return_value=boundary):
+            with patch.object(mail_requests, 'settings', return_value=dict(settings)), patch.object(mail_requests, 'prepare_boundary', side_effect=prepare_boundary):
                 return callbacks.otp_request(c, account)
-        
-        stack.enter_context(patch.object(state,"plain_value",return_value="inbox@example.invalid"))
-        stack.enter_context(patch.object(state,"secret_value",return_value="fixture-secret-no-print"))
+
+        stack.enter_context(patch.object(mail_requests, "available", return_value=True))
         preparation_started=time.monotonic()
         c=case(); token=prepared(c)
         preparation_finished=time.monotonic()
@@ -57,18 +59,18 @@ def run() -> int:
         check('prepared state', callbacks.otp_status(c, request=token)['state']=='prepared')
         check('case boundary scope', callbacks.otp_status(case(), request=token)=={'state':'unavailable'})
         before=copy.deepcopy(c._otp_requests)
-        with patch.object(mail_otp,'fetch_otp_via_imap',side_effect=AssertionError('Unexpected mailbox read')):
+        with patch.object(mail_requests,'wait_code',side_effect=AssertionError('Unexpected mailbox read')):
             for _ in range(20): callbacks.otp_status(c, request=token)
         check('read query preserves token', c._otp_requests==before)
         check('deadline not extended', c._otp_requests[token]['expires']==before[token]['expires'])
         
         started=threading.Event(); release=threading.Event(); results=[]
-        def fetch(**kwargs):
+        def fetch(_case, **kwargs):
             kwargs['progress'].update(phase='fetch',polls=2,messages=1,matched=1)
             kwargs['diagnostics'].update(connection_attempts=1,reconnects=0)
             started.set(); assert release.wait(4)
             return '654321'
-        with patch.object(mail_requests,'settings',return_value=dict(settings)), patch.object(mail_otp,'fetch_otp_via_imap',side_effect=fetch) as fetched, patch('mino_scout.runtime.secret_redaction.remember') as remember:
+        with patch.object(mail_requests,'settings',return_value=dict(settings)), patch.object(mail_requests,'wait_code',side_effect=fetch) as fetched, patch('mino_scout.runtime.secret_redaction.remember_otp') as remember:
             worker=threading.Thread(target=lambda: results.append(callbacks.otp(c,account,request=token)))
             worker.start(); assert started.wait(2)
             time.sleep(1.05)
@@ -94,8 +96,8 @@ def run() -> int:
         # A guard's BaseException is preserved and reservations/heartbeat are cleaned up.
         for reason in ('cancelled','script_timeout'):
             c=case(); token=prepared(c)
-            def halted(**kwargs): raise ScriptHalt('fixture halt',reason_code=reason)
-            with patch.object(mail_requests,'settings',return_value=dict(settings)),patch.object(mail_otp,'fetch_otp_via_imap',side_effect=halted):
+            def halted(_case, **kwargs): raise ScriptHalt('fixture halt',reason_code=reason)
+            with patch.object(mail_requests,'settings',return_value=dict(settings)),patch.object(mail_requests,'wait_code',side_effect=halted):
                 rejected(reason,lambda: callbacks.otp(c,account,request=token),ScriptHalt)
             check(reason+' final state',callbacks.otp_status(c,request=token)['state']==('cancelled' if reason=='cancelled' else 'timed_out'))
             check(reason+' releases active',not c._otp_active)
@@ -145,8 +147,8 @@ def run() -> int:
         check('new receipt preserved',callbacks.otp_status(c,request=new)['state']=='prepared')
         
         c=case()
-        def prepare_halt(**kwargs):raise ScriptHalt('fixture halt',reason_code='cancelled')
-        with patch.object(mail_requests,'settings',return_value=dict(settings)),patch.object(mail_otp,'capture_otp_boundary',side_effect=prepare_halt):
+        def prepare_halt(_case, **kwargs):raise ScriptHalt('fixture halt',reason_code='cancelled')
+        with patch.object(mail_requests,'settings',return_value=dict(settings)),patch.object(mail_requests,'prepare_boundary',side_effect=prepare_halt):
             rejected('cancelled',lambda:callbacks.otp_request(c,account),ScriptHalt)
         check('cancelled prepare leaves no token or reservation',not c._otp_requests and not c._otp_active)
         

@@ -40,7 +40,7 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `v` | int | 信封格式编号，收发双方必须一致，不做协商。收到不一致：Nexus 关连接并在 UI 报错；Scout 关连接并退避重连 |
+| `v` | int | 必填的信封格式编号，当前为 2，必须是整数且不做协商。REGISTER / REGISTERED 的 `protocol_version` 也必须为同一整数。缺失、类型不符或值不一致关闭连接（1008，`protocol_version_unsupported`）并显示诊断；Scout 启用正常重连退避 |
 | `type` | str | 见 §3 |
 | `msg_id` | str | ULID。发送方生成，全局唯一 |
 | `reply_to` | str \| null | 应答类消息填对应请求的 `msg_id` |
@@ -181,7 +181,7 @@ Scout 重装保留 `scout_id` 和已有长期 token，先以 `pending_install_to
 `plugins` 可省略。省略表示这台 Scout 还不认识插件状态，网页显示「需更新后才能配置插件」。每项必有 `class` / `id` / `installed` / `configured`。非密钥明文放在 `values`（如 Gmail `inbox_address`），已写入本机私有凭据文件的字段名放在 `saved_secrets`。密钥值不上报。`class` 为 `cli` / `mcp` / `bot` / `mail`。`REGISTER` 使用同一份列表。
 
 
-`runtime_capabilities` 可省略。省略表示这台正在运行的进程没有上报输入契约，Nexus 不凭版本号猜测它是否支持当前焦点输入。列表只含执行器实际实现的组合；`REGISTER` 与 `HEARTBEAT` 使用同一份列表，心跳带上它，重启后的新进程才会被当成支持新契约。输入合同使用 `supported_combinations`（`target_mode` + `write_modes`）；Web 执行合同必须恰好有一条 `id=web.capabilities`、`executor=playwright`、`platform=web`、整数 `contract_version=1` 的记录。`features` 必须是至多 20 项的非空字符串列表，不得重复，且必须与协议中的完整 Web 能力集合精确相等（当前 17 项）；不能只声明请求所需子集。合同缺失、重复、格式畸形或字段不合法时返回 `web_runtime_capability_required`；能力集合不完整、含未知项或无法满足当前请求时返回 `web_runtime_capability_unsupported`。两者都在设备动作前以 `execution_started=no` 拒绝，不能靠 Scout 版本号猜测支持。
+`runtime_capabilities` 可省略。省略表示这台正在运行的进程没有上报输入契约，Nexus 不凭版本号猜测它是否支持当前焦点输入。列表只含执行器实际实现的组合；`REGISTER` 与 `HEARTBEAT` 使用同一份列表，心跳带上它，重启后的新进程才会被当成支持新契约。输入合同使用 `supported_combinations`（`target_mode` + `write_modes`）；未知附加字段可忽略，不放宽已知模式或平台校验。Web 执行合同必须恰好有一条 `id=web.capabilities`、`executor=playwright`、`platform=web`、整数 `contract_version=1` 的记录。Web 和 `api.testing` 的 `features` 是最多 64 个非空、不重复、每项最多 128 字符的字符串列表，必须包含对应 v1 基线（`WEB_CAPABILITIES_V1_REQUIRED` / `API_TESTING_FEATURES_V1_REQUIRED`），顺序不限；未知附加项不授予任何已知动作，也不影响注册。Web 合同缺失、重复、格式畸形或字段不合法时返回 `web_runtime_capability_required`；能力集合缺少基线或不能满足当前请求时返回 `web_runtime_capability_unsupported`。两者都在设备动作前以 `execution_started=no` 拒绝，不能靠 Scout 版本号猜测支持。添加能力时保持 v1 基线不变；严格比较完整集合的既有旧端应先升级兼容读取再开启新增广播。
 
 `device_delta` 只报**变化**的设备；无变化时可省略。Nexus 据此更新连通性，并在下一次组装菜单时生效。权威设备状态以心跳为准；`EXECUTE node.device_*` 是即时通知。
 
@@ -1137,8 +1137,8 @@ iOS 设备的连通性**逐台**判定：`pairingState` 已配对，且当前有
 仅配对、无 transport，或 `tunnelState=unavailable`，是 Xcode 历史名单，
 **不可控，不上报为在线**，避免假在线被派单。空闲时 `tunnelState=disconnected`
 很常见（命令下发时才建隧道），单独出现不代表离线。
-WDA HTTP **按设备**解析，不再只认全局 `127.0.0.1:8100`：配置覆盖 →
-CoreDevice `tunnelIPAddress`（局域网）→ USB `iproxy` 本机端口 → 全局默认。
+WDA HTTP **按设备**解析：设备级配置覆盖 → 该设备 CoreDevice `tunnelIPAddress`（局域网）→
+按硬件 UDID 独占且已核验的 USB `iproxy` 本机端口；无全局默认地址。
 WDA 是否监听不影响设备在线判定，只影响该节点 `provides`：
 
 - 设备已连、各设备 WDA 均未起 → `ios_wda.available=true`，`provides` 只含装包/卸载/读版本；
@@ -1159,7 +1159,7 @@ mac / win 同理：宿主在就可用，桌面未就绪时 `provides` 收窄到�
 
 ### 身份与异步派发
 
-REGISTER / HEARTBEAT 增加 `record_api_version`（缺省 0；支持此节的节点报 1）。`ScriptRun` 保留原字段，增加 `task_id`、`attempt_id`、`owner_user_id`、`execution_timeout_sec`（默认 600）。owner 来自 Nexus 的已认证任务身份。task_id 缺省沿用 run_id；attempt_id 缺省沿用 session_id；不重新解释既有 run_id/session_id。重投相同 attempt 只返回已有状态，载荷不一致拒绝；显式重跑生成新 attempt/session。
+REGISTER / HEARTBEAT 增加 `record_api_version`（缺省 0；支持此节的节点报整数 1，或继续包含原 v1 能力的更高整数；接收端只启用已知版本的行为）。`ScriptRun` 保留原字段，增加 `task_id`、`attempt_id`、`owner_user_id`、`execution_timeout_sec`（默认 600）。owner 来自 Nexus 的已认证任务身份。task_id 缺省沿用 run_id；attempt_id 缺省沿用 session_id；不重新解释既有 run_id/session_id。重投相同 attempt 只返回已有状态，载荷不一致拒绝；显式重跑生成新 attempt/session。
 
 `script.submit` 是短请求：Scout 持久接单后返回 RESULT PASS，data 为执行摘要，state=accepted、status=queued。**这只确认接单，不代表测试通过。** 脚本预算取 execution_timeout_sec，独立于本次通信 timeout_sec。旧 script.run 仍支持同步调用。
 
@@ -1286,6 +1286,8 @@ started_at/finished_at 来自 Scout 实际执行，带时区，缺失保留 null
 ### 本机编写调试与执行工作区（2026-11-18）
 
 正式 `case_run` 与本机 `debug_case` 共用持久准入、租约、执行 API 和 record.* 证据。调试不拉仓、不把每段包装成独立正式任务。首期仅支持本机编写、本机调试：调用方通过本机 CLI 核对 node_id，Nexus 要求显式 node_id 与设备归属一致；远端节点仅用于正式执行。
+
+**短断链写入复验。** Scout 只允许仍持有原 attempt 的同一进程，在新的已认证连接上用 `EXECUTE capability_id=script.lease` 的 `params.op="revalidate"` 请求复验；参数必须包含原 `task_id/session_id/attempt_id/case_id`、`node_id`、当前 `node_connection_generation`，可加认证节点的 `owner_user_id`。Nexus 在同一写事务核对已认证连接与进程、原任务与已确认的活跃 Scout 回执、未取消、无未决写、原设备与账号未过期的完整资源代次，续租后才返回 `PASS`，`data` 含 `contract="script.lease.revalidation.v1"`、上述所有身份（`owner_user_id` 为认证节点账号）、`sn`、`occupied=true`、`resource_epoch_digest`（原资源代次集合的 64 字符十六进制摘要）。Scout 仅接受与本地原 attempt 和仍当前的认证连接完全一致的复验回执；复验不消除本地未知写，不重新派发、换租约或解隔离。普通 `script.lease` 的续租或 `occupied` 回复、过期或缺失的证明均不能解除断链写闩。旧 Nexus/Scout 可继续用普通租约，不能用旧结果复验。
 
 `ScriptRun` 增加 `execution_kind`（case/debug，缺省 case）与 `workspace`。case 禁止传 workspace；debug 必须传本机已有编写目录的绝对路径，repo_url/branch/revision 必须为空。script.submit 仍先持久接单，再启动独立进程；debug worker 持有应用与 Python 上下文，片段结束不封存会话。execution_timeout_sec 不作为调试会话总期限，每段 timeout_sec 默认 60、范围 1–3600 秒。
 

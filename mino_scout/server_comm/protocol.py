@@ -318,7 +318,7 @@ def valid_record_store_id(value: Any) -> bool:
     return (isinstance(value, str) and len(value) == 32
             and all(char in "0123456789abcdef" for char in value))
 
-WEB_CAPABILITIES = (
+WEB_CAPABILITIES_V1_REQUIRED = (
     "auth_snapshot",
     "uri_direct",
     "network_observation",
@@ -338,7 +338,16 @@ WEB_CAPABILITIES = (
     "javascript_execution",
     "file_upload",
 )
+WEB_CAPABILITIES = WEB_CAPABILITIES_V1_REQUIRED
+API_TESTING_FEATURES_V1_REQUIRED = ("http", "frozen_response", "assertions", "no_ui", "owner_profiles")
 _WEB_CAPABILITY_SET = frozenset(WEB_CAPABILITIES)
+
+
+def supports_features(features: Any, required: tuple[str, ...]) -> bool:
+    """An additive announcement must include the stable contract's baseline."""
+    return (isinstance(features, list) and len(features) <= 64
+            and all(isinstance(item, str) and 0 < len(item) <= 128 for item in features)
+            and len(set(features)) == len(features) and set(required).issubset(features))
 CASE_TAG_MAX_COUNT = 32
 CASE_TAG_MAX_LENGTH = 64
 CASE_TAG_SKIP_REASONS = frozenset({"tag_excluded", "tag_not_included"})
@@ -928,22 +937,35 @@ def dumps(env: Envelope) -> dict[str, Any]:
 
 def loads(raw: dict[str, Any]) -> Envelope:
     """dict → Envelope。未知 type 抛 UnknownMessageType，调用方应记 warn 并忽略（§7）。"""
+    if not isinstance(raw, dict):
+        raise ValueError("envelope_invalid")
+    version = raw.get("v")
+    if type(version) is not int or version != PROTOCOL_VERSION:
+        raise UnsupportedProtocolVersion("protocol_version_unsupported")
     try:
         mtype = MsgType(raw["type"])
     except ValueError as exc:
         raise UnknownMessageType(raw.get("type")) from exc
     payload_cls = PAYLOAD_BY_TYPE[mtype]
     body = raw.get("payload") or {}
+    if mtype in {MsgType.REGISTER, MsgType.REGISTERED}:
+        declared = body.get("protocol_version") if isinstance(body, dict) else None
+        if type(declared) is not int or declared != version:
+            raise UnsupportedProtocolVersion("protocol_version_unsupported")
     hints = _resolve_hints(payload_cls)
     kwargs = {n: _decode(t, body[n]) for n, t in hints.items() if n in body}
     return Envelope(
-        v=int(raw.get("v", PROTOCOL_VERSION)),
+        v=version,
         type=mtype,
         msg_id=raw["msg_id"],
         reply_to=raw.get("reply_to"),
         ts=raw["ts"],
         payload=payload_cls(**kwargs),
     )
+
+
+class UnsupportedProtocolVersion(ValueError):
+    pass
 
 
 class UnknownMessageType(Exception):

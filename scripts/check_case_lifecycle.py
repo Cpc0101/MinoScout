@@ -335,40 +335,25 @@ def checkpoint_progress_smoke():
 
 def otp_request_smoke():
     from unittest.mock import patch
-    from mino_scout.plugins import mail_otp, state
-    from mino_scout.server_comm import callbacks
+    from check_mail_broker import FakeMailbox, ORIGIN, OWNER, bind_account, fixtures, wait_until
+    from mino_scout.plugins.mail_broker import MailBroker
+    from mino_scout.server_comm.mail_ipc import JobMail
     from mino_scout.runtime.script_exec import _Scout, ScriptAbort
 
-    class Inbox:
-        sock = None
-        epoch = 7
-        next_uid = 501
-        messages = {500: "123456"}
-        searched = []
-
-        def response(self, field):
-            return field, [str(self.epoch if field == "UIDVALIDITY" else self.next_uid).encode()]
-
-        def uid(self, command, *args):
-            if command == "SEARCH":
-                self.searched.append(args[0])
-                # Also emulate servers returning the last old UID for an empty n:* range.
-                return "OK", [b" ".join(str(uid).encode() for uid in self.messages)]
-            rows = []
-            for ident in args[0].split(","):
-                msg = EmailMessage()
-                msg["To"], msg["Date"] = "fixture@example.invalid", formatdate(usegmt=True)
-                msg.set_content("Verification code: " + self.messages[int(ident)])
-                raw = msg.as_bytes()
-                rows.append((f"1 (UID {ident} BODY[] {{{len(raw)}}}".encode(), raw))
-            return "OK", rows
-
-        def logout(self):
-            return "BYE", []
+    jobs = []
+    policy = {"otp_mode": "gmail", "otp_max_wait_ms": 4500}
+    recipient = "fixture@fixture.invalid"
+    core = SimpleNamespace(node_id="offline", _plugins_ready=True)
 
     def make_case():
-        return SimpleNamespace(core=SimpleNamespace(node_id="offline"), _guard=lambda: None, deadline=0,
-                               _otp_requests={}, _otp_messages={}, _mail_to="fixture@example.invalid")
+        job = JobMail(core, owner=OWNER, origin=ORIGIN, run_id=f"run-{len(jobs)}",
+                      task_id=f"task-{len(jobs)}", attempt_id=f"attempt-{len(jobs)}", live=lambda: True)
+        bind_account(job, "fixture", recipient, policy)
+        bind_account(job, "other", "other@fixture.invalid", policy)
+        jobs.append(job)
+        return SimpleNamespace(core=SimpleNamespace(node_id="offline", _mail_rpc=lambda op, args, *, deadline:
+                               job.dispatch(op, args, deadline)), _guard=lambda: None, deadline=0,
+                               _otp_requests={}, _mail_to=recipient)
 
     def rejected(reason, call):
         try:
@@ -378,70 +363,62 @@ def otp_request_smoke():
         else:
             raise AssertionError("Expected rejection: " + reason)
 
-    inbox = Inbox()
-    account = SimpleNamespace(id="fixture", email="fixture@example.invalid", otp="", otp_policy={"otp_mode": "gmail"})
+    inbox = FakeMailbox()
+    inbox.add(500, recipient, "123456")
+    account = SimpleNamespace(id="fixture", email=recipient, otp="", otp_policy=policy)
     case = make_case()
     scout = _Scout(case)
-    def configured(plugin, provider, key):
-        return "imap.example.invalid" if key == "imap_server" else "inbox@example.invalid"
-    with patch.object(state, "plain_value", side_effect=configured), patch.object(state, "secret_value", return_value="fixture-password"), \
-         patch.object(mail_otp, "_open_inbox", return_value=inbox) as opens:
-        rejected("otp_request_required", lambda: scout.otp(account))
-        assert opens.call_count == 0
-        token = scout.otp_request(account)
-        boundary = case._otp_requests[token]["boundary"]
-        assert boundary == {"uid_validity": 7, "min_uid": 501}
-        with patch.object(inbox, "response", return_value=("UIDVALIDITY", [None])):
-            rejected("otp_environment_unavailable", lambda: scout.otp_request(account))
-        token = scout.otp_request(account)
-        old_only = mail_otp._poll_inbox(inbox, to_address=account.email, since_ts=time.time() - 5,
-            from_allowlist=[], subject_contains="", seen=set(), in_window=set(), matched=set(),
-            refresh=False, guard=lambda mail: None, stats={}, min_uid=boundary["min_uid"])
-        assert old_only == "", "Previously received, unconsumed mail must be excluded"
-        other = SimpleNamespace(id="other", email="other@example.invalid", otp="", otp_policy=account.otp_policy)
-        rejected("otp_request_mismatch", lambda: scout.otp(other, request=token))
-        rejected("otp_request_invalid", lambda: _Scout(make_case()).otp(account, request=token))
-        inbox.messages[501] = "654321"
-        with patch("mino_scout.runtime.secret_redaction.remember") as remember:
-            assert scout.otp(account, request=token) == "654321"
-            remember.assert_called_with("654321")
-        assert "UID 501:*" in inbox.searched[-1]
-        rejected("otp_request_invalid", lambda: scout.otp(account, request=token))
-        inbox.next_uid = 502
-        old = scout.otp_request(account)
-        token = scout.otp_request(account)
-        rejected("otp_request_invalid", lambda: scout.otp(account, request=old))
-        case._otp_requests[token]["expires"] = time.monotonic() - 1
-        rejected("otp_request_expired", lambda: scout.otp(account, request=token))
-        token = scout.otp_request(account)
-        inbox.epoch = 8
-        rejected("otp_environment_unavailable", lambda: scout.otp(account, request=token))
-        assert token not in case._otp_requests
-        inbox.epoch = 7
-        # Reconnect must re-check UIDVALIDITY rather than accept recycled UIDs.
-        token = scout.otp_request(account)
-        changed = Inbox()
-        changed.epoch = 9
-        import imaplib
-        with patch.object(mail_otp, "_open_inbox", side_effect=[imaplib.IMAP4.abort("offline fixture"), changed]), \
-             patch.object(mail_otp.time, "sleep", return_value=None):
+    with fixtures(inbox, MailBroker()):
+        try:
+            rejected("otp_request_required", lambda: scout.otp(account))
+            assert inbox.connects == 0
+            token = scout.otp_request(account)
+            assert "boundary" not in case._otp_requests[token], "UID boundary belongs to parent only"
+            with patch.object(inbox, "status", return_value=("NO", [])):
+                rejected("otp_environment_unavailable", lambda: scout.otp_request(account))
+            token = scout.otp_request(account)
+            other = SimpleNamespace(id="other", email="other@fixture.invalid", otp="", otp_policy=policy)
+            rejected("otp_request_mismatch", lambda: scout.otp(other, request=token))
+            rejected("otp_request_invalid", lambda: _Scout(make_case()).otp(account, request=token))
+            inbox.add(501, recipient, "654321")
+            with patch("mino_scout.runtime.secret_redaction.remember_otp") as remember:
+                assert scout.otp(account, request=token) == "654321"
+                remember.assert_called_with("654321")
+            assert "UID 501:*" in inbox.searches[-1][1]
+            assert all(uid != 500 for uid, _ in inbox.fetches)
+            rejected("otp_request_invalid", lambda: scout.otp(account, request=token))
+            old = scout.otp_request(account)
+            token = scout.otp_request(account)
+            rejected("otp_request_invalid", lambda: scout.otp(account, request=old))
+            case._otp_requests[token]["expires"] = time.monotonic() - 1
+            rejected("otp_request_expired", lambda: scout.otp(account, request=token))
+            token = scout.otp_request(account)
+            inbox.epoch = 8
             rejected("otp_environment_unavailable", lambda: scout.otp(account, request=token))
-        token = scout.otp_request()
-        inbox.messages[502] = "765432"
-        with patch("mino_scout.runtime.secret_redaction.remember") as remember:
-            assert scout.otp_mail(request=token) == "765432"
-            remember.assert_called_with("765432")
-        fixed = SimpleNamespace(otp="456789", otp_policy={})
-        before = opens.call_count
-        assert scout.otp_request(fixed) is None and scout.otp(fixed) == "456789"
-        assert opens.call_count == before, "Fixed codes must not access mail"
-        interrupted = make_case()
-        def cancelled():
-            raise ScriptAbort("cancelled fixture", reason_code="cancelled", status="blocked")
-        interrupted._guard = cancelled
-        rejected("cancelled", lambda: _Scout(interrupted).otp_request(account))
-        assert opens.call_count == before, "Cancelled preparation must not connect"
-    print("PASS: OTP request boundary, account/session isolation, single use, expiry, mailbox reset/reconnect, fixed-code compatibility and legacy redaction")
+            assert token not in case._otp_requests
+            inbox.epoch = 7
+            # A legacy call still uses the parent-recorded last account, never a worker-supplied address.
+            bind_account(jobs[0], "fixture", recipient, policy)
+            token = scout.otp_request()
+            inbox.add(502, recipient, "765432")
+            with patch("mino_scout.runtime.secret_redaction.remember_otp") as remember:
+                assert scout.otp_mail(request=token) == "765432"
+                remember.assert_called_with("765432")
+            fixed = SimpleNamespace(otp="456789", otp_policy={})
+            before = inbox.connects
+            assert scout.otp_request(fixed) is None and scout.otp(fixed) == "456789"
+            assert inbox.connects == before
+            interrupted = make_case()
+            def cancelled():
+                raise ScriptAbort("cancelled fixture", reason_code="cancelled", status="blocked")
+            interrupted._guard = cancelled
+            rejected("cancelled", lambda: _Scout(interrupted).otp_request(account))
+            assert inbox.connects == before
+        finally:
+            for job in jobs:
+                job.close()
+            wait_until(lambda: inbox.open == 0)
+    print("PASS: parent-owned OTP UID boundary, account/session isolation, single use, expiry, mailbox epoch and fixed-code compatibility")
 
 
 if __name__ == "__main__":

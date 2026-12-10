@@ -9,7 +9,7 @@
 `observe()` 是给本地测试用的薄包装，内部仍构造 Execute。
 
 幂等（协议 §4.4 / CONVENTIONS.md §5）也在这一层：`(run_id, step_idx)` 是唯一键，
-重复的 EXECUTE 直接回缓存，不重新操作设备。`step_idx < 0` 不做幂等。
+重复的已编号 EXECUTE 不重新操作设备。遗留的未编号读取独立隔离。
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from dataclasses import replace
 from typing import Any, Optional
@@ -25,9 +26,11 @@ from typing import Any, Optional
 from mino_scout.server_comm import protocol as P
 from mino_scout import screen as SCREEN
 from mino_scout.executors.base import DeviceRef, Executor, make_event_result, now_iso
+from mino_scout.platform.android.device_activity import activity as android_device_activity
+from mino_scout.platform.android.ime_activity import activity as android_ime_activity
 from mino_scout.tools.keep_alive.log import SLog, current_run_id, current_step_idx
 from mino_scout.router import Router
-from mino_scout.runtime.execution_boundary import ui_write, started as execution_started
+from mino_scout.runtime.execution_boundary import FRAMEWORK_CONFIGS, PACKAGE_WRITES, ui_write, started as execution_started
 from mino_scout.schemas import CapturedScreen, EventResult, EventStatus, PlanEvent
 
 TAG = "ScoutCore"
@@ -40,11 +43,10 @@ def _configured_playwright_lanes() -> int:
     return configured_lanes()
 
 
-# Compatibility export. The same count is consumed by run, debug, script and v5;
-# execution labels never create a second capacity pool.
+# Compatibility export of the configured ceiling, before memory admission.
 PLAYWRIGHT_PARALLEL_LANES = _configured_playwright_lanes()
 
-# 幂等缓存保留时长。CONVENTIONS.md §5：该 run 结束或 10 分钟，取先到者。
+# 活动运行和取消提示的保留窗口；回执过期由 RequestGuard 独立维护。
 _IDEMPOTENT_TTL_SEC = 600.0
 _IDLE_RUN_SEC = 90.0
 
@@ -53,10 +55,17 @@ _ADB_IME_DRIFT_CHECK_SEC = 300.0
 
 # `adb devices` 瞬时失败（daemon 重启、USB 抖动）不能把整张 Android 设备表清空，
 # 否则 Nexus 会把正在跑任务的手机标成 disconnected。保留上一轮结果一小段时间。
-_ADB_LIST_STALE_TTL_SEC = 300.0
+_ADB_LIST_STALE_TTL_SEC = 30.0
 _ADB_LIST_LOCK = threading.Lock()
 _ADB_LIST_SNAPSHOT: list[P.DeviceManifest] = []
-_ADB_LIST_SNAPSHOT_AT = 0.0
+_ADB_LIST_SNAPSHOT_AT: float | None = None
+_ADB_LIST_REQUEST = 0
+_ADB_LIST_COMMITTED = 0
+_ADB_LIST_STATES = {
+    "device": "connected", "unauthorized": "unauthorized", "offline": "disconnected",
+    **dict.fromkeys(("authorizing", "bootloader", "connecting", "detached", "host", "recovery",
+                      "rescue", "sideload", "unknown", "no permissions"), "disconnected"),
+}
 
 _NODE_COMMANDS = {
     "node.stop": "stop",
@@ -147,12 +156,16 @@ class ScoutCore:
         self._update_io = 0
         self._run_seen: dict[str, float] = {}
         self._asleep = False
+        self._sleep_transition = False
+        self._shutting_down = False
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scout-exec")
         # 已取消的 run。随后到的截图不能再把它写回在途名单，否则休眠会误判还有任务。
         self._cancelled_runs: dict[str, float] = {}
         # Playwright sync API binds to its thread. One shared Web lane maps to
         # exactly one single-worker shard; run/debug/script/v5 never get extra pools.
-        self._pw_shard_count = _configured_playwright_lanes()
+        from mino_scout.platform.web.web_v5 import WebV5Runtime
+        self._web_v5 = WebV5Runtime(terminal_fence=lambda run: self._requests.stopped(run).get("state") == "terminal")
+        self._pw_shard_count = len(self._web_v5.lanes)
         self._pw_shards = [
             ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"scout-pw-{i}")
             for i in range(self._pw_shard_count)
@@ -168,11 +181,9 @@ class ScoutCore:
         self._adb_ime_facts: dict[str, dict] = {}
         self._device_workload: dict[str, P.DeviceWorkload] = {}
         from mino_scout.runtime.request_guard import RequestGuard
-        from mino_scout.platform.web.web_v5 import WebV5Runtime
         self._requests = RequestGuard()
         from mino_scout.runtime.execution_binding import BindingGuard
         self.binding_guard = BindingGuard()
-        self._web_v5 = WebV5Runtime(lanes=self._pw_shard_count)
 
     # ---------------- EXECUTE（唯一 dispatch） ----------------
 
@@ -190,8 +201,6 @@ class ScoutCore:
                     summary="execution_mode_unsupported", raw_response={"execution": {
                         "execution_started": "no", "phase": "admission",
                         "reason_code": "execution_mode_unsupported"}})
-        if _canonical_cap(req.capability_id) == "script_run":
-            return self._run_script(req)
         if req.capability_id in {"script.list", "script.resolve"}:
             return self._list_scripts(req)
         if req.capability_id == "node.source_read":
@@ -199,14 +208,26 @@ class ScoutCore:
             return dispatch(self, req)
         if req.capability_id in {"node.update", "update"}:
             return self._fixed_update(req)
+        cap = _canonical_cap(req.capability_id)
         with self._lock:
+            if self._shutting_down:
+                return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                    executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="节点正在退出",
+                    raw_response={"execution": {"execution_started": "no", "reason_code": "scout_shutting_down"}})
             if self._update_busy:
                 return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
                     executor_used="core", started_at=now_iso(), elapsed_ms=0,
                     summary="更新安装已开始，节点不再接受设备或 IDE 操作",
                     raw_response={"execution": {"execution_started": "no", "reason_code": "blocked_by_update"}})
+            if self._asleep and not (cap.startswith("node.") or cap in {"cancel_run", "write_stop_status", "probe"}):
+                return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                    executor_used="core", started_at=now_iso(), elapsed_ms=0,
+                    summary="节点正在休眠",
+                    raw_response={"execution": {"execution_started": "no", "reason_code": "scout_asleep"}})
             self._update_io += 1
         try:
+            if cap == "script_run":
+                return self._run_script(req)
             return self._execute_guarded(req)
         finally:
             with self._lock:
@@ -218,9 +239,9 @@ class ScoutCore:
         blockers: list[dict[str, Any]] = []
         if tool_tasks.has_active():
             blockers.append({"reason_code": "tool_task_active", "reason": "插件或工具后台任务正在运行"})
-        if self._update_io:
-            blockers.append({"reason_code": "update_io_active", "reason": "节点正在执行升级或维护 I/O"})
-        active_runs = [str(r) for r in self._active_runs if self._requests.active(r)]
+        with self._lock:
+            runs = tuple(self._active_runs)
+        active_runs = [str(r) for r in runs if self._requests.active(r)]
         if active_runs:
             blockers.append({
                 "reason_code": "active_run_in_progress",
@@ -284,34 +305,47 @@ class ScoutCore:
         from mino_scout.plugins import tool_tasks
         params = req.params or {}
         opid = str(params.get("operation_id") or "")
+        shutdown = False
         try:
             if params.get("action") == "status":
                 data = updates.status(opid, self._loaded_build)
             else:
-                # Nexus has already excluded all admitted batches. This lock closes
-                # the final local race with device/IDE requests after that snapshot.
-                with self._lock:
-                    old = updates.read(opid)
-                    if old:
-                        wanted = {"build_id": params.get("build_id", ""), "release_tag": params.get("release_tag", ""), "action": params.get("action", "update"),
-                                  "rollback_of": params.get("rollback_of", "")}
-                        if old["params"] != wanted:
-                            raise ValueError("operation_id 参数冲突")
-                        data = updates.status(opid, self._loaded_build)
-                    else:
-                        busy_detail = self._update_busy_detail(tool_tasks)
-                        if busy_detail is not None:
-                            data = {"operation_id": opid, "state": "busy", **busy_detail}
-                        else:
+                old = updates.read(opid)
+                if old:
+                    wanted = {"build_id": params.get("build_id", ""), "release_tag": params.get("release_tag", ""), "action": params.get("action", "update"),
+                              "rollback_of": params.get("rollback_of", "")}
+                    if old["params"] != wanted:
+                        raise ValueError("operation_id 参数冲突")
+                    data = updates.status(opid, self._loaded_build)
+                else:
+                    with self._lock:
+                        busy_detail = None
+                        if self._update_busy:
+                            busy_detail = {"reason_code": "scout_updating", "reason": "已有更新正在准备或等待退出"}
+                        elif self._update_io or self._sleep_transition or self._shutting_down:
+                            busy_detail = {"reason_code": "update_io_active", "reason": "节点正在执行升级或维护 I/O"}
+                        if busy_detail is None:
                             self._update_busy = True
-                            try:
+                    if busy_detail is not None:
+                        data = {"operation_id": opid, "state": "busy", **busy_detail}
+                    else:
+                        try:
+                            # Publish the admission flag before inspecting existing
+                            # jobs. Script admission checks it under the same record
+                            # lock used to enumerate active workers.
+                            busy_detail = self._update_busy_detail(tool_tasks)
+                            if busy_detail is not None:
+                                data = {"operation_id": opid, "state": "busy", **busy_detail}
+                            else:
                                 data = updates.submit(opid, str(params.get("build_id", "")),
                                     release_tag=str(params.get("release_tag", "")), action=params.get("action", "update"), rollback_of=params.get("rollback_of", ""), parent_pid=os.getpid())
-                            except Exception:
-                                self._update_busy = False
-                                raise
+                                shutdown = data.get("state") == "installing"
+                        finally:
+                            if not shutdown:
+                                with self._lock:
+                                    self._update_busy = False
             extra = {"update": data}
-            if self._update_busy and data.get("state") == "installing":
+            if shutdown:
                 extra["_scout_shutdown"] = True
             return make_event_result(_event_from_execute(req), status=EventStatus.PASS, executor_used="core",
                 started_at=now_iso(), elapsed_ms=0, summary=data["state"], raw_response=extra)
@@ -332,15 +366,16 @@ class ScoutCore:
                 raw_response={"execution": {"execution_started": "no", "phase": "admission",
                     "reason_code": "api_ui_forbidden"}})
         from mino_scout.runtime.secret_redaction import register_inputs, sanitize
+        from mino_scout.runtime.request_guard import device_write
         from mino_scout.platform.web.web_v5 import CLEANUP, READS, WRITES
         register_inputs(req.params)
         register_inputs(req.device_hint)
-        if req.capability_id == "write_stop_status":
+        if req.capability_id == "write_stop_status" and type(req.step_idx) is int and req.step_idx not in {-1, 0}:
             # Administrative recheck: no device I/O, no business result replacement.
             ref = req.params.get("action_ref") or {}
             generation = self.binding_guard.process_generation
             claimed = req.params.get("scout_process_generation")
-            shaped = ref.get("run_id") == req.run_id and type(ref.get("step_idx")) is int
+            shaped = ref.get("run_id") == req.run_id and type(ref.get("step_idx")) is int and ref["step_idx"] > 0
             if shaped and claimed == generation:
                 evidence = {**self._requests.stop_evidence(req.run_id, ref["step_idx"], req.sn), "mode": "same_process"}
                 if req.params.get("execution_mode") == "v5" and evidence.get("action_present"):
@@ -357,14 +392,23 @@ class ScoutCore:
                 executor_used="core", started_at=now_iso(), elapsed_ms=0, summary=evidence["reason_code"],
                 raw_response={"stop_evidence": {**evidence, "contract": "write_stop.v1",
                     "action_ref": ref, "sn": req.sn, "scout_process_generation": generation}})
-        state, cached = self._requests.begin(req)
+        numbered_auxiliary = type(req.step_idx) is int and req.step_idx < -1
+        state, ticket = self._requests.begin(req, numbered_auxiliary=numbered_auxiliary)
         if state == "cached":
-            return cached
+            return ticket
+
+        def finish(result, **kwargs):
+            if req.capability_id == "plugin.gmail.fetch_otp" and "code" in result.raw_response:
+                result = result.model_copy(update={"status": EventStatus.BLOCKED,
+                    "summary": "otp_result_consumed", "error": "otp_result_consumed",
+                    "raw_response": {"reason_code": "otp_result_consumed"}})
+            self._requests.finish(req, result, ticket=ticket, numbered_auxiliary=numbered_auxiliary, **kwargs)
+
         if state != "new":
             # Same-key retry can refer to a write already running. It is not proof
             # that the original action never started; seal uncertainty monotonically.
-            duplicate_write = state == "request_inflight" and self._requests.same_write_active(req)
-            raw = {"execution": {"execution_started": "unknown" if duplicate_write else "no",
+            duplicate_write = state == "request_inflight" and self._requests.same_write_active(req, ticket)
+            raw = {"execution": {"execution_started": "unknown" if duplicate_write or state == "request_receipt_expired" else "no",
                                   "phase": "admission", "reason_code": state},
                    "admission": {"active_requests": self._requests.active_requests(req.run_id)}}
             if duplicate_write:
@@ -375,22 +419,25 @@ class ScoutCore:
                 executor_used="core", started_at=now_iso(), elapsed_ms=0, summary=state,
                 raw_response=raw)
             if duplicate_write:
-                self._requests.finish(req, result, seal=True, worker_done=False)
+                finish(result, seal=True, worker_done=False)
             return result
         key = (req.run_id, req.step_idx)
         rejected = self._binding_rejection(req)
         if rejected is not None:
-            self._requests.finish(req, rejected)
+            finish(rejected)
             return rejected
         if req.device_hint.get("execution_mode") == "v5":
             stopped = self._requests.stopped(req.run_id)
-            if stopped and req.capability_id not in READS | CLEANUP:
+            if (stopped and req.capability_id not in CLEANUP | {"probe"}
+                    and (req.capability_id not in READS or stopped.get("state") == "terminal")):
                 output = {"status": "fail", "data": {"execution": {"execution_started": "no",
                     "phase": "admission", "reason_code": "run_write_stopped"}, "execution_control": stopped}}
             elif req.sn != f"web{self.node_id}" or req.platform != "web":
                 output = {"status": "fail", "data": {"execution": {"execution_started": "no",
                     "phase": "admission", "reason_code": "node_pin_mismatch"}}}
             else:
+                if req.capability_id in CLEANUP:
+                    self._requests.stop(req.run_id, "run_closed", {}, terminal=True)
                 output = self._web_v5.execute(req, admit=lambda: self.binding_guard.validate(req))
             raw = output["data"]
             reason = raw.get("execution", {}).get("reason_code", "")
@@ -408,23 +455,24 @@ class ScoutCore:
                 result = make_event_result(_event_from_execute(req), status=EventStatus(output["status"]),
                     executor_used="playwright_v5", started_at=now_iso(), elapsed_ms=0,
                     summary=reason or req.capability_id, error=output.get("error", reason), raw_response=raw)
-                self._requests.finish(req, result)
+                finish(result)
             return result
 
         stopped = self._requests.stopped(req.run_id)
-        if stopped and ui_write(req.capability_id):
+        if stopped and device_write(req.capability_id):
             result = make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
                 executor_used="core", started_at=now_iso(), elapsed_ms=0,
                 summary="当前运行写入已停止，原动作结果未核验",
                 raw_response={"execution": {"execution_started": "no", "phase": "admission", "reason_code": "run_write_stopped"},
                               "execution_control": {"stop_run": True, **stopped}})
-            self._requests.finish(req, result)
+            finish(result)
             return result
         timeout = float(req.timeout_sec or 0) or 30.0
         on_playwright = _use_playwright_thread(req)
         lane_key = ""
         lane_index: int | None = None
         claim_state = ""
+        android_claim = None
         if on_playwright:
             lane_key, lane_index, claim_state, reason = self._claim_legacy_lane(req)
             if reason:
@@ -433,7 +481,7 @@ class ScoutCore:
                     raw_response={"execution": {"execution_started": "no", "phase": "admission",
                                                 "reason_code": reason},
                                   "resource": self._web_v5.capacity()})
-                self._requests.finish(req, result)
+                finish(result)
                 return result
         pool = self._playwright_executor(lane_index) if on_playwright else self._pool
         retired = threading.Event() if on_playwright else None
@@ -447,25 +495,57 @@ class ScoutCore:
                     self._web_v5.release_external(lane_key)
                 raise
         else:
-            fut = pool.submit(self._execute_body, req)
+            serial = _android_execute_serial(req, node_id=self.node_id)
+            if serial:
+                android_claim = android_device_activity.claim(serial)
+                if android_claim is None:
+                    result = make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                        executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="Android 设备正在使用或已隔离",
+                        raw_response={"execution": {"execution_started": "no", "phase": "admission",
+                                                     "reason_code": "resource_busy"}})
+                    finish(result)
+                    return result
+            try:
+                fut = pool.submit(self._execute_body, req)
+            except BaseException:
+                if android_claim is not None:
+                    # ThreadPoolExecutor may have enqueued work before a thread start failed.
+                    android_claim.settle(isolated=True)
+                raise
+        android_write = android_claim is not None and device_write(req.capability_id)
+        known_package_outcome = _canonical_cap(req.capability_id) in PACKAGE_WRITES if android_write else False
         # Only actual worker completion releases the in-flight identity. A caller
         # timing out does not prove that the action stopped.
         def completed(future):
+            isolate_device = android_write and not future.cancelled()
             try:
                 value = future.result()
+                if android_claim is not None:
+                    control = value.raw_response.get("execution_control")
+                    started = execution_started(value.raw_response)
+                    isolate_device = ((isinstance(control, dict) and control.get("resource_isolated") is True)
+                                      or (android_write and (started == "unknown" or (started == "yes"
+                                          and value.status is not EventStatus.PASS and not known_package_outcome))))
                 if ui_write(req.capability_id) and value.status is not EventStatus.PASS and execution_started(value.raw_response) != "no":
                     self._requests.stop(req.run_id, "write_outcome_unknown", {"run_id": req.run_id, "step_idx": req.step_idx})
-                self._requests.finish(req, value)
+                finish(value)
                 if (on_playwright and value.status is not EventStatus.PASS
                         and ui_write(req.capability_id) and execution_started(value.raw_response) != "no"):
                     self._close_legacy_lane(lane_key, lane_index, settle_claim=True)
             except Exception:
                 if on_playwright and lane_key:
                     self._web_v5.quarantine_external(lane_key)
+            finally:
+                if android_claim is not None:
+                    android_claim.worker_finished(isolated=isolate_device)
         fut.add_done_callback(completed)
+        caller_isolation = android_write
         try:
             result = fut.result(timeout=timeout)
+            caller_isolation = False
         except TimeoutError:
+            if android_claim is not None and fut.cancel():
+                caller_isolation = False  # The queued action did not enter the executor.
             if retired is not None:
                 retired.set()
                 self._retire_playwright_shard(req, holder.get("ident"), lane_index)
@@ -474,14 +554,17 @@ class ScoutCore:
                 stop = self._requests.stop(req.run_id, "write_timeout_unknown", {"run_id": req.run_id, "step_idx": req.step_idx})
                 result.raw_response["execution_control"] = {"stop_run": True, **stop,
                     "stop_confirmed": False, "resource_isolated": True}
-            self._requests.finish(req, result, seal=True, worker_done=fut.done())
+            finish(result, seal=True, worker_done=fut.done())
             SLog.w(TAG, f"execute timeout {timeout}s cap={req.capability_id} key={key}")
             return result
+        finally:
+            if android_claim is not None:
+                android_claim.caller_finished(isolated=caller_isolation)
         # Future.result may wake the caller before its completion callback finishes.
         # Publish the same stop/cache state before acknowledging completion.
         if ui_write(req.capability_id) and result.status is not EventStatus.PASS and execution_started(result.raw_response) != "no":
             self._requests.stop(req.run_id, "write_outcome_unknown", {"run_id": req.run_id, "step_idx": req.step_idx})
-        self._requests.finish(req, result)
+        finish(result)
         return result
 
     def _execute_playwright(
@@ -542,17 +625,6 @@ class ScoutCore:
 
     def _claim_legacy_lane(self, req: P.Execute) -> tuple[str, int | None, str, str]:
         """Claim the shared Web lane used by legacy run/debug/script execution."""
-        hint = req.device_hint if isinstance(req.device_hint, dict) else {}
-        inherited = str(hint.get("_scout_lane_claimed") or "").strip()
-        if inherited:
-            try:
-                lane_index = int(hint.get("_scout_lane_index"))
-            except (TypeError, ValueError):
-                return inherited, None, "inherited", "lane_index_invalid"
-            if not 0 <= lane_index < len(self._pw_shards):
-                return inherited, None, "inherited", "lane_index_invalid"
-            return inherited, lane_index, "inherited", ""
-
         lane_key = str(req.run_id or "").strip() or f"adhoc:{uuid.uuid4().hex}"
         claim_state = self._web_v5.claim_external_state(
             lane_key, run_id=req.run_id, kind="legacy")
@@ -615,7 +687,15 @@ class ScoutCore:
                             capability_id=cap_preview,
                         )
         try:
-            return self._dispatch(req)
+            serial = _android_execute_serial(req, node_id=self.node_id)
+            with android_ime_activity.use(serial) as admitted:
+                if not admitted:
+                    return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                        executor_used="core", started_at=now_iso(), elapsed_ms=0,
+                        summary="Android 输入法维护进行中",
+                        raw_response={"execution": {"execution_started": "no", "phase": "admission",
+                                                     "reason_code": "resource_busy"}})
+                return self._dispatch(req)
         except Exception as exc:
             SLog.e(TAG, f"execute 内部异常 cap={req.capability_id}: {type(exc).__name__}")
             return make_event_result(
@@ -657,7 +737,11 @@ class ScoutCore:
         from mino_scout.server_comm import script_dispatch
 
         stop = threading.Event()
-        if _use_playwright_thread(req):
+        try:
+            web_script = script_dispatch._payload(req).platform == "web"
+        except ValueError:
+            return script_dispatch.accept(self, req, stop)
+        if web_script:
             timeout = float(req.timeout_sec or 0) or 30.0
             lane_key, lane_index, claim_state, reason = self._claim_legacy_lane(req)
             if reason:
@@ -667,10 +751,9 @@ class ScoutCore:
                     executor_used="core", started_at=now_iso(), elapsed_ms=0, summary=reason,
                     raw_response={"execution": {"execution_started": "no", "phase": "admission",
                                                 "reason_code": reason}})
-            settle_claim = claim_state != "inherited"
             try:
                 future = self._playwright_executor(lane_index).submit(
-                    self._execute_script_lane, req, stop, lane_key, lane_index, settle_claim
+                    self._execute_script_lane, req, stop, lane_key, lane_index
                 )
             except Exception:
                 if claim_state == "created":
@@ -684,7 +767,7 @@ class ScoutCore:
         return script_dispatch.accept(self, req, stop)
 
     def _execute_script_lane(self, req: P.Execute, stop: threading.Event, lane_key: str,
-                             lane_index: int, settle_claim: bool):
+                             lane_index: int):
         from mino_scout.server_comm import script_dispatch
         previous_lane = getattr(self._pw_worker, "lane_index", None)
         self._pw_worker.lane_index = lane_index
@@ -693,7 +776,7 @@ class ScoutCore:
         try:
             return script_dispatch.accept(self, req, stop)
         finally:
-            self._close_legacy_lane(lane_key, lane_index, settle_claim=settle_claim)
+            self._close_legacy_lane(lane_key, lane_index, settle_claim=True)
             self._pw_worker.lane_index = previous_lane
             with self._pw_lock:
                 if self._legacy_lane_busy.get(lane_index) == lane_key:
@@ -745,6 +828,12 @@ class ScoutCore:
             return rejected
         cap = _canonical_cap(req.capability_id)
         req = replace(req, capability_id=cap)
+        if cap in FRAMEWORK_CONFIGS and (stopped := self._requests.stopped(req.run_id)):
+            return make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
+                executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="run_write_stopped",
+                raw_response={"execution": {"execution_started": "no", "phase": "admission",
+                                             "reason_code": "run_write_stopped"},
+                              "execution_control": {"stop_run": True, **stopped}})
 
         if cap == "cancel_run":
             return self._dispatch_cancel(req)
@@ -838,7 +927,7 @@ class ScoutCore:
                 elapsed_ms=0,
                 summary=summary,
                 error="" if ok else summary,
-                raw_response={"command": cmd, "mode": "running"},
+                raw_response={"command": cmd, "mode": self.host_mode()},
             )
         if cmd in ("tools", "tool_task_submit", "tool_task_get"):
             from mino_scout.plugins.tools import handle
@@ -962,7 +1051,7 @@ class ScoutCore:
         device_id: str = "",
         platform: str = "",
     ) -> tuple[EventStatus, dict[str, Any]]:
-        """本地薄包装。内部转 Execute，step_idx=-1，不做幂等。
+        """本地薄包装。内部转 Execute，未编号只读按能力和设备隔离。
 
         `prefer` 只接受一个 executor；留空时按 sn 的平台取唯一通道。
         """
@@ -1073,7 +1162,10 @@ class ScoutCore:
             }
         dump = H.dump_ui_nodes(device.adb_serial, force_fresh=True)
         if not dump.ok:
-            return EventStatus.FAIL, {"error": dump.error, "source": "adb"}
+            reason = dump.failure_code or "android_uiautomation_invalid_dump"
+            return EventStatus.FAIL, {"error": dump.error, "source": "adb", "reason_code": reason,
+                                      "execution": {"execution_started": "no", "phase": "executor",
+                                                    "reason_code": reason, "source": "android.uiautomation"}}
         import uuid
         semantic = [n for n in dump.nodes if n.visible and n.area > 0 and
                     (n.text or n.content_desc or n.resource_id or n.hint or n.clickable or n.editable or n.checkable)]
@@ -1125,7 +1217,7 @@ class ScoutCore:
         return _discover_devices(self.executors, scout_id=self.node_id)
 
     def ensure_android_adb_keyboard_on_startup(self) -> list[dict[str, Any]]:
-        """进程启动后（REGISTER 前）检查已连接的 Android 设备默认输入法。"""
+        """启动时只读检查已连接 Android 设备的默认输入法。"""
         if "adb" not in self.executors:
             return []
         serials = connected_android_adb_serials(self.discover_devices())
@@ -1136,61 +1228,67 @@ class ScoutCore:
         serials: list[str],
         *,
         reason: str = "",
+        repair_idle: bool = False,
+        min_interval_sec: float = 0.0,
     ) -> list[dict[str, Any]]:
-        from mino_scout.platform.android.adb_ime import ensure_adb_keyboard
+        from mino_scout.platform.android.adb_ime import (
+            ADB_KEYBOARD_IME_ID, ADB_KEYBOARD_PACKAGE, current_default_ime, ensure_adb_keyboard, package_installed,
+        )
 
         if "adb" not in self.executors:
             return []
         outcomes: list[dict[str, Any]] = []
         tag = f"{reason} " if reason else ""
-        now = time.time()
         for serial in serials:
             sid = str(serial or "").strip()
             if not sid:
                 continue
-            self._adb_ime_last_check[sid] = now
-            outcome = ensure_adb_keyboard(sid)
-            self._adb_ime_facts[sid] = {
-                'state': 'installed' if outcome.get('ok') else 'missing' if outcome.get('step') in ('download', 'verify_install') or str(outcome.get('error') or '').startswith('设备未安装') else 'unknown',
-                'checked_at': now,
-            }
-            outcomes.append(outcome)
-            if not outcome.get("ok"):
-                SLog.w(TAG, f"{tag}输入法检查 {sid}: {outcome.get('error')}")
+            # A read-only probe may race admission; the repair path may not.
+            with (android_ime_activity.maintain(sid) if repair_idle
+                  else nullcontext(android_ime_activity.idle(sid))) as admitted:
+                if not admitted:
+                    continue
+                now = time.monotonic()
+                with self._lock:
+                    last = self._adb_ime_last_check.get(sid)
+                    if last is not None and now - last < min_interval_sec:
+                        continue
+                    self._adb_ime_last_check[sid] = now
+                try:
+                    current = current_default_ime(sid)
+                    if current == ADB_KEYBOARD_IME_ID:
+                        outcome = {"ok": True, "serial": sid, "state": "installed", "drift_detected": False}
+                    elif repair_idle:
+                        outcome = ensure_adb_keyboard(sid)
+                    else:
+                        installed = package_installed(sid, ADB_KEYBOARD_PACKAGE)
+                        outcome = {"ok": bool(current), "serial": sid, "read_only": True,
+                                   "state": "installed" if installed else "missing" if current else "unknown",
+                                   "drift_detected": bool(current), "error": "" if current else "无法确认设备默认输入法"}
+                except Exception as exc:
+                    outcome = {"ok": False, "serial": sid, "state": "unknown", "error": type(exc).__name__}
+                state = outcome.get("state") or (
+                    "installed" if outcome.get("ok") else
+                    "missing" if outcome.get("step") in ("download", "verify_install")
+                    or str(outcome.get("error") or "").startswith("设备未安装") else "unknown"
+                )
+                with self._lock:
+                    self._adb_ime_facts[sid] = {"state": state, "checked_at": time.time()}
+                outcomes.append(outcome)
+                if not outcome.get("ok"):
+                    SLog.w(TAG, f"{tag}输入法检查 {sid}: {outcome.get('error')}")
+                elif outcome.get("drift_detected"):
+                    SLog.i(TAG, f"{tag}检测到 {sid} 默认输入法漂移（未修改）")
         return outcomes
 
-    def ensure_adb_keyboard_drift_check(self, devices: list[P.DeviceManifest]) -> list[dict[str, Any]]:
-        """adb 仍在线但 default IME 被改走时拉回 ADB Keyboard（节流）。"""
-        from mino_scout.platform.android.adb_ime import ADB_KEYBOARD_IME_ID, current_default_ime, ensure_adb_keyboard
-
-        if "adb" not in self.executors:
-            return []
-        now = time.time()
-        outcomes: list[dict[str, Any]] = []
-        for sid in connected_android_adb_serials(devices):
-            last = self._adb_ime_last_check.get(sid, 0.0)
-            if now - last < _ADB_IME_DRIFT_CHECK_SEC:
-                continue
-            self._adb_ime_last_check[sid] = now
-            try:
-                current = current_default_ime(sid)
-            except Exception as exc:
-                SLog.w(TAG, f"读取默认输入法 {sid}: {exc}")
-                continue
-            if current == ADB_KEYBOARD_IME_ID:
-                self._adb_ime_facts[sid] = {'state': 'installed', 'checked_at': now}
-                continue
-            outcome = ensure_adb_keyboard(sid)
-            self._adb_ime_facts[sid] = {
-                'state': 'installed' if outcome.get('ok') else 'missing' if outcome.get('step') in ('download', 'verify_install') or str(outcome.get('error') or '').startswith('设备未安装') else 'unknown',
-                'checked_at': now,
-            }
-            outcomes.append(outcome)
-            if outcome.get("ok"):
-                SLog.i(TAG, f"心跳复检输入法 {sid}: {outcome.get('summary') or '已校正'}")
-            elif not outcome.get("ok"):
-                SLog.w(TAG, f"心跳复检输入法 {sid}: {outcome.get('error')}")
-        return outcomes
+    def ensure_adb_keyboard_drift_check(
+        self, devices: list[P.DeviceManifest], *, repair_idle: bool = False,
+    ) -> list[dict[str, Any]]:
+        """有节流的检查；启用修复的调用者必须拥有本地设备调度。"""
+        return self.ensure_adb_keyboard_for_serials(
+            connected_android_adb_serials(devices), reason="drift", repair_idle=repair_idle,
+            min_interval_sec=_ADB_IME_DRIFT_CHECK_SEC,
+        )
 
     # ---------------- CANCEL ----------------
 
@@ -1240,6 +1338,10 @@ class ScoutCore:
         Hub 用 thread-local，主线程调 shutdown_thread 关不到浏览器，
         进程一死就会刷 TargetClosedError。
         """
+        with self._lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
         records = getattr(self, "_script_records", None)
         if records:
             records.close()
@@ -1249,10 +1351,11 @@ class ScoutCore:
         lane_results: dict[int, bool] = {}
         try:
             with self._pw_lock:
-                shards = list(self._pw_shards)
-            for idx, shard in enumerate(shards):
+                futures = [shard.submit(_stop_playwright_hub) for shard in self._pw_shards]
+            deadline = time.monotonic() + 8
+            for idx, future in enumerate(futures):
                 try:
-                    lane_results[idx] = bool(shard.submit(_stop_playwright_hub).result(timeout=8.0))
+                    lane_results[idx] = bool(future.result(timeout=max(0, deadline - time.monotonic())))
                 except Exception as exc:
                     lane_results[idx] = False
                     SLog.w(TAG, f"playwright lane {idx} 退出清理: {exc}")
@@ -1271,6 +1374,10 @@ class ScoutCore:
         with self._pw_lock:
             for shard in self._pw_shards:
                 shard.shutdown(wait=False, cancel_futures=True)
+        self._pool.shutdown(wait=False, cancel_futures=True)
+        if "ios_wda" in self.executors:
+            from mino_scout.platform.ios.wda_reach import stop_iproxy
+            stop_iproxy()
         from mino_scout.executors.desktop import get_desktop_runtime
         get_desktop_runtime().shutdown()
 
@@ -1282,36 +1389,60 @@ class ScoutCore:
 
     def enter_sleep(self) -> tuple[bool, str]:
         """放开睡眠抑制并关掉 Chromium。进程和心跳留着，网页才能再唤醒。"""
-        with self._lock:
-            if self._active_runs or (getattr(self, "_script_records", None) and self._script_records.active()):
-                return False, "有任务在跑，先停任务再休眠"
+        records = getattr(self, "_script_records", None)
+        with records.lock if records is not None else nullcontext(), self._lock:
             if self._asleep:
                 return True, "已休眠"
+            if (self._update_busy or self._shutting_down or self._update_io > 1 or self._active_runs
+                    or (records is not None and (records.active() or records._admitting))
+                    or self._web_v5.has_active_claim()):
+                return False, "有任务在跑，先停任务再休眠"
             self._asleep = True
-        from mino_scout.tools.keep_alive.power import HOLDER_NEXUS, get_guard
-
-        get_guard().release(HOLDER_NEXUS)
-        threading.Thread(
-            target=self._close_browsers_for_sleep,
-            name="scout-sleep-browser",
-            daemon=True,
-        ).start()
+            self._sleep_transition = True
+        try:
+            from mino_scout.tools.keep_alive.power import HOLDER_NEXUS, get_guard
+            get_guard().release(HOLDER_NEXUS)
+            threading.Thread(
+                target=self._close_browsers_for_sleep,
+                name="scout-sleep-browser",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._lock:
+                self._asleep = False
+                self._sleep_transition = False
+            raise
         return True, "已休眠"
 
     def _close_browsers_for_sleep(self) -> None:
         """关浏览器不堵住这条指令。堵住的话网页要等关完才改状态，心跳也会显得断了。"""
         try:
-            self.shutdown()
+            with self._pw_lock:
+                futures = [shard.submit(_stop_playwright_hub) for shard in self._pw_shards]
+            deadline = time.monotonic() + 8
+            for future in futures:
+                future.result(timeout=max(0, deadline - time.monotonic()))
         except Exception as exc:
             SLog.w(TAG, f"休眠时关闭浏览器: {exc}")
+        finally:
+            with self._lock:
+                self._sleep_transition = False
 
     def enter_wake(self) -> tuple[bool, str]:
         """重新抑制睡眠。浏览器等下一次任务再开。"""
         with self._lock:
-            self._asleep = False
+            if self._sleep_transition:
+                return False, "正在清理浏览器，请稍后唤醒"
+            self._sleep_transition = True
         from mino_scout.tools.keep_alive.power import HOLDER_NEXUS, get_guard
 
-        get_guard().acquire(HOLDER_NEXUS)
+        try:
+            get_guard().acquire(HOLDER_NEXUS)
+            with self._lock:
+                self._asleep = False
+        finally:
+            with self._lock:
+                self._sleep_transition = False
         return True, "已启动"
 
     def heartbeat(self) -> P.Heartbeat:
@@ -1392,6 +1523,7 @@ class ScoutCore:
         否则 UI 的截图轮询（同样带 run_id）会把已结束的 run 一直刷新成在途，
         节点永久 busy，后续 restart/execute 全被挡。
         """
+        self._requests.expire()
         now = time.time()
         cutoff = now - _IDEMPOTENT_TTL_SEC
         idle_cutoff = now - _IDLE_RUN_SEC
@@ -1459,6 +1591,18 @@ def _event_from_execute(req: P.Execute) -> PlanEvent:
         selected_impl=dict(req.selected_impl or {}),
         device_hint=dict(req.device_hint or {}),
     )
+
+
+def _android_execute_serial(req: P.Execute, *, node_id: str) -> str:
+    cap = _canonical_cap(req.capability_id)
+    if (req.platform != "android" or cap.startswith(("node.", "plugin."))
+            or cap in {"cancel_run", "write_stop_status", "probe"}):
+        return ""
+    try:
+        return _device_from_execute(req, node_id=node_id).adb_serial.strip()
+    except ValueError:
+        # The dispatcher returns the original platform/identity rejection.
+        return ""
 
 
 def _device_from_execute(req: P.Execute, *, node_id: str = "") -> DeviceRef:
@@ -1621,7 +1765,7 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
     if "ios_wda" in executors:
         from mino_scout.platform.ios.wda_session import list_attached_devices
 
-        for row in list_attached_devices():
+        for row in list_attached_devices(enrich=False):
             # 只上报当前可控的 iOS；历史配对残留不进设备表，避免假在线被派单。
             if str(row.get("state") or "") != "connected":
                 continue
@@ -1648,52 +1792,76 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
     return out
 
 
+def _parse_adb_device_list(stdout: str) -> list[P.DeviceManifest]:
+    lines = stdout.splitlines()
+    header = next((i for i, line in enumerate(lines) if line.strip() == "List of devices attached"), None)
+    if header is None:
+        raise ValueError("输出缺少设备表头")
+    # ADB emits a blank line after a genuinely empty table; the header alone is insufficient.
+    if not stdout.endswith("\n") or header + 1 == len(lines):
+        raise ValueError("设备表输出未结束")
+    out, serials = [], set()
+    for line in lines[header + 1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[-1].startswith("transport_id:") and lines[-1].strip():
+            raise ValueError("设备表缺少结束空行")
+        if parts[:3] == ["(no", "serial", "number)"] and len(parts) > 3:
+            # ADB's display placeholder cannot be used with adb -s.
+            continue
+        if len(parts) < 2:
+            raise ValueError("设备行缺少状态")
+        serial, state = parts[:2]
+        metadata = {}
+        if parts[1:3] == ["no", "permissions"]:
+            state = "no permissions"
+        else:
+            last_key = ""
+            for value in parts[2:]:
+                key, sep, field = value.partition(":")
+                if not sep and last_key in {"product", "device"}:
+                    continue
+                if not key or not field:
+                    raise ValueError("设备行元数据不完整")
+                if key == "transport_id" and not (field.isascii() and field.isdecimal()):
+                    raise ValueError("设备行 transport_id 无效")
+                metadata[key] = field
+                last_key = key
+        if state not in _ADB_LIST_STATES or serial in serials:
+            raise ValueError("设备行状态未知或序列号重复")
+        serials.add(serial)
+        out.append(P.DeviceManifest(sn=serial, platform="android", model=metadata.get("model", ""),
+                                    channels={"adb": _ADB_LIST_STATES[state]}))
+    return out
+
+
 def _discover_adb_devices() -> list[P.DeviceManifest]:
     import subprocess
 
-    global _ADB_LIST_SNAPSHOT, _ADB_LIST_SNAPSHOT_AT
-    failure = ""
+    global _ADB_LIST_SNAPSHOT, _ADB_LIST_SNAPSHOT_AT, _ADB_LIST_REQUEST, _ADB_LIST_COMMITTED
+    with _ADB_LIST_LOCK:
+        _ADB_LIST_REQUEST += 1
+        generation, started = _ADB_LIST_REQUEST, time.monotonic()
     try:
         proc = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, timeout=10)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        if proc.returncode != 0:
+            raise ValueError(f"退出 {proc.returncode}")
+        out = _parse_adb_device_list(proc.stdout or "")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         failure = str(exc)
     else:
-        if proc.returncode != 0:
-            failure = f"退出 {proc.returncode}"
-        elif "List of devices attached" not in (proc.stdout or ""):
-            # adb server 重启中的半截输出；不能当成「一台设备都没有」。
-            failure = "输出缺少设备表头"
-        else:
-            out: list[P.DeviceManifest] = []
-            lines = (proc.stdout or "").splitlines()
-            header = next(i for i, line in enumerate(lines) if "List of devices attached" in line)
-            # daemon 启动提示可能排在表头前，不能简单丢掉第一行。
-            for line in lines[header + 1:]:
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.split()
-                serial, state = parts[0], (parts[1] if len(parts) > 1 else "")
-                model = ""
-                for p in parts[2:]:
-                    if p.startswith("model:"):
-                        model = p.split(":", 1)[1]
-                out.append(
-                    P.DeviceManifest(
-                        sn=serial, platform="android", model=model,
-                        channels={"adb": {"device": "connected",
-                                          "unauthorized": "unauthorized",
-                                          "offline": "disconnected"}.get(state, "disconnected")},
-                    )
-                )
-            with _ADB_LIST_LOCK:
-                _ADB_LIST_SNAPSHOT = list(out)
-                _ADB_LIST_SNAPSHOT_AT = time.monotonic()
-            return out
-    SLog.w(TAG, f"adb devices 失败: {failure}；保留上一轮结果")
+        failure = ""
+        with _ADB_LIST_LOCK:
+            if generation > _ADB_LIST_COMMITTED:
+                _ADB_LIST_SNAPSHOT = out
+                _ADB_LIST_SNAPSHOT_AT = started
+                _ADB_LIST_COMMITTED = generation
     with _ADB_LIST_LOCK:
-        snapshot = list(_ADB_LIST_SNAPSHOT)
-        age = time.monotonic() - _ADB_LIST_SNAPSHOT_AT
-    if snapshot and age < _ADB_LIST_STALE_TTL_SEC:
-        return snapshot
-    return []
+        usable = (_ADB_LIST_SNAPSHOT_AT is not None
+                  and time.monotonic() - _ADB_LIST_SNAPSHOT_AT < _ADB_LIST_STALE_TTL_SEC)
+        snapshot = [replace(row, channels=dict(row.channels)) for row in _ADB_LIST_SNAPSHOT] if usable else []
+    if failure:
+        note = "暂用上次确认的设备表" if usable else "无未过期设备表，暂不上报 Android"
+        SLog.w(TAG, f"adb devices 失败: {failure}；{note}")
+    return snapshot

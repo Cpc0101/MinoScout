@@ -232,10 +232,6 @@ class CaseApi:
                 _abort(case, 'api_request_body_too_large', '请求体超过大小限制')
         except (TypeError, ValueError, httpx.InvalidURL):
             _abort(case, 'api_request_invalid', '请求地址、参数、请求头或请求体无效')
-        request_id, started = 'http_' + uuid.uuid4().hex, time.monotonic()
-        budget = min(timeout_ms / 1000, max(0.001, case.deadline - started) if case.deadline else 120)
-        identity = {'request_id': request_id, 'method': method, 'url': scrub(str(prepared.url)), 'headers': _headers(prepared.headers),
-                    'source_ref': case._source_ref, 'step_id': case._step_id}
         writing = method not in {'GET', 'HEAD', 'OPTIONS'}
         if writing and getattr(case, '_recipe_inspecting', False):
             _abort(case, 'recipe_inspection_wrote', '配方 inspect 禁止 HTTP 写请求')
@@ -251,11 +247,14 @@ class CaseApi:
                     raise ScriptAbort('当前调查路径没有新事实，先读取或继续独立路径',
                         reason_code='investigation_no_progress', status='blocked',
                         details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
-            connected = getattr(case.core, '_record_connection', None)
-            if connected is not None and not connected.is_set():
-                _abort(case, 'nexus_unreachable', 'API 写请求前必须确认执行连接')
             if case._execution_contract and case._source_roles.get(case._source_ref) == 'do' and 'api.request' not in case._action_mapping.get(case._source_ref, []):
                 _abort(case, 'action_mapping_missing', 'API 写请求需要 CASE_ACTIONS 映射 api.request')
+            from mino_scout.runtime.script_exec import guard_record_write
+            guard_record_write(case.core, case._guard, case.deadline)
+        request_id, started = 'http_' + uuid.uuid4().hex, time.monotonic()
+        budget = min(timeout_ms / 1000, max(0.001, case.deadline - started) if case.deadline else 120)
+        identity = {'request_id': request_id, 'method': method, 'url': scrub(str(prepared.url)), 'headers': _headers(prepared.headers),
+                    'source_ref': case._source_ref, 'step_id': case._step_id}
         if case._recorder:
             case._recorder.append('api/intent', identity)
             from mino_scout.runtime.network_records import request_data

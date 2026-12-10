@@ -324,7 +324,7 @@ def _systemd_unit_text() -> str:
     prefix = config_dir()
     binary, arguments = _service_argv()
     wanted_by = "multi-user.target" if os.geteuid() == 0 else "default.target"
-    command = " ".join(_systemd_quote(part) for part in [str(binary), *arguments])
+    command = " ".join(_systemd_quote(part) for part in [str(binary), *arguments[:-1], "service-run"])
     lines = [
         "[Unit]",
         "Description=Mino Scout",
@@ -343,6 +343,7 @@ def _systemd_unit_text() -> str:
     lines.extend([
         "Restart=on-failure",
         "RestartSec=5",
+        "KillMode=mixed",
         "",
         "[Install]",
         f"WantedBy={wanted_by}",
@@ -462,9 +463,12 @@ def try_start_service(*, wait_sec: float = 4.0) -> int:
     if sys.platform == "darwin":
         strict_service = True
         uid = os.getuid()
-        target = f"gui/{uid}/{_LAUNCH_AGENT_LABEL}"
+        system_plist = Path("/Library/LaunchDaemons") / f"{_LAUNCH_AGENT_LABEL}.plist"
+        system = uid == 0 and system_plist.is_file()
+        domain = "system" if system else f"gui/{uid}"
+        target = f"{domain}/{_LAUNCH_AGENT_LABEL}"
         try:
-            plist, changed = ensure_launch_agent()
+            plist, changed = (system_plist, False) if system else ensure_launch_agent()
         except Exception as exc:
             SLog.w(TAG, f"LaunchAgent 初始化失败: {exc}")
             plist, changed = launch_agent_path(), False
@@ -474,7 +478,7 @@ def try_start_service(*, wait_sec: float = 4.0) -> int:
             except (OSError, subprocess.TimeoutExpired):
                 pass
         commands = (
-            ["launchctl", "bootstrap", f"gui/{uid}", str(plist)],
+            ["launchctl", "bootstrap", domain, str(plist)],
             ["launchctl", "kickstart", target],
             ["launchctl", "load", str(plist)],
             ["launchctl", "kickstart", target],
@@ -626,16 +630,41 @@ def request_stop(*, timeout_sec: float = 15.0) -> dict[str, Any]:
         return {"ok": True, "already": True, "running": False, "pid": 0}
 
     SLog.i(TAG, f"停止 pid={pid}")
-    created_at = 0.0
-    if os.name == "nt":
-        import psutil
-        from mino_scout.tools.keep_alive.process_control import request_local_stop
+    import psutil
+    from mino_scout.tools.keep_alive.process_control import request_local_stop
+    from mino_scout.tools.keep_alive.supervisor import find_supervisor
+    service = find_supervisor(pid)
+    if service is not None:
+        import subprocess
+
         try:
-            created_at = psutil.Process(pid).create_time()
-            request_local_stop(pid)
-        except psutil.NoSuchProcess:
-            return {"ok": True, "already": True, "running": False, "pid": 0}
-    else:
+            # Suppress the service manager's restart policy before a forced
+            # stop; killing only the child can relaunch a launchd KeepAlive job.
+            try:
+                request_local_stop(pid)
+            except (OSError, psutil.Error):
+                pass
+            subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=max(5.0, timeout_sec))
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "already": False, "running": pid_alive(pid),
+                    "pid": pid, "reason": "scout_service_stop_unconfirmed"}
+        deadline = time.monotonic() + max(1.0, timeout_sec)
+        while time.monotonic() < deadline:
+            if not pid_alive(pid):
+                clear_pid(only_if=pid)
+                return {"ok": True, "already": False, "running": False, "pid": pid}
+            time.sleep(0.2)
+        return {"ok": False, "already": False, "running": pid_alive(pid),
+                "pid": pid, "reason": "scout_service_stop_unconfirmed"}
+    try:
+        created_at = psutil.Process(pid).create_time()
+        request_local_stop(pid)
+    except psutil.NoSuchProcess:
+        return {"ok": True, "already": True, "running": False, "pid": 0}
+    except (OSError, psutil.Error):
+        return {"ok": False, "already": False, "running": pid_alive(pid),
+                "pid": pid, "reason": "scout_stop_identity_unconfirmed"}
+    if os.name != "nt":
         _signal(pid, signal.SIGTERM)
     deadline = time.time() + max(1.0, timeout_sec)
     while time.time() < deadline:
@@ -649,7 +678,11 @@ def request_stop(*, timeout_sec: float = 15.0) -> dict[str, Any]:
         from mino_scout.tools.keep_alive.process_control import terminate_windows
         terminate_windows(pid, created_at)
     else:
-        _signal(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        try:
+            if psutil.Process(pid).create_time() == created_at:
+                _signal(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except psutil.NoSuchProcess:
+            pass
     time.sleep(0.4)
     alive = pid_alive(pid)
     if not alive:

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,8 +19,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+from mino_scout.runtime.record_pending import PendingIndex
+
 TERMINAL = frozenset({"pass", "fail", "blocked", "declined", "skipped", "cancelled", "interrupted"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}\Z")
+_EVENT_ARTIFACT = re.compile(r"e_([1-9][0-9]{0,18})_([0-9a-f]{64})\Z")
 _SECRETS = frozenset({"password", "passwd", "otp", "otp_code", "token", "api_key", "secret", "secret_value", "authorization", "access_token", "refresh_token", "cookie", "cookies", "credential", "storage_state", "session_storage"})
 
 
@@ -74,11 +78,25 @@ def _timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if value is not None else None
 
 
+def _wire_size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _event_ref(task_id, attempt_id, seq, encoded):
+    digest = hashlib.sha256(encoded).hexdigest()
+    key = hashlib.sha256(f"{task_id}\0{attempt_id}\0{digest}".encode()).hexdigest()
+    return {"artifact_id": f"e_{seq}_{key}", "mime": "application/json", "mime_type": "application/json",
+            "size": len(encoded), "sha256": digest, "detail_in_artifact": True}
+
+
 class RecordStore:
     def __init__(self, root: Path, *, legacy_root: Path | None = None):
         self.legacy_root = Path(legacy_root).resolve() if legacy_root else None
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._pending_index = PendingIndex(self.root)
+        self._pending_seed_lock = threading.Lock()
+        self._pending_seeded = False
 
     def _folder(self, task_id: str) -> Path:
         # Keep wire ids opaque; ':' in legacy session/task ids is not a Windows path character.
@@ -96,7 +114,7 @@ class RecordStore:
         folders.update({p.name: p for p in self.root.iterdir()})
         return sorted(folders.values(), key=lambda p: unquote(p.name))
 
-    def _db(self, task_id: str, *, create: bool = False, expected_store_id: str = ""):
+    def _db(self, task_id: str, *, create: bool = False, expected_store_id: str = "", query_only=False, timeout=10):
         folder = self._folder(task_id)
         path = folder / "records.sqlite3"
         if expected_store_id and not path.is_file():
@@ -105,18 +123,28 @@ class RecordStore:
             raise FileNotFoundError("record_missing")
         if path.is_symlink():
             raise ValueError("record_path_invalid")
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        db = sqlite3.connect(path, timeout=10, factory=_Connection)
+        if query_only:
+            db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout, factory=_Connection)
+        else:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            db = sqlite3.connect(path, timeout=timeout, factory=_Connection)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("PRAGMA busy_timeout=10000")
-        if expected_store_id:
-            table = db.execute("SELECT 1 FROM sqlite_master WHERE name='record_store_identity' AND type='table'").fetchone()
-            row = db.execute("SELECT store_id FROM record_store_identity WHERE singleton=1").fetchone() if table else None
-            if row is None or row["store_id"] != expected_store_id:
-                db.close()
+        try:
+            if query_only:
+                # A reader must not checkpoint an abandoned writer's WAL when it closes.
+                flag = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+                if flag is None:
+                    raise RuntimeError("record_query_only_unavailable")
+                db.setconfig(flag, True)
+                db.execute("PRAGMA query_only=ON")
+            else:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+            if expected_store_id and self._store_identity(db) != expected_store_id:
                 raise ValueError("record_store_changed")
+        except BaseException:
+            db.close()
+            raise
         if create:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS attempts (
@@ -147,6 +175,12 @@ class RecordStore:
                 );
             ''')
         return db
+
+    @staticmethod
+    def _store_identity(db):
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE name='record_store_identity' AND type='table'").fetchone()
+        row = db.execute("SELECT store_id FROM record_store_identity WHERE singleton=1").fetchone() if table else None
+        return row["store_id"] if row is not None else None
 
     def admission_store_id(self, task_id: str) -> str:
         with self._db(task_id, create=True) as db:
@@ -291,7 +325,11 @@ class RecordStore:
                 "record_ref": {"task_id": task_id, "attempt_id": row["attempt_id"], "node_id": meta.get("node_id", "")}, **debug}
 
     def _publish(self, db, task_id, attempt_id):
+        if not db.in_transaction:
+            raise RuntimeError("record_publish_requires_transaction")
         summary = self._summary(db, task_id, self._row(db, attempt_id))
+        # The shard transaction already owns its write lock. Commit the wakeup before the shard can commit.
+        self._pending_index.mark(task_id, attempt_id)
         db.execute("INSERT INTO outbox VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET version=excluded.version,payload=excluded.payload",
                    (attempt_id, summary["summary_version"], _json(summary)))
         return summary
@@ -340,6 +378,60 @@ class RecordStore:
     def metadata(self, task_id, attempt_id, *, expected_store_id=""):
         with self._db(task_id, expected_store_id=expected_store_id) as db:
             return json.loads(self._row(db, attempt_id)["metadata"])
+
+    def script_workspace_gc_safe(self, task_id, attempt_id, owner_user_id, record_store_id) -> bool:
+        """Read-only authority check for deleting one owned source scratch tree."""
+        try:
+            task_id, attempt_id = identifier(task_id), identifier(attempt_id)
+            if (not isinstance(owner_user_id, str) or not owner_user_id
+                    or not isinstance(record_store_id, str) or not re.fullmatch(r"[0-9a-f]{32}", record_store_id)):
+                return False
+            with self._db(task_id, expected_store_id=record_store_id, query_only=True, timeout=0.1) as db:
+                db.execute("BEGIN")
+                row = self._row(db, attempt_id)
+                if row["state"] not in TERMINAL or row["state"] == "interrupted":
+                    return False
+                if bool(row["resource_isolated"]) or row["acked_version"] < row["summary_version"]:
+                    return False
+                if db.execute("SELECT 1 FROM outbox WHERE attempt_id=?", (attempt_id,)).fetchone():
+                    return False
+                metadata = json.loads(row["metadata"])
+                if (metadata.get("owner_user_id") != owner_user_id
+                        or self._store_identity(db) != record_store_id
+                        or metadata.get("record_store_id") not in (None, "", record_store_id)
+                        or metadata.get("first_unknown_write")
+                        or metadata.get("execution_started") not in {"no", "yes"}
+                        or metadata.get("execution_stopped") is not True):
+                    return False
+                if metadata.get("platform") == "web" and metadata.get("browser_closed") is not True:
+                    return False
+                from mino_scout.runtime.worker_stop import stopped
+                if not stopped(metadata.get("worker_process_stop")):
+                    return False
+                active_writes = set()
+                for event in db.execute(
+                        "SELECT type,data FROM events WHERE attempt_id=? AND type IN ('tool/call','tool/result') ORDER BY seq",
+                        (attempt_id,)):
+                    data = json.loads(event["data"])
+                    action_seq = data.get("action_seq")
+                    raw = data.get("data") if isinstance(data.get("data"), dict) else {}
+                    execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
+                    control = raw.get("execution_control") if isinstance(raw.get("execution_control"), dict) else {}
+                    if (event["type"] == "tool/result"
+                            and (control.get("reason_code") or execution.get("reason_code") or data.get("reason_code"))
+                            in {"write_outcome_unknown", "api_write_outcome_unknown"}):
+                        return False
+                    if event["type"] == "tool/call" and data.get("effect_class") == "write":
+                        if type(action_seq) is not int or action_seq < 0 or action_seq in active_writes:
+                            return False
+                        active_writes.add(action_seq)
+                    elif event["type"] == "tool/result" and action_seq in active_writes:
+                        active_writes.remove(action_seq)
+                    elif event["type"] == "tool/result" and data.get("effect_class") == "write":
+                        return False
+                return not active_writes
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, json.JSONDecodeError):
+            return False
 
     def update_metadata(self, task_id, attempt_id, changes):
         with self._db(task_id) as db:
@@ -440,8 +532,8 @@ class RecordStore:
                         time.time(), int(bool(outcome.get("resource_isolated"))), attempt_id))
             return self._publish(db, task_id, attempt_id)
 
-    def cancel(self, task_id, attempt_id, *, expected_store_id=""):
-        with self._db(task_id, expected_store_id=expected_store_id) as db:
+    def cancel(self, task_id, attempt_id, *, expected_store_id="", timeout=10):
+        with self._db(task_id, expected_store_id=expected_store_id, timeout=timeout) as db:
             db.execute("BEGIN IMMEDIATE")
             row = self._row(db, attempt_id)
             if row["state"] not in TERMINAL and not row["cancel_requested"]:
@@ -460,8 +552,15 @@ class RecordStore:
                     or any(not isinstance(item, str) or not item or len(item) > 100 for item in types)):
                 raise ValueError("record_event_types_invalid")
             event_types = tuple(dict.fromkeys(types))
-        with self._db(task_id, expected_store_id=expected_store_id) as db:
+        with self._db(task_id, expected_store_id=expected_store_id, query_only=True) as db:
+            db.execute("BEGIN")
             row = self._row(db, attempt_id)
+            page = {"items": [], "next_seq": max(after_seq, row["seq"]), "high_watermark": row["seq"],
+                    "has_more": False, "sealed": row["state"] in TERMINAL, "record_source": "scout",
+                    **({"types": list(event_types)} if event_types else {})}
+            budget = max_bytes - _wire_size(page)
+            if budget < 0:
+                raise ValueError("record_event_page_budget_invalid")
             clause, type_args = "attempt_id=? AND seq>?", []
             if event_types:
                 clause += " AND type IN (" + ",".join("?" for _ in event_types) + ")"
@@ -471,24 +570,31 @@ class RecordStore:
             items, size, cursor = [], 0, after_seq
             for event in rows:
                 item = {"seq": event["seq"], "ts": _timestamp(event["timestamp"]), "type": event["type"], "payload": json.loads(event["data"])}
-                used = len(_json(item).encode())
-                if used > max_bytes:
-                    artifact = self.artifact(task_id, attempt_id, _json(item["payload"]).encode(), "application/json")
-                    item["payload"] = {key: item["payload"][key] for key in ("capability_id", "status", "source_ref", "source_hash", "step_id", "observation_id", "assertion_id", "checker", "app", "action_seq") if key in item["payload"]}
-                    item["payload"].update(artifact, detail_in_artifact=True)
-                    used = len(_json(item).encode())
-                if items and size + used > max_bytes:
-                    break
+                used = _wire_size(item)
+                allowance = budget - size - (2 if items else 0)
+                if used > allowance:
+                    if items:
+                        break
+                    payload = item["payload"]
+                    item["payload"] = ref = _event_ref(task_id, attempt_id, event["seq"], event["data"].encode("utf-8"))
+                    if isinstance(payload, dict):
+                        for key in ("capability_id", "status", "source_ref", "source_hash", "step_id", "observation_id",
+                                    "assertion_id", "checker", "app", "action_seq", "effect_class"):
+                            if key in payload:
+                                ref[key] = payload[key]
+                                if _wire_size(item) > allowance:
+                                    del ref[key]
+                    used = _wire_size(item)
+                    if used > allowance:
+                        raise ValueError("record_event_page_budget_invalid")
                 items.append(item)
-                size += used
+                size += used + (2 if len(items) > 1 else 0)
                 cursor = event["seq"]
             remaining = db.execute(
                 f"SELECT 1 FROM events WHERE {clause} ORDER BY seq LIMIT 1",
                 (attempt_id, cursor, *type_args),
             ).fetchone()
-            return {"items": items, "next_seq": cursor, "high_watermark": row["seq"],
-                    "has_more": remaining is not None, "sealed": row["state"] in TERMINAL, "record_source": "scout",
-                    **({"types": list(event_types)} if event_types else {})}
+            return {**page, "items": items, "next_seq": cursor, "has_more": remaining is not None}
 
     def manifest(self, task_id):
         with self._db(task_id) as db:
@@ -527,8 +633,24 @@ class RecordStore:
     def read_artifact(self, task_id, attempt_id, artifact_id, *, offset=0, length=262144, expected_store_id=""):
         identifier(artifact_id)
         offset, length = max(0, int(offset)), max(1, min(int(length), 524288))
-        with self._db(task_id, expected_store_id=expected_store_id) as db:
+        with self._db(task_id, expected_store_id=expected_store_id, query_only=True) as db:
+            db.execute("BEGIN")
             self._row(db, attempt_id)
+            event_ref = _EVENT_ARTIFACT.fullmatch(artifact_id)
+            if event_ref:
+                seq = int(event_ref[1])
+                event = (db.execute("SELECT data FROM events WHERE attempt_id=? AND seq=?", (attempt_id, seq)).fetchone()
+                         if seq <= 2 ** 63 - 1 else None)
+                if event is None:
+                    raise FileNotFoundError("artifact_missing")
+                encoded = event["data"].encode("utf-8")
+                ref = _event_ref(task_id, attempt_id, seq, encoded)
+                if ref["artifact_id"] != artifact_id:
+                    raise FileNotFoundError("artifact_missing")
+                data = encoded[offset:offset + length]
+                return {"artifact_id": artifact_id, "mime_type": "application/json", "total_size": len(encoded), "sha256": ref["sha256"],
+                        "offset": offset, "bytes_read": len(data), "eof": offset + len(data) >= len(encoded),
+                        "data_base64": base64.b64encode(data).decode("ascii")}
             row = db.execute("SELECT * FROM artifacts WHERE artifact_id=? AND attempt_id=?", (artifact_id, attempt_id)).fetchone()
             if row is None:
                 raise FileNotFoundError("artifact_missing")
@@ -542,35 +664,84 @@ class RecordStore:
                     "offset": offset, "bytes_read": len(data), "eof": offset + len(data) >= row["size"],
                     "data_base64": base64.b64encode(data).decode("ascii")}
 
-    def pending(self, limit=32, after=None):
-        """Return a bounded rotating batch, including permanently rejected entries.
-
-        The caller can keep the last task/attempt key to prevent one invalid
-        summary from starving all later tasks. Unacknowledged entries stay durable.
-        """
-        limit = max(1, int(limit))
-        items, wrapped = [], []
-        cursor = tuple(after) if after else None
+    def _record_tasks(self):
         for folder in self._folders():
             task_id = unquote(folder.name)
-            if not folder.is_dir() or folder.is_symlink() or not _ID.fullmatch(task_id):
+            if not folder.is_dir() or folder.is_symlink() or not _ID.fullmatch(task_id) or ".." in task_id:
                 continue
             if not (folder / "records.sqlite3").is_file():
                 continue
-            with self._db(task_id) as db:
-                for row in db.execute("SELECT * FROM outbox ORDER BY attempt_id"):
-                    summary = json.loads(row["payload"])
-                    if cursor and (task_id, summary["attempt_id"]) <= cursor:
-                        if len(wrapped) < limit:
-                            wrapped.append(summary)
-                        continue
-                    items.append(summary)
-                    if len(items) >= limit:
-                        return items
-        return items + wrapped[:limit - len(items)]
+            yield task_id
 
-    def acknowledge(self, task_id, attempt_id, version):
-        with self._db(task_id) as db:
+    def _seed_pending(self):
+        with self._pending_seed_lock:
+            if self._pending_seeded:
+                return
+            for task_id in self._record_tasks():
+                with self._db(task_id, query_only=True) as db:
+                    attempts = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
+                self._pending_index.seed(task_id, attempts)
+            self._pending_seeded = True
+
+    def _pending_summary(self, task_id, attempt_id, owner):
+        with self._db(task_id, query_only=True, timeout=0.1) as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT o.version,o.payload,a.metadata,a.summary_version FROM outbox o "
+                "LEFT JOIN attempts a ON o.attempt_id=a.attempt_id WHERE o.attempt_id=?", (attempt_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            meta = json.loads(row["metadata"])
+            summary = json.loads(row["payload"])
+            recorded_owner = meta.get("owner_user_id", "")
+            store_id = meta.get("record_store_id", "")
+            if (summary.get("task_id") != task_id or summary.get("attempt_id") != attempt_id
+                    or type(summary.get("summary_version")) is not int
+                    or summary["summary_version"] != row["version"] or row["version"] != row["summary_version"]
+                    or any(not isinstance(summary.get(key), str) for key in ("run_id", "sn", "platform", "status"))
+                    or type(summary.get("sealed")) is not bool
+                    or summary.get("owner_user_id", "") != recorded_owner
+                    or owner is not None and owner != recorded_owner
+                    or summary.get("record_store_id", "") != store_id
+                    or store_id and self._store_identity(db) != store_id):
+                raise ValueError("pending_summary_scope_invalid")
+            return summary
+
+    def _prune_pending(self, task_id, attempt_id, *, expected_store_id=""):
+        try:
+            with self._db(task_id, expected_store_id=expected_store_id, timeout=0.1) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM outbox WHERE attempt_id=?", (attempt_id,)).fetchone() is None:
+                    self._pending_index.remove(task_id, attempt_id)
+        except (OSError, ValueError, sqlite3.Error):
+            # A missing/locked shard or index is not evidence that the wakeup is stale.
+            pass
+
+    def pending_page(self, limit=32, after=None, *, owner=None):
+        """Page over committed wakeups; advance past inaccessible shards without dropping them."""
+        self._seed_pending()
+        limit = max(1, min(int(limit), 256))
+        items, cursor = [], tuple(after) if after else None
+        for task_id, attempt_id in self._pending_index.candidates(max(64, limit), cursor):
+            cursor = (task_id, attempt_id)
+            try:
+                summary = self._pending_summary(task_id, attempt_id, owner)
+            except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+                continue
+            if summary is None:
+                self._prune_pending(task_id, attempt_id)
+            else:
+                items.append(summary)
+                if len(items) >= limit:
+                    break
+        return items, cursor
+
+    def pending(self, limit=32, after=None):
+        return self.pending_page(limit, after)[0]
+
+    def acknowledge(self, task_id, attempt_id, version, *, expected_store_id=""):
+        with self._db(task_id, expected_store_id=expected_store_id) as db:
             db.execute("BEGIN IMMEDIATE")
             row = self._row(db, attempt_id)
             version = int(version)
@@ -578,14 +749,15 @@ class RecordStore:
                 raise ValueError("summary_ack_invalid")
             db.execute("UPDATE attempts SET acked_version=MAX(acked_version,?) WHERE attempt_id=?", (version, attempt_id))
             db.execute("DELETE FROM outbox WHERE attempt_id=? AND version<=?", (attempt_id, version))
+        # A marker can only disappear after the ACK commits and a new shard write lock proves emptiness.
+        self._prune_pending(task_id, attempt_id, expected_store_id=expected_store_id)
 
     def recover(self):
-        for folder in self._folders():
-            task_id = unquote(folder.name)
-            if not folder.is_dir() or folder.is_symlink() or not _ID.fullmatch(task_id) or not (folder / "records.sqlite3").is_file():
-                continue
+        for task_id in self._record_tasks():
             with self._db(task_id) as db:
                 ids = [row[0] for row in db.execute("SELECT attempt_id FROM attempts WHERE state NOT IN ('pass','fail','blocked','declined','skipped','cancelled','interrupted')")]
+                pending = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
+            self._pending_index.seed(task_id, pending)
             for attempt_id in ids:
                 # An in-flight write cannot be proved to have stopped after a crash.
                 with self._db(task_id) as db:
@@ -611,6 +783,8 @@ class RecordStore:
                     "summary": "Scout 已重启，未自动重放；最后动作需核验",
                     "resource_isolated": debug or uncertain_scope or bool(active),
                     **({"execution_started": "unknown", "execution_stopped": False} if debug or uncertain_scope else {})})
+        with self._pending_seed_lock:
+            self._pending_seeded = True
 
 
 class Recorder:

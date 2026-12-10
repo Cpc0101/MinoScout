@@ -155,6 +155,48 @@ class ScriptAbort(Exception):
         super().__init__(message)
 
 
+def guard_record_write(core, check, script_deadline=0):
+    """Pause at a pre-write boundary until the parent validates the current lease."""
+    from mino_scout.server_comm.nexus_link import NexusCallbackError
+
+    connection = getattr(core, "_record_connection", None)
+    changed = getattr(core, "_record_connection_changed", None)
+    check()
+    if ((connection is None or connection.is_set()) and (changed is None or not changed.is_set())):
+        return
+    wait_until = time.monotonic() + 60
+    if script_deadline:
+        wait_until = min(wait_until, script_deadline)
+    revalidate = getattr(core, "_record_revalidate", None)
+    details = {"phase": "admission", "execution_started": "no"}
+    while True:
+        remaining = wait_until - time.monotonic()
+        if remaining <= 0:
+            reason = "node_disconnected" if connection is not None and not connection.is_set() else "node_connection_revalidation_required"
+            raise ScriptAbort("等待原执行占用重验超时，设备写操作尚未开始",
+                              reason_code=reason, status="blocked", details={**details, "wait_timeout_sec": 60})
+        check()
+        if connection is not None and not connection.is_set():
+            connection.wait(min(0.1, remaining))
+            continue
+        if callable(revalidate) and changed is not None:
+            try:
+                revalidate(min(10.0, remaining))
+            except NexusCallbackError as exc:
+                if exc.code not in {"nexus_disconnected", "nexus_unreachable", "nexus_timeout", "nexus_transport_error"}:
+                    break
+                time.sleep(min(0.1, max(0, wait_until - time.monotonic())))
+                continue
+            check()
+            if not changed.is_set() and (connection is None or connection.is_set()):
+                return
+            if connection is not None and not connection.is_set():
+                continue
+        break
+    raise ScriptAbort("连接身份或原执行占用未重新验证，禁止新增写操作",
+                      reason_code="node_connection_revalidation_required", status="blocked", details=details)
+
+
 def _public_names(obj: Any) -> list[str]:
     """这个对象上能用的公开方法名，报错时给出来。"""
     names: list[str] = []
@@ -2454,20 +2496,18 @@ class App:
             })
 
     def _guard_write_connection(self):
-        self._guard()
-        if self._case._debug_write_error:
-            raise self._case._debug_write_error
-        if self._case._latched_error:
-            raise self._case._latched_error
-        connection = getattr(self.core, "_record_connection", None)
-        changed = getattr(self.core, "_record_connection_changed", None)
-        if ((connection is not None and not connection.is_set())
-                or (changed is not None and changed.is_set())):
-            error = ScriptAbort("写边界的连接身份未重新验证，禁止新增写操作",
-                reason_code="node_connection_revalidation_required", status="blocked",
-                details={"phase": "admission", "execution_started": "no"})
-            self._case._latched_error = error
-            raise error
+        def check():
+            self._guard()
+            error = self._case._debug_write_error or self._case._latched_error
+            if error:
+                raise error
+
+        try:
+            guard_record_write(self.core, check, getattr(self._case, "deadline", 0))
+        except ScriptAbort as exc:
+            if exc.reason_code == "node_connection_revalidation_required":
+                self._case._latched_error = self._case._latched_error or exc
+            raise
 
     def _ensure_build(self):
         case = self._case
@@ -2516,36 +2556,7 @@ class App:
                     raise ScriptAbort('当前调查路径没有新事实，先执行只读观察或继续独立路径',
                         reason_code='investigation_no_progress', status='blocked',
                         details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
-            connection = getattr(self.core, "_record_connection", None)
-            waited_for_connection = connection is not None and not connection.is_set()
-            if waited_for_connection:
-                # Admission precedes tool/call; no device write has started here.
-                wait_until = time.monotonic() + 60.0
-                while not connection.is_set():
-                    self._guard()
-                    if self._case._debug_write_error:
-                        raise self._case._debug_write_error
-                    if self._case._latched_error:
-                        raise self._case._latched_error
-                    remaining = wait_until - time.monotonic()
-                    if remaining <= 0:
-                        raise ScriptAbort("等待节点恢复连接超时，设备写操作尚未开始",
-                            reason_code="node_disconnected", status="blocked",
-                            details={"phase": "admission", "execution_started": "no", "wait_timeout_sec": 60})
-                    connection.wait(min(0.1, remaining))
-                self._guard()
-            changed = getattr(self.core, "_record_connection_changed", None)
-            if waited_for_connection or (changed is not None and changed.is_set()):
-                # A wakeup proves reachability, not a renewed owner/lane binding.
-                error = ScriptAbort("连接已改变，无法重新验证 owner/资源 epoch/generation，禁止新增写操作",
-                    reason_code="node_connection_revalidation_required", status="blocked",
-                    details={"phase": "admission", "execution_started": "no"})
-                self._case._latched_error = self._case._latched_error or error
-                raise self._case._latched_error
-            if self._case._debug_write_error:
-                raise self._case._debug_write_error
-            if self._case._latched_error:
-                raise self._case._latched_error
+            self._guard_write_connection()
             self._shot = None
             self._observation_id = ""
             self._artifact_id = ""

@@ -14,7 +14,7 @@ dependencies = [
   "pydantic>=2.12",       # schemas.py
   "websockets>=15.0",     # transport/node.py：反向 dial Nexus
   "adbutils>=2.11",       # adb 通道
-  "uiautomator2>=3.5",    # Android UI 层级
+  "uiautomator2==3.7.0",  # Android UiAutomation 单次写传输契约
   "facebook-wda>=1.4",    # iOS WDA
   "playwright==1.49.1",   # 锁定 Chromium revision，避免 CI 日漂导致 browser/runtime 不一致
   "pillow>=12.0",         # 截图尺寸/格式处理（不做识别）

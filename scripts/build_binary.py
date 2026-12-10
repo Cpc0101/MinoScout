@@ -272,6 +272,7 @@ def build(*, clean: bool) -> Path:
         argv += ["--collect-all", "cua_driver", "--copy-metadata", "cua-driver"]
     for pkg in COLLECT_ALL:
         argv += ["--collect-all", pkg]
+    argv += ["--copy-metadata", "uiautomator2"]
     for pkg in list(EXCLUDES) + [PKG]:   # PKG 排掉：它走 app 层，不进 PYZ
         argv += ["--exclude-module", pkg]
     argv.append(str(entry))

@@ -9,7 +9,7 @@
 后果：① 震荡检测要求 `str(params)` 全等，永久失效；② 动作轨迹无法复用。
 
 改法：模型给**语义锚点**（resource_id / text / content_desc），执行侧用 UI 层级把它
-解析成精确坐标，模型的坐标只作兜底。同一个按钮 → 同一个锚点 → 动作签名稳定。
+解析成精确坐标。节点模式不使用旧坐标；显式坐标模式不按文案改点。
 
 成本与来源（实测，结论改过一次）
 --------------------------------
@@ -18,30 +18,44 @@
 三次全失败）。改用 uiautomator2 后：首次连接 745ms，**连接复用后单次约 35ms**，
 且动画页面能正常 dump。
 
-所以来源优先级是 u2 → adb exec-out → adb 落盘，且 35ms 的开销让"每步都取层级"
-重新变得可行（是否注入 prompt 仍由调用方决定）。
+层级操作由同一个设备所有者执行。失败不切换到另一套 UiAutomation，也不复用旧层级。
 """
 from __future__ import annotations
 
 import re
-import subprocess
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from mino_scout.tools.keep_alive.log import SLog
-
-TAG = "Hierarchy"
+from mino_scout.platform.android.u2_broker import BROKER, MAX_SECONDS, UiAutomationFault, WorkerUiClient
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
-# dump 结果缓存：serial -> (ts, UiDump)。同一屏内多次锚点解析共用一次 dump。
-_CACHE: dict[str, tuple[float, "UiDump"]] = {}
-_CACHE_TTL_SEC = 1.5
+# A script subprocess never opens a local SDK connection.
+_WORKER_CLIENT: WorkerUiClient | None = None
 
-# uiautomator2 连接复用：首次连接约 745ms，复用后单次 dump 约 35ms
-_U2_CONNS: dict[str, Any] = {}
+
+def bind_worker(pipe, serial, run_id, attempt_id, *, write_live=lambda: True):
+    global _WORKER_CLIENT
+    _WORKER_CLIENT = WorkerUiClient(pipe, serial, run_id, attempt_id, write_live=write_live)
+
+
+def worker_mail_call(op, args, *, deadline):
+    if _WORKER_CLIENT is None:
+        raise UiAutomationFault("otp_broker_unavailable")
+    return _WORKER_CLIENT(_WORKER_CLIENT.serial, op, args, deadline=deadline)
+
+
+def worker_write_allowed():
+    return _WORKER_CLIENT is None or _WORKER_CLIENT.write_live()
+
+
+def _broker_call(serial, op, args, deadline, *, live=lambda: True):
+    if _WORKER_CLIENT is not None:
+        return _WORKER_CLIENT(serial, op, args, deadline=deadline,
+                              live=lambda: live() and (op != "click" or worker_write_allowed()))
+    return BROKER.call(serial, op, args, deadline=deadline, live=live)
 
 
 @dataclass
@@ -112,6 +126,8 @@ class UiDump:
     elapsed_ms: int = 0
     source: str = "adb"
     raw_text: str = ""
+    failure_code: str = ""
+    observation: str = ""
 
     def __len__(self) -> int:
         return len(self.nodes)
@@ -120,129 +136,35 @@ class UiDump:
 # ---------- 采集 ----------
 
 
-def _run(cmd: list[str], timeout: float) -> tuple[int, str, str]:
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           errors="replace")
-        return p.returncode, p.stdout or "", p.stderr or ""
-    except subprocess.TimeoutExpired:
-        return -1, "", f"timeout {timeout}s"
-    except FileNotFoundError:
-        return -2, "", "adb not in PATH"
-
-
-def _u2_dump(serial: str) -> tuple[str, str]:
-    """用 uiautomator2 抓层级（主路径）。返回 (xml, error)。
-
-    为什么优先用它而不是 `adb shell uiautomator dump`：
-      - **动画页面上 `uiautomator dump` 直接失败**（`ERROR: could not get idle state.`），
-        它会死等 idle；而造物相机社区页卡片一直在动，实测三次全失败；
-      - 快得多：首次连接约 745ms，**连接复用后约 35ms**（对比 exec-out 约 2.2s）。
-    依赖已在 requirements（uiautomator2==3.5.0），设备侧 agent 也已安装
-    （`driver/tentacle/engine/mobile/mAdb.py` 早就用它注入触控）。
-    """
-    try:
-        import uiautomator2 as u2
-    except ImportError as exc:
-        return "", f"uiautomator2 不可用: {exc}"
-    try:
-        dev = _U2_CONNS.get(serial)
-        if dev is None:
-            dev = u2.connect(serial)
-            _U2_CONNS[serial] = dev
-        return dev.dump_hierarchy(compressed=False) or "", ""
-    except Exception as exc:  # pragma: no cover - 设备侧 agent 异常
-        _U2_CONNS.pop(serial, None)   # 连接可能已坏，下次重连
-        return "", f"u2 dump 失败: {type(exc).__name__}: {exc}"
-
-
 def dump_ui_nodes(
     serial: str,
     *,
     timeout_sec: float = 12.0,
     force_fresh: bool = False,
+    for_write: bool = False,
 ) -> UiDump:
-    """抓一次 UI 层级并解析成 UiNode 列表（带 TTL 缓存）。
+    """Read from the owning supervisor; no process-local hierarchy is reused."""
+    del force_fresh
+    started = time.monotonic()
+    try:
+        reply = _broker_call(serial, "dump", {"anchor": for_write},
+                             started + min(MAX_SECONDS, max(0.0, timeout_sec)))
+    except UiAutomationFault as exc:
+        return UiDump(ok=False, error=str(exc), failure_code=exc.code, elapsed_ms=int((time.monotonic() - started) * 1000))
 
-    来源优先级：uiautomator2 → adb exec-out → adb 落盘再读。
-    """
-    if not serial:
-        return UiDump(ok=False, error="missing serial")
-    if not force_fresh:
-        hit = _CACHE.get(serial)
-        if hit and (time.time() - hit[0]) < _CACHE_TTL_SEC:
-            cached = hit[1]
-            SLog.i(TAG, f"hierarchy cache hit sn={serial} nodes={len(cached)}")
-            return cached
-
-    t0 = time.time()
-    errors: list[str] = []
-    source = ""
-
-    xml_text, err = _u2_dump(serial)
-    if xml_text:
-        source = "u2"
-    else:
-        errors.append(err or "u2 无输出")
-        # 兜底 1：exec-out 直出（动画页面会失败，仅作后备）
-        rc, out, err2 = _run(
-            ["adb", "-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"], timeout_sec
-        )
-        xml_text = _extract_xml(out)
-        if xml_text:
-            source = "adb_exec_out"
-        else:
-            errors.append((err2 or out or f"rc={rc}").strip()[:120])
-            # 兜底 2：落盘再读（老设备 /dev/tty 不通）
-            rc2, _, err3 = _run(
-                ["adb", "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
-                timeout_sec,
-            )
-            if rc2 == 0:
-                _, out2, _ = _run(
-                    ["adb", "-s", serial, "shell", "cat", "/sdcard/window_dump.xml"], timeout_sec
-                )
-                xml_text = _extract_xml(out2)
-                if xml_text:
-                    source = "adb_file"
-            if not xml_text:
-                errors.append((err3 or f"rc={rc2}").strip()[:120])
-
-    if not xml_text:
-        dump = UiDump(ok=False, error=" | ".join(e for e in errors if e)[:240],
-                      elapsed_ms=int((time.time() - t0) * 1000))
-        SLog.w(TAG, f"hierarchy dump failed sn={serial}: {dump.error}")
-        return dump
-
-    dump = _parse_xml(xml_text)
-    dump.source = source
-    dump.elapsed_ms = int((time.time() - t0) * 1000)
-    SLog.i(TAG, f"hierarchy dump sn={serial} src={source} nodes={len(dump)} "
-                f"ok={dump.ok} elapsed={dump.elapsed_ms}ms")
-    if dump.ok:
-        _CACHE[serial] = (time.time(), dump)
+    try:
+        dump = _parse_xml(reply["xml"])
+    except (ValueError, RecursionError):
+        dump = UiDump(ok=False, error="invalid hierarchy", failure_code="android_uiautomation_invalid_dump")
+    dump.source = "u2"
+    dump.observation = reply["observation"] if dump.ok else ""
+    dump.elapsed_ms = int((time.monotonic() - started) * 1000)
     return dump
 
 
 def invalidate_cache(serial: str = "") -> None:
-    """动作执行后屏幕会变，调用方应主动失效缓存。"""
-    if serial:
-        _CACHE.pop(serial, None)
-    else:
-        _CACHE.clear()
-
-
-def _extract_xml(text: str) -> str:
-    """从 uiautomator 输出里截出 XML（它会混入 'UI hierchary dumped to: ...' 之类文案）。"""
-    if not text:
-        return ""
-    i = text.find("<hierarchy")
-    if i < 0:
-        i = text.find("<?xml")
-        if i < 0:
-            return ""
-    j = text.rfind("</hierarchy>")
-    return text[i:j + len("</hierarchy>")] if j > i else text[i:]
+    # Kept for callers that used to invalidate a process-local hierarchy cache.
+    del serial
 
 
 def _parse_bounds(raw: str) -> tuple[int, int, int, int]:
@@ -599,28 +521,11 @@ def snap_point(
     return cx, cy, {"snap": {**chosen.to_brief(), "how": how, "from": [x, y]}}
 
 
-def click_xy(serial: str, x: int, y: int) -> tuple[bool, str]:
-    """用已复用的 uiautomator2 连接点坐标。
-
-    Android 14+ / 部分 OEM 上 `adb shell input tap` 返回 0 但事件到不了 App。
-    u2 走 AccessibilityService，这是 MiniOrange mAdb 的主路径。
-    """
-    if not serial:
-        return False, "missing serial"
-    try:
-        import uiautomator2 as u2
-    except ImportError as exc:
-        return False, f"uiautomator2 不可用: {exc}"
-    try:
-        dev = _U2_CONNS.get(serial)
-        if dev is None:
-            dev = u2.connect(serial)
-            _U2_CONNS[serial] = dev
-        dev.click(int(x), int(y))
-        return True, "u2"
-    except Exception as exc:
-        SLog.w(TAG, f"u2 click ({x},{y}) failed: {type(exc).__name__}: {exc}")
-        return False, f"{type(exc).__name__}: {exc}"
+def click_xy(serial: str, x: int, y: int, *, observation="", live=lambda: True) -> tuple[bool, str]:
+    """Send one device write through the owning supervisor."""
+    _broker_call(serial, "click", {"x": x, "y": y, "observation": observation},
+                 time.monotonic() + MAX_SECONDS, live=live)
+    return True, "u2"
 
 
 # ---------- 供 prompt / 调试使用的紧凑视图 ----------

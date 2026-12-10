@@ -263,7 +263,8 @@ class NativeNetwork:
     def _renew(self):
         while not self._stop.wait(2):
             core = self.app.core
-            connected, changed = getattr(core, '_record_connection', None), getattr(core, '_record_connection_changed', None)
+            connected = getattr(core, '_record_connection', None)
+            changed = getattr(core, '_record_connection_interrupted', getattr(core, '_record_connection_changed', None))
             if connected is not None and not connected.is_set() or changed is not None and changed.is_set():
                 self._error = 'mobile_network_lease_connection_lost'
                 return

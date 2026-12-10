@@ -22,7 +22,7 @@ def admission():
     events = []
     connected = threading.Event()
     case = SimpleNamespace(core=SimpleNamespace(_record_connection=connected), _seq=0,
-        _debug_write_error=None, _latched_error=None, _recorder=SimpleNamespace(append=lambda *v: events.append(v)),
+        _debug_write_error=None, _latched_error=None, authoring=False, _recorder=SimpleNamespace(append=lambda *v: events.append(v)),
         _source_ref='', _source_hash='', _step_id='', _role='do', _platform='android', _expected_build='', _observations={}, _recipe_inspecting=False)
     app = object.__new__(runtime.App)
     app._case, app.key, app._platform = case, 'offline', 'android'
@@ -258,6 +258,67 @@ async def outbox(root):
     assert len(seen) == 7
 
 
+def lease_revalidation():
+    from mino_scout.server_comm.script_records import ScriptRecords
+
+    core = SimpleNamespace(node_id="node", binding_guard=SimpleNamespace(connection_generation="generation1"))
+    manager = object.__new__(ScriptRecords)
+    manager.core, manager.owner = core, "owner"
+    manager.lock, manager.closed = threading.RLock(), False
+    job = {"task_id": "task", "session_id": "session", "attempt_id": "attempt", "case_id": "case", "sn": "fixture",
+           "platform": "web", "connected": threading.Event(), "connection_changed": threading.Event(),
+           "connection_interrupted": threading.Event(), "stop": threading.Event()}
+    manager.jobs = {"attempt": job}
+    core._record_connection = job["connected"]
+    core._record_connection_changed = job["connection_changed"]
+    core._record_revalidate = lambda timeout: manager._revalidate(job, timeout)
+    manager.connection(False)
+    manager.connection(True, "generation1")
+    sent = []
+
+    def ask(request, timeout):
+        sent.append(request)
+        assert 0 < timeout <= 10 and request.params["op"] == "revalidate"
+        assert request.run_id == request.params["task_id"] == "task"
+        assert request.params["owner_user_id"] == "owner" and request.params["attempt_id"] == "attempt"
+        body = {k: v for k, v in request.params.items() if k != "op"}
+        body.update(contract="script.lease.revalidation.v1", sn="fixture", occupied=True, resource_epoch_digest="a" * 64)
+        if mode == "legacy":
+            body = {"occupied": True, "sn": "fixture"}
+        if mode == "wrong_attempt":
+            body["attempt_id"] = "different"
+        if mode == "superseded":
+            manager.connection(False)
+            core.binding_guard.connection_generation = "generation2"
+            manager.connection(True, "generation2")
+        return P.Result(run_id=request.run_id, step_idx=request.step_idx, status="pass", data=body)
+
+    core.nexus_call = ask
+    for mode in ("legacy", "wrong_attempt"):
+        try:
+            runtime.guard_record_write(core, lambda: None)
+        except runtime.ScriptAbort as exc:
+            assert exc.reason_code == "node_connection_revalidation_required"
+            assert exc.details["execution_started"] == "no"
+        else:
+            raise AssertionError("unscoped ACK unlocked the worker")
+        assert job["connection_changed"].is_set()
+    mode = "superseded"
+    try:
+        manager._revalidate(job, 1)
+    except nexus_link.NexusCallbackError as exc:
+        assert exc.code == "nexus_disconnected"
+    else:
+        raise AssertionError("superseded ACK unlocked the worker")
+    assert job["connection_changed"].is_set()
+    mode = "valid"
+    runtime.guard_record_write(core, lambda: None)
+    assert sent[-1].params["node_connection_generation"] == "generation2"
+    assert not job["connection_changed"].is_set() and job["connection_interrupted"].is_set()
+    runtime.guard_record_write(core, lambda: None)
+    assert len(sent) == 4, "unchanged connection unnecessarily revalidated"
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='scout-connection-smoke-') as root:
         saved = {key: os.environ.get(key) for key in ('MINO_SCOUT_HOME', 'MINO_SCOUT_DEV_HOME')}
@@ -265,6 +326,7 @@ def main():
             os.environ[key] = root
         try:
             admission()
+            lease_revalidation()
             callbacks()
             pipe_callbacks()
             asyncio.run(transport_callbacks())
@@ -276,6 +338,7 @@ def main():
                 else:
                     os.environ[key] = value
     print('PASS: bounded pre-write admission, reconnect safe-fail, persistent binding fence, cancellation/deadline, unknown-write latch')
+    print('PASS: only a scoped, current-generation epoch receipt unlocks new writes')
     print('PASS: callback transport/timeout/rejection distinction, single send, reply data merge')
     print('PASS: terminal outbox, stale/malformed ACK retention, valid ACK, isolation, rotating fairness')
 

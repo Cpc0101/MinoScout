@@ -7,12 +7,16 @@ Playwright 的 sync API 必须在创建它的线程里用。CaseRunner 每个 sn
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 import time
 import traceback
 from pathlib import Path
@@ -39,9 +43,21 @@ _DEFAULT_VIEWPORT = web_viewport(DEFAULT_WEB_RESOLUTION)
 VIEWPORT_W = int(_DEFAULT_VIEWPORT["width"])
 VIEWPORT_H = int(_DEFAULT_VIEWPORT["height"])
 
+
+@dataclass(frozen=True)
+class _ProbeReceipt:
+    generation: tuple
+    path: Path | None = None
+    executable: tuple | None = None
+    retry_at: float = 0.0
+
+
 _probe_lock = threading.Lock()
-_probe_cache: tuple[float, str, dict] = (0.0, "", {})
-_PROBE_TTL_SEC = 30.0
+_probe_cache: _ProbeReceipt | None = None
+_probe_inflight = False
+_PROBE_FAILURE_TTL_SEC = 5.0
+_MAX_CACHED_BROWSERS_PER_OWNER = 2
+_MAX_CONTEXTS_PER_OWNER = 32
 
 
 def browsers_dir() -> Path:
@@ -228,45 +244,149 @@ def install_playwright_closed_quiet() -> None:
     logging.getLogger("asyncio").addFilter(_PlaywrightClosedFilter())
 
 
-def probe_playwright() -> tuple[str, dict]:
-    """不长期占浏览器：只确认 Python 包和 Chromium 可执行文件在。"""
-    global _probe_cache
-    install_playwright_closed_quiet()
+class _ProbeUnavailable(Exception):
+    pass
+
+
+def _stamp(path: Path, *, required=False, executable=False):
+    try:
+        info = path.stat()
+        if required and (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
+                         or not os.access(path, os.R_OK | (os.X_OK if executable and os.name != "nt" else 0))):
+            raise OSError("unusable runtime file")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        if required:
+            raise
+        return None
+
+
+def _playwright_env(name):
+    # These selectors can also be supplied by Playwright's npm environment.
+    for key in (name, f"npm_config_{name.lower()}", f"npm_package_config_{name.lower()}"):
+        if key in os.environ:
+            return os.environ[key]
+    return ""
+
+
+def _probe_generation() -> tuple:
+    """Fingerprint the installed launch inputs without loading or starting Playwright."""
     apply_browsers_path()
-    now = time.time()
-    with _probe_lock:
-        ts, state, meta = _probe_cache
-        if state and now - ts < _PROBE_TTL_SEC:
-            return state, dict(meta)
+    spec = importlib.util.find_spec("playwright")
+    if spec is None or not spec.origin:
+        raise _ProbeUnavailable("未安装 playwright：pip install playwright && playwright install chromium")
+    package = Path(spec.origin).parent
+    driver = package / "driver"
+    bundle = driver / "package"
+    override = os.environ.get("PLAYWRIGHT_NODEJS_PATH")
+    if override is None:
+        node = driver / ("node.exe" if sys.platform == "win32" else "node")
+    else:
+        resolved = shutil.which(override)
+        if resolved is None:
+            raise _ProbeUnavailable("Playwright Node 启动器缺失或不可执行")
+        node = Path(resolved)
+    browser_selection = _playwright_env("PLAYWRIGHT_BROWSERS_PATH")
+    relative_base = ""
+    if browser_selection and browser_selection != "0" and not Path(browser_selection).is_absolute():
+        relative_base = _playwright_env("INIT_CWD") or os.getcwd()
+    launcher = Path(sys.executable)
     try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        result = ("disconnected", {"reason": "未安装 playwright：pip install playwright && playwright install chromium"})
-        with _probe_lock:
-            _probe_cache = (now, result[0], result[1])
-        return result
-    pw = None
+        # Only the public executable_path property resolves a browser. These
+        # pinned-release artifacts are used solely to invalidate that result.
+        return (
+            package, launcher, _stamp(launcher, required=True, executable=True),
+            _stamp(launcher.parent / "runtime.lock"),
+            _stamp(Path(spec.origin)), node, _stamp(node, required=True, executable=True),
+            _stamp(bundle / "cli.js", required=True),
+            _stamp(bundle / "package.json", required=True),
+            _stamp(bundle / "browsers.json", required=True),
+            _stamp(bundle / "lib" / "server" / "registry" / "index.js"),
+            browser_selection, relative_base,
+            _playwright_env("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE"),
+            tuple(os.environ.get(key) for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "NODE_OPTIONS")),
+        )
+    except OSError:
+        raise _ProbeUnavailable("Playwright 本机启动文件缺失或不可读") from None
+
+
+def _browser_stamp(path: Path):
     try:
-        pw = sync_playwright().start()
-        exe = str(getattr(pw.chromium, "executable_path", "") or "")
-        if not exe or not os.path.isfile(exe):
-            result = (
-                "disconnected",
-                {"reason": "未安装 Chromium：在 Server 环境执行 playwright install chromium"},
-            )
-        else:
-            result = ("available", {"browser": "chromium", "path": exe, "headed": headed_from_env()})
-    except Exception as exc:
-        result = ("disconnected", {"reason": str(exc)[:240]})
+        return _stamp(path, required=True, executable=True)
+    except OSError:
+        return None
+
+
+def _resolve_chromium_path() -> Path:
+    from playwright.sync_api import sync_playwright
+
+    owner = sync_playwright().start()
+    try:
+        value = owner.chromium.executable_path
+        path = Path(value)
+        if not value or not path.is_absolute():
+            raise ValueError("invalid executable path")
+        return path
     finally:
-        if pw is not None:
-            try:
-                pw.stop()
-            except Exception:
-                pass
+        owner.stop()
+
+
+def _probe_result(receipt: _ProbeReceipt) -> tuple[str, dict]:
+    if receipt.executable is not None:
+        return PROBE_OK_STATE, {"browser": "chromium", "path": str(receipt.path), "headed": headed_from_env()}
+    if receipt.path is not None:
+        return "disconnected", {"reason": "Chromium 可执行文件缺失或不可执行"}
+    return "disconnected", {"reason": "Playwright 无法解析 Chromium 可执行文件"}
+
+
+def probe_playwright() -> tuple[str, dict]:
+    """Resolve once per launch generation and stat the executable on every probe."""
+    global _probe_cache, _probe_inflight
+    install_playwright_closed_quiet()
+    try:
+        generation = _probe_generation()
+    except _ProbeUnavailable as exc:
+        return "disconnected", {"reason": str(exc)}
+    except (OSError, ValueError, ImportError):
+        return "disconnected", {"reason": "Playwright 本机路径无法验证"}
+
     with _probe_lock:
-        _probe_cache = (now, result[0], dict(result[1]))
-    return result
+        old = _probe_cache
+        if old is not None and old.generation == generation:
+            if old.path is not None:
+                stamp = _browser_stamp(old.path)
+                if stamp == old.executable or old.executable is None:
+                    # The path remains authoritative even if browser install
+                    # completes after a miss. No driver is needed to re-stat it.
+                    _probe_cache = _ProbeReceipt(generation, old.path, stamp)
+                    return _probe_result(_probe_cache)
+            elif time.monotonic() < old.retry_at:
+                return _probe_result(old)
+        if _probe_inflight:
+            return "disconnected", {"reason": "Playwright 正在刷新本机路径"}
+        _probe_inflight = True
+
+    receipt = None
+    try:
+        try:
+            path = _resolve_chromium_path()
+            stamp = _browser_stamp(path)
+        except Exception:
+            path, stamp = None, None
+        try:
+            unchanged = generation == _probe_generation()
+        except (_ProbeUnavailable, OSError, ValueError, ImportError):
+            unchanged = False
+        if not unchanged:
+            return "disconnected", {"reason": "Playwright 安装路径已变更，等待重新验证"}
+        receipt = _ProbeReceipt(generation, path, stamp,
+                                retry_at=time.monotonic() + _PROBE_FAILURE_TTL_SEC if path is None else 0.0)
+        return _probe_result(receipt)
+    finally:
+        with _probe_lock:
+            if receipt is not None:
+                _probe_cache = receipt
+            _probe_inflight = False
 
 
 class PlaywrightHub:
@@ -375,6 +495,21 @@ class PlaywrightHub:
             return
         loop.set_exception_handler(handler)
 
+    def _browser_pinned(self, browser) -> bool:
+        owner = threading.get_ident()
+        with self._lock:
+            return any(row.get("owner_thread") == owner and (row.get("browser") is None or row["browser"] is browser)
+                       for row in [*self._sessions.values(), *self._retired_sessions])
+
+    @staticmethod
+    def _close_cached_browser(browser) -> bool:
+        try:
+            if browser.is_connected():
+                browser.close()
+            return not browser.is_connected()
+        except Exception as exc:
+            return is_playwright_closed_exception(exc)
+
     def _browser(
         self,
         sn: str,
@@ -386,44 +521,64 @@ class PlaywrightHub:
         viewport = web_viewport(resolution)
         key = _browser_key(sn, resolution)
         head = headed_from_env() if headed is None else bool(headed)
-        browsers: dict = getattr(self._local, "browsers", None) or {}
-        modes: dict = getattr(self._local, "browser_headed", None) or {}
+        browsers: dict = getattr(self._local, "browsers", {})
+        modes: dict = getattr(self._local, "browser_headed", {})
+        uncertain = getattr(self._local, "uncertain_browsers", set())
+        if getattr(self._local, "launch_uncertain", False) or key in uncertain:
+            raise RuntimeError("browser_cleanup_unconfirmed")
         browser = browsers.get(key)
         if browser is not None:
-            if modes.get(key) != head:
-                browser.close()
-                if browser.is_connected():
-                    raise RuntimeError("browser_close_unconfirmed")
-                browsers.pop(key, None)
-                browser = None
-            else:
+            if modes.get(key) == head:
                 try:
                     if browser.is_connected():
+                        browsers.pop(key)
+                        browsers[key] = browser
                         return browser
                 except Exception:
                     pass
+            if self._browser_pinned(browser) or not self._close_cached_browser(browser):
+                raise RuntimeError("browser_close_unconfirmed")
+            browsers.pop(key, None)
+            modes.pop(key, None)
+        if len(browsers) >= _MAX_CACHED_BROWSERS_PER_OWNER:
+            for old_key, old in list(browsers.items()):
+                if old_key in uncertain or self._browser_pinned(old) or not self._close_cached_browser(old):
+                    continue
+                browsers.pop(old_key, None)
+                modes.pop(old_key, None)
+                break
+            else:
+                raise RuntimeError("web_browser_cache_capacity")
         pw = self._playwright()
-        launch_args = [
-            "--disable-dev-shm-usage",
-            "--force-device-scale-factor=1",
-        ]
+        launch_args = ["--disable-dev-shm-usage", "--force-device-scale-factor=1"]
         if head:
-            launch_args.extend(
-                [
-                    f"--window-size={viewport['width']},{viewport['height']}",
-                    "--window-position=80,40",
-                ]
-            )
-        browser = pw.chromium.launch(
-            headless=not head,
-            args=launch_args,
-        )
+            launch_args.extend([f"--window-size={viewport['width']},{viewport['height']}", "--window-position=80,40"])
+        try:
+            browser = pw.chromium.launch(headless=not head, args=launch_args)
+        except BaseException:
+            self._local.launch_uncertain = True
+            raise
         browsers[key] = browser
         modes[key] = head
         self._local.browsers = browsers
         self._local.browser_headed = modes
         SLog.i(TAG, f"chromium launched sn={key} headed={head}")
         return browser
+
+    def _close_unpublished_context(self, browser, context, page, observability, *, key, sn, run_id) -> None:
+        try:
+            context.close()
+        except BaseException as exc:
+            if not (isinstance(exc, Exception) and is_playwright_closed_exception(exc)):
+                # Preserve the handle until its owner proves context or process
+                # teardown. This row pins the browser against size-cache eviction.
+                with self._lock:
+                    self._retired_sessions.append({
+                        "context": context, "page": page, "browser": browser, "observability": observability,
+                        "owner_thread": threading.get_ident(), "sn": sn, "run_id": run_id, "_session_key": key,
+                    })
+            if not isinstance(exc, Exception):
+                raise
 
     def open_case(
         self,
@@ -448,17 +603,35 @@ class PlaywrightHub:
         web_options = validate_context_options(web_options)
         # A fresh context replaces only this actor/context. Other actors in the
         # same run stay alive and retain their independent authentication.
-        self.close_case(sn, run_id=run_id, actor=actor_v, context_id=context_v, page_id=page_v)
+        if not self.close_case(sn, run_id=run_id, actor=actor_v, context_id=context_v, page_id=page_v):
+            raise RuntimeError("browser_context_close_unconfirmed")
+        browser_key = _browser_key(sn, resolution)
+        if getattr(self._local, "uncertain_browsers", None):
+            raise RuntimeError("browser_cleanup_unconfirmed")
+        owner = threading.get_ident()
+        with self._lock:
+            if any(row.get("owner_thread") == owner and row.get("_session_key") == key for row in self._retired_sessions):
+                raise RuntimeError("browser_context_close_unconfirmed")
+            count = sum(row.get("owner_thread") == owner for row in self._sessions.values())
+            count += sum(row.get("owner_thread") == owner for row in self._retired_sessions)
+            if count >= _MAX_CONTEXTS_PER_OWNER:
+                raise RuntimeError("web_context_cache_capacity")
         browser = self._browser(_session_key(sn), headed=headed, web_resolution=resolution)
         browser_context_options = context_kwargs(web_options)
-        context = browser.new_context(
-            viewport=viewport,
-            screen=viewport,
-            device_scale_factor=1,
-            ignore_https_errors=True,
-            **browser_context_options,
-            **({"storage_state": credential["storage_state"]} if credential else {}),
-        )
+        try:
+            context = browser.new_context(
+                viewport=viewport,
+                screen=viewport,
+                device_scale_factor=1,
+                ignore_https_errors=True,
+                **browser_context_options,
+                **({"storage_state": credential["storage_state"]} if credential else {}),
+            )
+        except BaseException:
+            # The backend may have created a context before its reply was lost.
+            self._local.uncertain_browsers = getattr(self._local, "uncertain_browsers", set()) | {browser_key}
+            raise
+        page = observability = None
         try:
             page = context.new_page()
             # Clock and listeners must exist before authentication injection or
@@ -490,12 +663,11 @@ class PlaywrightHub:
             elif url:
                 goto_url(page, url, params=goto_params)
         except BaseException as exc:
-            if 'observability' in locals():
-                observability.record_navigation_error(exc, base_url)
             try:
-                context.close()
-            except Exception:
-                pass
+                if observability is not None:
+                    observability.record_navigation_error(exc, base_url)
+            finally:
+                self._close_unpublished_context(browser, context, page, observability, key=key, sn=sn, run_id=run_id)
             if credential and isinstance(exc, Exception):
                 raise RuntimeError("web_auth_restore_failed") from None
             raise
@@ -504,6 +676,7 @@ class PlaywrightHub:
             {
                 "context": context,
                 "page": page,
+                "browser": browser,
                 "base_url": url,
                 "web_resolution": resolution,
                 "sn": str(sn or ""),
@@ -520,10 +693,7 @@ class PlaywrightHub:
             # The lane may expire while navigation/auth restoration is in flight.
             # This result is not owned by any session, so close it on the thread
             # that created it instead of returning a page that can never be found.
-            try:
-                context.close()
-            except Exception:
-                pass
+            self._close_unpublished_context(browser, context, page, observability, key=key, sn=sn, run_id=run_id)
             raise RuntimeError("web_lane_expired")
         SLog.i(TAG, f"case context ready sn={key} resolution={resolution} url={url or 'about:blank'}")
         return page
@@ -597,9 +767,13 @@ class PlaywrightHub:
             if not row or int(row.get("lane_token") or 0) != token:
                 SLog.w(TAG, f"丢弃无主 Tab 写入 sn={key}")
                 return False
+            if row.get("focus_proof") and row.get("owner_thread") != threading.get_ident():
+                return False
+            record = row.pop("focus_proof", None)
             row["page"] = page
             row["owner_thread"] = threading.get_ident()
-            return True
+        self._dispose_focus(record)
+        return True
 
     def _publish_session(self, key: str, row: dict[str, Any], *, run_id: str) -> bool:
         rid = str(run_id or "")
@@ -614,6 +788,55 @@ class PlaywrightHub:
                 return False
             self._sessions[key] = row
             return True
+
+    @staticmethod
+    def _focus_session(key):
+        sn, run_id, actor, context_id, page_id = key
+        return _session_key(sn, run_id, actor=actor, context_id=context_id, page_id=page_id)
+
+    @staticmethod
+    def _dispose_focus(record) -> None:
+        if record is None:
+            return
+        for _, _, document in record[2]:
+            try:
+                document.dispose()
+            except Exception:
+                # The context/page may already have closed.
+                pass
+
+    def remember_focus(self, key, page, documents) -> bool:
+        """Hold at most one focus proof per currently owned context."""
+        session = self._focus_session(key)
+        with self._lock:
+            row = self._sessions.get(session)
+            if (row is None or row.get("page") is not page
+                    or row.get("owner_thread") != threading.get_ident()):
+                return False
+            record = row.get("focus_proof")
+            row["focus_proof"] = (key, page, documents)
+        self._dispose_focus(record)
+        return True
+
+    def forget_focus(self, key) -> None:
+        session = self._focus_session(key)
+        with self._lock:
+            row = self._sessions.get(session)
+            if row is None or row.get("owner_thread") != threading.get_ident():
+                return
+            record = row.pop("focus_proof", None)
+        self._dispose_focus(record)
+
+    def focus_proof(self, key):
+        session = self._focus_session(key)
+        with self._lock:
+            row = self._sessions.get(session)
+            if row is None or row.get("owner_thread") != threading.get_ident():
+                return None
+            record = row.get("focus_proof")
+            if record is None or record[0] != key:
+                return None
+            return record[1], tuple(record[2])
 
     def current_page(
         self,
@@ -1066,27 +1289,34 @@ class PlaywrightHub:
         with self._lock:
             held = set(self._pressed_keys.pop(session, set()) or set())
             self._pressed_key_owners.pop(session, None)
-        failures = self._release_key_set(page, held)
-        closed = not failures
-        if obs is not None:
-            try:
-                obs.flush_summary()
-            except Exception as exc:
-                if not is_playwright_closed_exception(exc):
-                    closed = False
-        for obj in (page, ctx):
-            if obj is None:
-                continue
-            try:
-                obj.close()
-            except Exception as exc:
-                if not is_playwright_closed_exception(exc):
-                    closed = False
-        if not closed:
-            row["_session_key"] = session
-            row["_held_keys"] = failures
-            with self._lock:
-                self._retired_sessions.append(row)
+        failures = held
+        closed = False
+        try:
+            failures = self._release_key_set(page, held)
+            row_closed = not failures
+            if obs is not None:
+                try:
+                    obs.flush_summary()
+                except Exception as exc:
+                    if not is_playwright_closed_exception(exc):
+                        row_closed = False
+            for obj in (page, ctx):
+                if obj is None:
+                    continue
+                try:
+                    obj.close()
+                except Exception as exc:
+                    if not is_playwright_closed_exception(exc):
+                        row_closed = False
+            closed = row_closed
+        finally:
+            if not closed:
+                row["_session_key"] = session
+                row["_held_keys"] = failures
+                with self._lock:
+                    self._retired_sessions.append(row)
+            elif row.get("owner_thread") == threading.get_ident():
+                self._dispose_focus(row.pop("focus_proof", None))
         return closed
 
     def _close_keys(self, keys: list[str]) -> bool:
@@ -1136,6 +1366,8 @@ class PlaywrightHub:
                 row["_held_keys"] = failures
                 with self._lock:
                     self._retired_sessions.append(row)
+            elif row.get("owner_thread") == threading.get_ident():
+                self._dispose_focus(row.pop("focus_proof", None))
             closed = row_closed and closed
             if session:
                 with self._lock:
@@ -1170,6 +1402,7 @@ class PlaywrightHub:
         if self._session_keys_for_sn(sn):
             return
         sn_key = _session_key(sn)
+        uncertain = getattr(self._local, "uncertain_browsers", set())
         browsers: dict = getattr(self._local, "browsers", None) or {}
         modes: dict = getattr(self._local, "browser_headed", None) or {}
         self._local.browsers = browsers
@@ -1177,7 +1410,7 @@ class PlaywrightHub:
         keys = [k for k in browsers if k == sn_key or k.startswith(sn_key + "::")]
         for key in keys:
             browser = browsers.get(key)
-            if browser is None:
+            if browser is None or key in uncertain or self._browser_pinned(browser):
                 continue
             try:
                 browser.close()
@@ -1248,6 +1481,8 @@ class PlaywrightHub:
                     closed = False
             SLog.i(TAG, f"playwright stopped thread={threading.get_ident()}")
         if had_resources and not remaining and playwright_closed:
+            self._local.uncertain_browsers = set()
+            self._local.launch_uncertain = False
             # page/context/flush errors are progressive diagnostics. Once the
             # owning browser and Playwright instance are confirmed gone, their
             # retained rows no longer describe a live resource.

@@ -19,6 +19,20 @@ jobs:
         run: python -B scripts/check_environment_boundaries.py
       - run: python -B scripts/check_worker_start.py
       - run: python -B scripts/check_capacity_admission.py
+      - run: python -B scripts/check_connection_contracts.py
+      - run: python -B scripts/check_runtime_resilience.py
+      - run: python -B scripts/check_rolling_service.py
+      - run: python -B scripts/check_ios_request_isolation.py
+      - run: python -B scripts/check_android_ime_admission.py
+      - run: python -B scripts/check_android_u2_broker.py
+      - run: python -B scripts/check_adb_probe_cache.py
+      - run: python -B scripts/check_web_memory_admission.py
+      - run: python -B scripts/check_desktop_timeout_recovery.py
+      - run: python -B scripts/check_model_call_retry.py
+      - run: python -B scripts/check_mail_broker.py
+      - run: python -B scripts/check_record_pending_index.py
+      - run: python -B scripts/check_script_workspace_gc.py
+      - run: python -B scripts/check_script_repo_pins.py
       - run: python -B scripts/check_account_blocker.py
       - run: python -B scripts/check_account_claim_receipts.py
       - run: python -B scripts/check_dynamic_account_stop_proof.py

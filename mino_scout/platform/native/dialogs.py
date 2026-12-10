@@ -181,8 +181,4 @@ def handle(runtime: Any, sdk: Any, driver: Any, hint: dict[str, Any], run_id: st
         if writing:
             details["execution_control"] = {"stop_run": True, "resource_isolated": True,
                 "stop_confirmed": False, "reason_code": reason}
-            runtime._disabled = True
-            runtime._observations.clear()
-            runtime._targets.clear()
-            runtime._clear_focus()
         raise DesktopUnavailable("原生弹窗操作未完成", data=details) from exc

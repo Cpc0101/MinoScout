@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Disposable debug worker and mocked OTP regression; no device or mailbox access."""
+"""Disposable debug and mocked OTP/Chromium probe checks; no external access."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import sys
@@ -79,20 +80,19 @@ def main():
     def failure(event, started, summary, command, **kwargs):
         return SimpleNamespace(status='fail', summary=summary, raw_response={})
     with patch.object(service, '_fail', side_effect=failure), patch.object(service, '_event', return_value=None), \
-         patch.object(service, 'plain_value', side_effect=AssertionError('Invalid arguments must not read mailbox config')):
+         patch.object(service, 'request_direct', side_effect=AssertionError('Invalid arguments must not start mailbox broker')):
         rejected = service._gmail(core, req, None, 'fixture')
         assert rejected.raw_response['operation_executed'] is False
         unsupported = service.handle_plugin_cap(core, req, 'plugin.gmail.search')
         assert unsupported.raw_response['reason_code'] == 'unsupported_capability'
         assert [c['id'] for c in unsupported.raw_response['capabilities']] == ['plugin.gmail.fetch_otp']
     req.params = params
-    with patch.object(service, 'plain_value', return_value='fixture'), patch.object(service, 'secret_value', return_value='fixture-secret'), \
-         patch.object(service, 'fetch_otp_via_imap', return_value='123456') as fetch, \
+    with patch.object(service, 'request_direct', return_value='123456') as fetch, \
          patch.object(service, 'make_event_result', side_effect=lambda event, **kwargs: SimpleNamespace(**kwargs)):
         result = service._gmail(core, req, None, 'fixture')
         assert result.raw_response['source'] == 'gmail' and 'mail_body' not in result.raw_response
-        assert fetch.call_args.kwargs['subject_contains'] == 'OTP'
-        assert fetch.call_args.kwargs['from_allowlist'] == ['sender@example.invalid']
+        assert fetch.call_args.args[1]['subject_contains'] == 'OTP'
+        assert fetch.call_args.args[1]['from_allowlist'] == ['sender@example.invalid']
     with patch.object(state, '_item', return_value={}), patch.object(state, 'account_name', return_value='fixture-account'), \
          patch.object(state, 'has_secret', return_value=False), \
          patch.object(state, 'installed', return_value=True), patch.object(state, 'configured', return_value=True):
@@ -101,5 +101,151 @@ def main():
     print('PASS: real disposable debug probe; source-less/no-assertion not formal completion; static assertion rejection; OTP filters forwarded; unsupported capability discoverable; invalid/unknown parameters rejected before config/IO; no mail-content claim')
 
 
+def playwright_probe_smoke():
+    from playwright import sync_api
+    from mino_scout.platform.web import playwright_hub as hub
+
+    with tempfile.TemporaryDirectory(prefix="mino-playwright-probe-") as folder:
+        base = Path(folder)
+        package = base / "playwright" / "__init__.py"
+        bundle = package.parent / "driver" / "package"
+        bundle.mkdir(parents=True)
+        launcher = base / ("scout.exe" if os.name == "nt" else "scout")
+        node = bundle.parent / ("node.exe" if sys.platform == "win32" else "node")
+        install = base / "ms-playwright"
+
+        def write(path, contents=b"fixture", *, executable=False):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+            path.chmod(0o700 if executable else 0o600)
+            return path
+
+        write(package)
+        write(launcher, executable=True)
+        write(node, executable=True)
+        write(bundle / "cli.js")
+        write(bundle / "package.json", b'{"version":"1.49.1"}')
+        revision_file = write(bundle / "browsers.json", b'{"browsers":[]}')
+        chrome = [write(install / "a" / "chrome", executable=True)]
+        counts = {"start": 0, "stop": 0}
+        break_start = [False]
+        clock = [100.0]
+        entered, release = threading.Event(), threading.Event()
+        pause = [False]
+
+        def stop():
+            counts["stop"] += 1
+
+        def start():
+            counts["start"] += 1
+            if pause[0]:
+                entered.set()
+                assert release.wait(5), "fixture did not release Playwright startup"
+            if break_start[0]:
+                raise OSError("fixture: no driver")
+            return SimpleNamespace(chromium=SimpleNamespace(executable_path=str(chrome[0])), stop=stop)
+
+        healthy = "available"
+        unavailable = "disconnected"
+        actual_access = os.access
+        actual_find = hub.importlib.util.find_spec
+
+        def probe_access(path, *args, **kwargs):
+            if Path(path) in denied:
+                return False
+            return actual_access(path, *args, **kwargs)
+
+        denied = set()
+        env = {"PLAYWRIGHT_BROWSERS_PATH": str(install), "PATH": os.defpath, "MINIORANGE_PLAYWRIGHT_HEADED": "0"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(hub, "_probe_cache", None), patch.object(hub, "_probe_inflight", False), \
+             patch.object(hub, "sys", SimpleNamespace(executable=str(launcher), platform=sys.platform, frozen=True)), \
+             patch.object(hub, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+             patch.object(hub.os, "access", side_effect=probe_access), \
+             patch.object(hub.importlib.util, "find_spec", side_effect=lambda name: (
+                 SimpleNamespace(origin=str(package)) if name == "playwright" else actual_find(name))), \
+             patch.object(sync_api, "sync_playwright", side_effect=lambda: SimpleNamespace(start=start)):
+
+            state, meta = hub.probe_playwright()
+            assert state == healthy and meta == {"path": str(chrome[0]), "browser": "chromium", "headed": False}
+            meta["path"] = "caller mutation"
+            for _ in range(80):
+                clock[0] += 60
+                assert hub.probe_playwright()[1]["path"] == str(chrome[0])
+            assert counts == {"start": 1, "stop": 1}
+
+            denied.add(chrome[0])
+            for _ in range(10):
+                assert hub.probe_playwright()[0] == unavailable
+            assert counts == {"start": 2, "stop": 2}
+            denied.clear()
+            assert hub.probe_playwright()[0] == healthy and counts["start"] == 2
+
+            old = chrome[0]
+            old.unlink()
+            chrome[0] = write(install / "b" / "chrome", executable=True)
+            assert hub.probe_playwright()[1]["path"] == str(chrome[0])
+            assert counts == {"start": 3, "stop": 3}
+            chrome[0].unlink()
+            for _ in range(10):
+                assert hub.probe_playwright()[0] == unavailable
+            assert counts == {"start": 4, "stop": 4}
+            write(chrome[0], executable=True)
+            assert hub.probe_playwright()[0] == healthy and counts["start"] == 4
+
+            # A package/layer revision or explicit browser root is a new driver generation.
+            newer = write(bundle / "new-package.json", b'{"version":"fixture-next"}')
+            newer.replace(bundle / "package.json")
+            chrome[0] = write(install / "next" / "chrome", executable=True)
+            assert hub.probe_playwright()[1]["path"] == str(chrome[0])
+            assert counts == {"start": 5, "stop": 5}
+            env_browser = base / "other-root"
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(env_browser)
+            chrome[0] = write(env_browser / "chrome", executable=True)
+            assert hub.probe_playwright()[1]["path"] == str(chrome[0])
+            assert counts == {"start": 6, "stop": 6}
+            os.environ["MINIORANGE_PLAYWRIGHT_HEADED"] = "1"
+            assert hub.probe_playwright()[1]["headed"] is True and counts["start"] == 6
+
+            denied.add(node)
+            assert hub.probe_playwright()[0] == unavailable and counts["start"] == 6
+            denied.clear()
+            assert hub.probe_playwright()[0] == healthy and counts["start"] == 6
+            write(node, b"new bundle launcher", executable=True)
+            assert hub.probe_playwright()[0] == healthy and counts["start"] == 7
+
+            # Driver failures aren't sticky; repeated heartbeats during the small
+            # retry window must not start more drivers.
+            break_start[0] = True
+            write(revision_file, b'{"fixture":"second revision"}')
+            for _ in range(12):
+                assert hub.probe_playwright()[0] == unavailable
+            assert counts == {"start": 8, "stop": 7}
+            break_start[0] = False
+            clock[0] += 10
+            assert hub.probe_playwright()[0] == healthy
+            assert counts == {"start": 9, "stop": 8}
+
+            # No other caller launches while a resolution is in flight; a driver
+            # started before a layer switch cannot publish into the new generation.
+            write(launcher, b"launcher in-flight generation", executable=True)
+            pause[0] = True
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(hub.probe_playwright)
+                try:
+                    assert entered.wait(5)
+                    assert pool.submit(hub.probe_playwright).result(2)[0] == unavailable
+                    assert counts["start"] == 10
+                    write(launcher, b"launcher complete generation", executable=True)
+                finally:
+                    pause[0] = False
+                    release.set()
+                assert pending.result(5)[0] == unavailable
+            assert hub.probe_playwright()[0] == healthy
+            assert counts == {"start": 11, "stop": 10}
+    print("PASS: Chromium static heartbeats, revoked permissions, removed/reinstalled path, package/update generations, single-flight and transient failure")
+
+
 if __name__ == '__main__':
+    playwright_probe_smoke()
     main()

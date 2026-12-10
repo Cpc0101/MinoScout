@@ -17,6 +17,8 @@ from pathlib import Path
 
 from mino_scout.server_comm import protocol as P
 from mino_scout.executors.base import make_event_result, now_iso
+from mino_scout.platform.android.device_activity import activity as android_device_activity
+from mino_scout.platform.android.script import device_serial as android_device_serial
 from mino_scout.runtime.platform_contract import PlatformContractError, target_platform
 from mino_scout.schemas import EventStatus, PlanEvent
 
@@ -28,8 +30,16 @@ def accept(core, req: P.Execute, stop: threading.Event | None = None):
     stop = stop or threading.Event()
     key: tuple[str, str] | None = None
     root: Path | None = None
+    device_claim = None
+    device_unknown = False
     try:
         payload = _payload(req)
+        if payload.platform == "android":
+            target = android_device_serial(payload.sn, req.device_hint or {}).strip()
+            device_claim = android_device_activity.claim(target)
+            if device_claim is None:
+                return _result(req, EventStatus.BLOCKED, "Android 设备正在使用或已隔离", started="no",
+                               phase="admission", state="blocked", case_id=payload.case_id, reason="resource_busy")
         key = (payload.run_id, payload.case_id)
         if not _claim(key):
             key = None
@@ -44,23 +54,27 @@ def accept(core, req: P.Execute, stop: threading.Event | None = None):
         payload.script_path = script_repo.locate_script(root, payload.case_id, payload.script_path)
         timeout = float(req.timeout_sec or 0) or 30.0
         from mino_scout.runtime import script_exec
+        device_unknown = device_claim is not None
         outcome = script_exec.run(core, _with_hint(payload, req), root, deadline=time.monotonic() + timeout, stop=stop)
         status = EventStatus(outcome["status"]) if outcome["status"] in {status.value for status in EventStatus} else EventStatus.FAIL
         started = str(outcome.get("execution_started") or "unknown")
+        device_unknown = bool(device_claim and (started == "unknown" or outcome.get("resource_isolated")))
         return _result(req, status, str(outcome.get("summary") or ""), error=str(outcome.get("error") or ""),
                        started=started, phase="completed" if started == "yes" else "script", state=outcome["status"],
                        case_id=payload.case_id, reason=str(outcome.get("reason_code") or ""), data_summary=outcome)
     except ValueError as exc:
-        return _result(req, EventStatus.DECLINED, str(exc)[:300], started="no", phase="admission", state="declined",
+        return _result(req, EventStatus.DECLINED, str(exc)[:300], started="unknown" if device_unknown else "no", phase="script" if device_unknown else "admission", state="declined",
                        reason=str(getattr(exc, "code", "") or str(exc)[:300]))
     except Exception as exc:
         return _result(req, EventStatus.FAIL, f"脚本运行失败：{type(exc).__name__}", error=f"{type(exc).__name__}: {exc}"[:400],
-                       started="no", phase="admission", state="fail")
+                       started="unknown" if device_unknown else "no", phase="script" if device_unknown else "admission", state="fail")
     finally:
         if key is not None:
             _release(key)
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
+        if device_claim is not None:
+            device_claim.settle(isolated=device_unknown)
 
 
 def timeout_result(req: P.Execute):

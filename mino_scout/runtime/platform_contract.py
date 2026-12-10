@@ -223,19 +223,15 @@ def runtime_capabilities_contract(rows, *, system):
         if cap == "api.testing":
             if (row.get("platform") != "api" or executor != "api"
                     or type(row.get("contract_version")) is not int or row["contract_version"] != 1
-                    or row.get("features") != ["http", "frozen_response", "assertions", "no_ui", "owner_profiles"]):
+                    or not P.supports_features(row.get("features"), P.API_TESTING_FEATURES_V1_REQUIRED)):
                 raise PlatformContractError("api_testing_contract_invalid")
             continue
         if cap == "web.capabilities":
-            features = row.get("features")
             if (
-                type(row.get("contract_version")) is not int
+                row.get("platform") != "web" or executor != "playwright"
+                or type(row.get("contract_version")) is not int
                 or row["contract_version"] != 1
-                or not isinstance(features, list)
-                or len(features) > 20
-                or any(not isinstance(item, str) or not item for item in features)
-                or len(features) != len(set(features))
-                or set(features) != set(P.WEB_CAPABILITIES)
+                or not P.supports_features(row.get("features"), P.WEB_CAPABILITIES_V1_REQUIRED)
             ):
                 raise PlatformContractError("web_capabilities_contract_invalid")
             continue
@@ -253,7 +249,7 @@ def runtime_capabilities_contract(rows, *, system):
                    "playwright": {"current_focus": {"replace", "append"}, "coordinate": {"replace"}, "node": {"replace"}}}.get(executor, {})
         modes_seen = set()
         for combo in combos:
-            if not isinstance(combo, dict) or set(combo) != {"target_mode", "write_modes"}:
+            if not isinstance(combo, dict) or not {"target_mode", "write_modes"} <= combo.keys():
                 raise PlatformContractError("input_combination_invalid")
             mode, writes = combo["target_mode"], combo["write_modes"]
             if not isinstance(mode, str) or mode not in allowed or mode in modes_seen:

@@ -7,10 +7,11 @@ from typing import Any
 from mino_scout.server_comm import protocol as P
 from mino_scout.executors.base import make_event_result, now_iso
 from mino_scout.tools.keep_alive.log import SLog
-from mino_scout.plugins.mail_otp import MailOtpError, fetch_otp_via_imap
+from mino_scout.plugins.mail_otp import MailOtpError
+from mino_scout.plugins.mail_broker import request_direct
 from mino_scout.plugins.install import PluginInstallError, install, remove
 from mino_scout.plugins.secret_store import SecretStoreError
-from mino_scout.plugins.state import apply_config, configured, plain_value, secret_value, status_list
+from mino_scout.plugins.state import apply_config, configured, status_list
 from mino_scout.schemas import EventResult, EventStatus
 
 TAG = "PluginService"
@@ -161,42 +162,13 @@ def _gmail(core: Any, req: P.Execute, event: Any, started: str) -> EventResult:
                 or not getattr(core, '_plugins_ready', False))
     if stopped():
         return _fail(event, started, 'otp_wait_stopped', 'plugin.gmail.fetch_otp', t0=t0)
-    inbox = plain_value("mail", "gmail", "inbox_address")
-    imap_host = plain_value("mail", "gmail", "imap_server")
-    password = secret_value(core.node_id, "mail", "gmail", "app_password")
-    if not inbox or not password:
-        return _fail(event, started, _MAIL_HINT, "plugin.gmail.fetch_otp")
-    since = params.get("since_ts")
+    deadline_ts = params.get("deadline_ts")
+    diagnostics = {}
     try:
-        since_ts = float(since) if since else None
-    except (TypeError, ValueError):
-        since_ts = None
-    allow = params.get("from_allowlist")
-    if not isinstance(allow, list):
-        allow = []
-    deadline = params.get("deadline_ts")
-    try:
-        deadline_ts = float(deadline) if deadline else None
-    except (TypeError, ValueError):
-        deadline_ts = None
-    try:
-        diagnostics = {}
-        code = fetch_otp_via_imap(
-            inbox_address=inbox,
-            imap_host=imap_host,
-            app_password=password,
-            to_address=str(params.get("to_address") or ""),
-            since_ts=since_ts,
-            from_allowlist=[str(x) for x in allow],
-            subject_contains=str(params.get("subject_contains") or ""),
-            poll_interval_ms=int(params.get("poll_interval_ms") or 200),
-            max_wait_ms=int(params.get("max_wait_ms") or 90_000),
-            deadline_ts=min(deadline_ts or float("inf"), time.time() + max(0.0, end - time.monotonic())),
-            should_stop=stopped, diagnostics=diagnostics,
-        )
+        code = request_direct(core, params, end=end, stopped=stopped, diagnostics=diagnostics)
     except MailOtpError as exc:
         text = str(exc)
-        if "未配置" in text:
+        if text == "otp_environment_unavailable":
             text = _MAIL_HINT
         result = _fail(event, started, text, "plugin.gmail.fetch_otp", t0=t0)
         result.raw_response['otp_diagnostics'] = {k: v for k, v in diagnostics.items()

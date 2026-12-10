@@ -6,21 +6,24 @@ git 自己的凭据（SSH agent / credential helper）。取不到时返回错�
 from __future__ import annotations
 
 import hashlib
-import io
+import errno
 import os
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
-import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 _GIT_TIMEOUT = 180
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,120}$")
+_FULL_COMMIT = re.compile(r"[0-9a-fA-F]{40}")
 _ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
+_LOCAL_ENV = {**_ENV, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
+_GIT_OBJECT_ERROR = re.compile(rb"^(error|fatal):", re.MULTILINE)
+_STREAM_LARGE = ["-c", "core.bigFileThreshold=1m"]
 
 
 class RepoError(ValueError):
@@ -40,18 +43,19 @@ def checkout(repo_url: str, branch: str = "", revision: str = "", *, destination
         if value and not _SAFE_REF.match(value):
             raise RepoError("repo_unavailable", f"{name}名不合法")
     cache = _cache_dir(url)
-    with _lock(str(cache)):
-        _sync(url, cache)
-        sha = _resolve(cache, branch, revision)
-        data = _archive(cache, sha)
-    root = Path(destination) if destination is not None else Path(tempfile.mkdtemp(prefix="mino-script-"))
-    if destination is not None:
-        root.mkdir(parents=True, exist_ok=False, mode=0o700)
-    try:
-        _extract(data, root)
-    except Exception:
-        shutil.rmtree(root, ignore_errors=True)
-        raise
+    with tempfile.TemporaryFile(mode="w+b") as archive:
+        with _lock(cache):
+            sha = _resolve_fresh(url, cache, branch, revision)
+            _archive(cache, sha, archive)
+        archive.seek(0)
+        root = Path(destination) if destination is not None else Path(tempfile.mkdtemp(prefix="mino-script-"))
+        if destination is not None:
+            root.mkdir(parents=True, exist_ok=False, mode=0o700)
+        try:
+            _extract(archive, root)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
     return root, sha
 
 
@@ -60,9 +64,8 @@ def resolve_revision(repo_url, branch='', revision=''):
     if not url or url.startswith('-') or any(value and not _SAFE_REF.match(value) for value in (branch, revision)):
         raise RepoError('repo_unavailable', '仓库或提交无效')
     cache = _cache_dir(url)
-    with _lock(str(cache)):
-        _sync(url, cache)
-        return _resolve(cache, branch, revision)
+    with _lock(cache):
+        return _resolve_fresh(url, cache, branch, revision)
 
 
 def locate_script(root: Path, case_id: str, script_path: str = "") -> str:
@@ -116,15 +119,40 @@ def _cache_dir(url: str) -> Path:
     return config_dir() / "script-repos" / (hashlib.sha1(url.encode("utf-8")).hexdigest()[:16] + ".git")
 
 
-def _lock(key: str) -> threading.Lock:
-    with _LOCKS_GUARD:
-        return _LOCKS.setdefault(key, threading.Lock())
-
-
-def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+@contextmanager
+def _lock(cache: Path):
+    # The lock must be a stable sibling: clone publishes the Git directory by
+    # rename, and a spawn worker must never lock an inode another worker replaces.
     try:
-        return subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, env=_ENV,
-                              capture_output=True, timeout=_GIT_TIMEOUT)
+        cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(cache.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        raise RepoError("repo_unavailable", "无法打开脚本仓缓存锁") from exc
+    try:
+        deadline = time.monotonic() + _GIT_TIMEOUT
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK} or time.monotonic() >= deadline:
+                    raise RepoError("repo_unavailable", "无法取得脚本仓缓存锁") from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _git(args: list[str], cwd: Path | None = None, *, stdout=subprocess.PIPE, local=False) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, env=_LOCAL_ENV if local else _ENV,
+                              stdout=stdout, stderr=subprocess.PIPE, timeout=_GIT_TIMEOUT)
     except FileNotFoundError as exc:
         raise RepoError("repo_unavailable", "本机没有安装 git") from exc
     except subprocess.TimeoutExpired as exc:
@@ -143,11 +171,85 @@ def _sync(url: str, cache: Path) -> None:
             raise RepoError("repo_unavailable", f"拉取仓库失败（检查本机 git 凭据）：{_tail(proc)}")
         return
     shutil.rmtree(cache, ignore_errors=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    proc = _git(["clone", "--bare", "--", url, str(cache)])
-    if proc.returncode != 0:
-        shutil.rmtree(cache, ignore_errors=True)
-        raise RepoError("repo_unavailable", f"克隆仓库失败（检查地址和本机 git 凭据）：{_tail(proc)}")
+    with tempfile.TemporaryDirectory(prefix=f".{cache.stem}-", dir=cache.parent) as temp:
+        staged = Path(temp) / "repository.git"
+        proc = _git(["clone", "--bare", "--", url, str(staged)])
+        if proc.returncode != 0:
+            raise RepoError("repo_unavailable", f"克隆仓库失败（检查地址和本机 git 凭据）：{_tail(proc)}")
+        staged.replace(cache)
+
+
+def _resolve_fresh(url: str, cache: Path, branch: str, revision: str) -> str:
+    if not _FULL_COMMIT.fullmatch(revision):
+        _sync(url, cache)
+        return _resolve(cache, branch, revision)
+    sha = revision.lower()
+    if not (cache / "HEAD").is_file():
+        return _stage_pin(url, cache, sha)
+    state = _pin_state(cache, sha)
+    if state == "ready":
+        return sha
+    _fetch_pin(cache, sha, repair=state == "bad")
+    state_after = _pin_state(cache, sha)
+    if state_after == "ready":
+        return sha
+    if "bad" in {state, state_after}:
+        # A corrupt loose object can shadow valid data in an incoming pack.
+        return _stage_pin(url, cache, sha)
+    # Not all servers allow requesting an object by SHA. Refresh advertised
+    # refs without replacing a healthy clone merely missing the requested pin.
+    _sync(url, cache)
+    state_after = _pin_state(cache, sha)
+    if state_after == "ready":
+        return sha
+    if state_after == "bad":
+        return _stage_pin(url, cache, sha)
+    raise _missing_pin(sha)
+
+
+def _missing_pin(sha: str) -> RepoError:
+    return RepoError("revision_missing", f"仓库里取不到完整提交 {sha}，确认已 push")
+
+
+def _pin_state(cache: Path, sha: str) -> str:
+    proc = _git(["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], cwd=cache, local=True)
+    if proc.returncode or proc.stdout.strip() != sha.encode("ascii"):
+        return "bad" if _GIT_OBJECT_ERROR.search(proc.stderr) else "missing"
+    # -1 selects this commit and its complete tree without verifying unrelated
+    # history. Git can report an object hash mismatch on stderr with rc=0.
+    verify = _git([*_STREAM_LARGE, "rev-list", "--verify-objects", "--max-count=1", "--no-object-names", sha],
+                  cwd=cache, stdout=subprocess.DEVNULL, local=True)
+    return "bad" if verify.returncode or _GIT_OBJECT_ERROR.search(verify.stderr) else "ready"
+
+
+def _fetch_pin(cache: Path, sha: str, *, repair=False) -> None:
+    opts = ["--refetch"] if repair else []
+    _git(["fetch", "--force", "--no-tags", *opts, "origin", sha], cwd=cache)
+
+
+def _stage_pin(url: str, cache: Path, sha: str) -> str:
+    with tempfile.TemporaryDirectory(prefix=f".{cache.stem}-", dir=cache.parent) as temp:
+        staged = Path(temp) / "repository.git"
+        proc = _git(["clone", "--bare", "--no-local", "--", url, str(staged)])
+        if proc.returncode != 0:
+            raise RepoError("repo_unavailable", f"克隆仓库失败（检查地址和本机 git 凭据）：{_tail(proc)}")
+        state = _pin_state(staged, sha)
+        if state != "ready":
+            _fetch_pin(staged, sha, repair=state == "bad")
+            if _pin_state(staged, sha) != "ready":
+                raise _missing_pin(sha)
+        previous = None
+        if cache.exists():
+            # Both renames are protected by the caller's stable sibling lock.
+            previous = cache.with_name(Path(temp).name + ".previous.git")
+            cache.replace(previous)
+        try:
+            staged.replace(cache)
+        except BaseException:
+            if previous is not None:
+                previous.replace(cache)
+            raise
+    return sha
 
 
 def _resolve(cache: Path, branch: str, revision: str) -> str:
@@ -161,17 +263,19 @@ def _resolve(cache: Path, branch: str, revision: str) -> str:
     return sha
 
 
-def _archive(cache: Path, sha: str) -> bytes:
-    proc = _git(["archive", "--format=tar", sha], cwd=cache)
+def _archive(cache: Path, sha: str, archive) -> None:
+    proc = _git([*_STREAM_LARGE, "archive", "--format=tar", sha], cwd=cache, stdout=archive, local=True)
     if proc.returncode != 0:
         raise RepoError("repo_unavailable", f"导出提交失败：{_tail(proc)}")
-    return proc.stdout
 
 
-def _extract(data: bytes, root: Path) -> None:
-    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-        for member in tar:
-            parts = Path(member.name).parts
-            if member.name.startswith("/") or ".." in parts or not (member.isreg() or member.isdir()):
+def _extract(archive, root: Path) -> None:
+    with tarfile.open(fileobj=archive, mode="r|") as tar:
+        while (member := tar.next()) is not None:
+            # Python 3.12 keeps member headers even in pipe mode. Links are
+            # never extracted, so no later entry needs this lookup cache.
+            tar.members.clear()
+            path = Path(member.name)
+            if path.is_absolute() or member.name.startswith("/") or ".." in path.parts or not (member.isreg() or member.isdir()):
                 continue
             tar.extract(member, root, filter="data")

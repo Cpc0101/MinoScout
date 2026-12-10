@@ -34,7 +34,7 @@ adb devices -l        # 应看到设备且状态为 device，不是 unauthorized
 | 真机 | 设备已信任本机；WDA 已用有效签名安装并在手机上运行 |
 | USB | `iproxy`（libimobiledevice）可用；Scout 按设备分配本机端口转发到手机 `8100` |
 | 局域网 | CoreDevice `localNetwork` + 隧道 IPv6；Scout 直连 `http://[tunnelIP]:8100`，**不依赖 usbmux** |
-| 地址覆盖 | 环境变量 `MINO_WDA_URL_<hardware_udid>`，或 `config.json` 的 `wda_urls` 映射；全局 `MINO_WDA_URL` / `MINO_WDA_PORT` 仍可用 |
+| 地址覆盖 | 环境变量 `MINO_WDA_URL_<hardware_udid>`，或 `config.json` 的 `wda_urls` 映射；不再使用全局 `MINO_WDA_URL`。如之前用手工端口转发，把地址登记在对应设备项下；`MINO_WDA_PORT` 只设置目标设备上的 WDA 端口 |
 | 模拟器 | `simctl` 可用；UDID 形态与真机不同，由 `ios_ids` 区分 |
 | Appium | 当前不走。WDA 直连是唯一实现；新增后端必须新加 executor，不在 `WdaExecutor` 里分叉（见 [ENGINES.md](ENGINES.md) §3） |
 | WDA 挂了 | Scout 发 `EXECUTE {capability_id: node.engine_crashed}`，下次 `get()` 重建 |
@@ -134,7 +134,9 @@ MinoNexus 的共享运行配置 `Scout Development` 经 `MinoScout/scripts/run_d
 
 开发接入命令也使用 Scout/.venv，不再使用 Nexus 的 sys.executable。开发 Nexus 需重启加载更新；正常登录开发 Workbench 后，通过添加节点取得该命令，不复制正式 token。
 
-开发 Scout 不做安卓设备分配白名单：`adb devices` 里处于 `device` 状态的手机都会上报，ADB 执行、IDE APK 安装、启动与心跳输入法维护也不再按序列号过滤。开发与正式的隔离只在进程、配置目录、凭据和 Nexus 地址层面；同一台手机同一时间只应由一个环境使用，这属于使用时的资源安排，不由 Scout 静默拦截（旧版 `development_android_serials` / `development-devices` 已移除，配置里残留该键不生效）。
+开发 Scout 不做安卓设备分配白名单：`adb devices` 里处于 `device` 状态的手机都会上报，ADB 执行和 IDE APK 安装不按序列号过滤。开发与正式的隔离只在进程、配置目录、凭据和 Nexus 地址层面；同一台手机同一时间只应由一个环境使用（旧版 `development_android_serials` / `development-devices` 已移除）。
+
+启动、ADB 重连及心跳只读取输入法状态，不后台安装 APK 或切换默认输入法。Nexus 租约可能先于任务到达 Scout，本地没有活动不能证明设备空闲。显式输入法操作不变；仅拥有本地设备调度的调用方可启用空闲修复，修复与直接动作、脚本准入和子进程使用同一物理 ADB 序列号互斥。
 
 PyCharm 启动器已完成真实接入：开发 Scout 独立解释器运行，测试 Nexus 注册和心跳成功，插件就绪。执行器直连设备诊断与 Nexus session 业务验收分别记录，不将截图成功当作用例或 APK 安装验收。
 

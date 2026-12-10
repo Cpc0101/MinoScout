@@ -13,10 +13,12 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
+import threading
 import time
 from typing import Any, Optional
 
 from mino_scout.tools.keep_alive.log import SLog
+from mino_scout.platform.android.u2_broker import UiAutomationFault
 
 from mino_scout.schemas import EventResult, EventStatus, PlanEvent
 from mino_scout.executors.base import (
@@ -27,6 +29,25 @@ from mino_scout.executors.base import (
 )
 
 TAG = "AdbExecutor"
+
+_VERSION_PROBE_LOCK = threading.Lock()
+_VERSION_PROBE_CACHE: tuple[float, tuple[bool, str]] | None = None
+_VERSION_OK_TTL_SEC = 30.0
+_VERSION_ERROR_TTL_SEC = 3.0
+_VERSION_TIMEOUT_SEC = 3.0
+
+
+def _probe_adb_version() -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(["adb", "version"], capture_output=True, text=True, timeout=_VERSION_TIMEOUT_SEC)
+    except FileNotFoundError:
+        return False, "adb 不在 PATH"
+    except Exception as exc:
+        return False, f"adb version 失败: {exc}"
+    if proc.returncode != 0:
+        return False, f"adb version rc={proc.returncode}"
+    return True, ""
+
 
 _INSTALL_FLAG_WORDS = {"1", "true", "yes", "on"}
 # `adb install` 明确按第一段输出判定成败；`Success` / `Performing Streamed Install` 混合出现。
@@ -116,9 +137,6 @@ def _split_apks(source, params: dict):
     except (OSError, zipfile.BadZipFile):
         return [], work
 
-# `adb shell input tap` 在 Android 14+ / 部分 OEM 上常返回 0 但事件到不了 App。
-# 用短 swipe（按下停留）代替零时长 tap，u2 不可用时的主路径。
-_TAP_HOLD_MS = 80
 _TAP_SETTLE_SEC = 0.15
 _WM_SIZE_RE = re.compile(r"(\d+)\s*x\s*(\d+)", re.I)
 _WM_CACHE: dict[str, tuple[float, int, int]] = {}
@@ -258,6 +276,13 @@ def _same_input_field(node, recorded) -> bool:
 
 
 
+def _write_is_live(ctx):
+    from mino_scout.platform.android.hierarchy import worker_write_allowed
+
+    stopped = ctx.shared.get("write_stopped")
+    return worker_write_allowed() and not (callable(stopped) and stopped())
+
+
 def _select_focused_input(nodes, *, point=None, expect=None):
     """只接受一个符合点击记录的可写焦点；候选冲突时不猜测。"""
     matches = []
@@ -291,9 +316,9 @@ class AdbExecutor:
         优先取与点击时记录一致的那个，而不是树里的第一个。"""
         from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
-        dump = dump_ui_nodes(serial, force_fresh=True)
+        dump = dump_ui_nodes(serial, force_fresh=True, for_write=True)
         if not dump.ok:
-            return None
+            raise UiAutomationFault(dump.failure_code or "android_uiautomation_invalid_dump")
         return _select_focused_input(dump.nodes, point=point, expect=expect)
 
     @staticmethod
@@ -302,9 +327,9 @@ class AdbExecutor:
         from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
         try:
-            dump = dump_ui_nodes(serial, force_fresh=True)
+            dump = dump_ui_nodes(serial, force_fresh=True, for_write=True)
             if not dump.ok:
-                return None
+                raise UiAutomationFault(dump.failure_code or "android_uiautomation_invalid_dump")
             inputs = [n for n in dump.nodes if n.enabled and n.visible and "EditText" in n.cls and n.area > 0]
             hits = [n for n in inputs if n.bounds[0] <= point[0] < n.bounds[2]
                     and n.bounds[1] <= point[1] < n.bounds[3]]
@@ -317,9 +342,10 @@ class AdbExecutor:
             elif node.hint and sum(n.package == node.package and n.hint == node.hint for n in inputs) == 1:
                 identity = "hint"
             return node, identity
-        except Exception as exc:  # noqa: BLE001 — 取证失败不能使已授权点击变成新异常。
-            SLog.w(TAG, f"input target capture failed: {type(exc).__name__}")
-            return None
+        except UiAutomationFault:
+            raise
+        except Exception as exc:
+            raise UiAutomationFault("android_uiautomation_invalid_dump") from exc
 
     def _record_focus_after_tap(self, event, ctx, serial: str, target) -> None:
         """只记录点击前已绑定且点击后确有焦点的同一输入框；标识冲突仍不发引用。"""
@@ -329,7 +355,7 @@ class AdbExecutor:
             return
         before, identity = target
         try:
-            dump = dump_ui_nodes(serial, force_fresh=True)
+            dump = dump_ui_nodes(serial, force_fresh=True, for_write=True)
             if not dump.ok:
                 return
             candidates = [n for n in dump.nodes if n.enabled and n.visible and "EditText" in n.cls
@@ -361,15 +387,14 @@ class AdbExecutor:
 
     def probe(self) -> tuple[bool, str]:
         """adb 二进制在不在。具体设备的连通性在 devices[].channels 里报。"""
-        try:
-            proc = subprocess.run(["adb", "version"], capture_output=True, text=True, timeout=10)
-        except FileNotFoundError:
-            return False, "adb 不在 PATH"
-        except Exception as exc:
-            return False, f"adb version 失败: {exc}"
-        if proc.returncode != 0:
-            return False, f"adb version rc={proc.returncode}"
-        return True, ""
+        global _VERSION_PROBE_CACHE
+        with _VERSION_PROBE_LOCK:
+            if _VERSION_PROBE_CACHE is not None and time.monotonic() < _VERSION_PROBE_CACHE[0]:
+                return _VERSION_PROBE_CACHE[1]
+            result = _probe_adb_version()
+            ttl = _VERSION_OK_TTL_SEC if result[0] else _VERSION_ERROR_TTL_SEC
+            _VERSION_PROBE_CACHE = (time.monotonic() + ttl, result)
+            return result
 
     def supports(self, capability_id: str, low_level: Optional[dict[str, Any]] = None) -> bool:
         if capability_id == "install_apk":
@@ -397,7 +422,7 @@ class AdbExecutor:
             self._focus_actions.pop(focus_key, None)
         # 上游是 ctx.run_context.adb["serial"]（RunContext 查库 + 跑 connectivity_probe
         # 得来）。Scout 不查库，serial 由 Nexus 在 EXECUTE.device_hint 里注入。
-        serial = str(ctx.device.adb_serial or "")
+        serial = str(ctx.device.adb_serial or "").strip()
         try:
             if ctx.device.is_web:
                 return make_event_result(
@@ -480,6 +505,17 @@ class AdbExecutor:
             # 兜底：capability 未写 Python 分支时，按 yaml 里的 low_level 声明执行。
             # 这条分支让"只加 yaml 就多一个能力"成真（见 docs/plan-skill-packs-and-console.md §3.1）。
             return self._run_declared_low_level(event, ctx, serial, started_at, t0)
+        except UiAutomationFault as exc:
+            self._focus_actions.pop(focus_key, None)
+            unknown = exc.started == "unknown"
+            raw = {"execution": {"execution_started": exc.started, "phase": "executor" if unknown else "admission",
+                                 "reason_code": exc.code, "source": "android.uiautomation"}}
+            if unknown:
+                raw["execution_control"] = {"stop_run": True, "resource_isolated": True, "stop_confirmed": False,
+                                            "reason_code": exc.code}
+            return make_event_result(event, status=EventStatus.BLOCKED, executor_used=self.id, started_at=started_at,
+                                     elapsed_ms=int((time.time() - t0) * 1000), summary=exc.code, error=exc.code,
+                                     raw_response=raw)
         except Exception as e:
             SLog.e(TAG, f"execute exception cap={cap} sn={ctx.device.sn}: {e}")
             return self._fail(event, started_at, t0, f"exception: {e}")
@@ -1004,28 +1040,20 @@ class AdbExecutor:
             x, y = int(raw["x"]), int(raw["y"])
         except (TypeError, ValueError):
             return self._fail(event, started_at, t0, "tap_xy 坐标无效")
-        ok, inject, extra = self._inject_tap(serial, x, y, scale=True)
-        elapsed = int((time.time() - t0) * 1000)
-        self._invalidate_hierarchy(serial)
-        if ok:
-            return make_event_result(
-                event, status=EventStatus.PASS, executor_used=self.id, started_at=started_at,
-                elapsed_ms=elapsed, summary=f"点击坐标 ({x},{y})",
-                raw_response={**extra, "inject": inject, "execution": {"execution_started": "yes", "phase": "completed", "source": "adb.native.v1"}},
-            )
+        extra = self._inject_tap(serial, x, y, ctx=ctx, scale=True)
         return make_event_result(
-            event, status=EventStatus.FAIL, executor_used=self.id, started_at=started_at,
-            elapsed_ms=elapsed, summary=f"点击坐标 ({x},{y}) 失败",
-            error=str(extra.get("error") or extra.get("stderr") or inject), raw_response=extra,
+            event, status=EventStatus.PASS, executor_used=self.id, started_at=started_at,
+            elapsed_ms=int((time.time() - t0) * 1000), summary=f"点击坐标 ({x},{y})",
+            raw_response={**extra, "execution": {"execution_started": "yes", "phase": "completed", "source": "adb.native.v1"}},
         )
 
     def _tap_element(self, event, ctx, serial, started_at, t0):
-        # 坐标来源：语义锚点优先（稳定、可复用），模型给的坐标兜底
+        # 节点策略只接受本次层级解析；坐标策略使用显式坐标。
         x, y, audit, how = self._point_for(event, serial)
         if x is None or y is None:
             policy = str((event.params or {}).get("point_policy") or "")
             if policy == "node":
-                reason = "界面文案锚点未命中且未给坐标"
+                reason = "界面文案锚点未命中"
             elif policy == "coordinate":
                 reason = "视觉点击缺少坐标"
             else:
@@ -1039,22 +1067,14 @@ class AdbExecutor:
             )
         point = self._map_to_display(serial, x, y) if how in ("xy", "fallback_xy") else (x, y)
         focus_target = self._input_target_before_tap(serial, point)
-        ok, inject, extra = self._inject_tap(serial, x, y, scale=how in ("xy", "fallback_xy"))
+        extra = self._inject_tap(serial, *point, ctx=ctx, scale=False, observation=audit.pop("_u2_observation", ""))
         elapsed = int((time.time() - t0) * 1000)
         label = self._point_label(how, audit, x, y)
-        audit = {**audit, "inject": inject, **extra}
-        self._invalidate_hierarchy(serial)
-        if ok:
-            self._record_focus_after_tap(event, ctx, serial, focus_target)
-            return make_event_result(
-                event, status=EventStatus.PASS, executor_used=self.id, started_at=started_at,
-                elapsed_ms=elapsed, summary=f"点击 {label}", raw_response={**(audit), "execution": {"execution_started": "yes", "phase": "completed", "source": "adb.native.v1"}},
-            )
+        self._record_focus_after_tap(event, ctx, serial, focus_target)
         return make_event_result(
-            event, status=EventStatus.FAIL, executor_used=self.id, started_at=started_at,
-            elapsed_ms=elapsed, summary=f"点击 {label} 失败",
-            error=str(extra.get("error") or extra.get("stderr") or inject),
-            raw_response=audit,
+            event, status=EventStatus.PASS, executor_used=self.id, started_at=started_at,
+            elapsed_ms=elapsed, summary=f"点击 {label}", raw_response={**audit, **extra,
+                "execution": {"execution_started": "yes", "phase": "completed", "source": "adb.native.v1"}},
         )
 
     def _point_label(self, how: str, audit: dict, x: int, y: int) -> str:
@@ -1085,6 +1105,7 @@ class AdbExecutor:
         x, y, audit, how = self._point_for(event, serial)
         if x is None or y is None:
             return self._fail(event, started_at, t0, "long_press_element 无可用坐标")
+        audit.pop("_u2_observation", None)
         duration = int(params.get("duration_ms") or 1000)
         if how in ("xy", "fallback_xy"):
             x, y = self._map_to_display(serial, x, y)
@@ -1149,6 +1170,8 @@ class AdbExecutor:
             if not ctx.run_id or not ref.startswith(f"focus:{ctx.run_id}:") or not ref.rsplit(":", 1)[-1].isdigit():
                 return self._fail(event, started_at, t0, "contract_unsupported: current_focus 缺少有效 focus_ref")
             safe_text = str(text).replace(" ", "%s")
+            if not _write_is_live(ctx):
+                raise UiAutomationFault("android_uiautomation_stopped")
             rc, out, err = self._adb_shell(serial, "input", "text", safe_text)
             elapsed = int((time.time() - t0) * 1000)
             self._invalidate_hierarchy(serial)
@@ -1169,7 +1192,10 @@ class AdbExecutor:
             if policy == "node":
                 return self._fail(event, started_at, t0, "DOM 输入无锚点也无坐标")
             return self._fail(event, started_at, t0, "视觉输入缺少坐标")
-        self._inject_tap(serial, x, y, scale=how in ("xy", "fallback_xy"))
+        self._inject_tap(serial, x, y, ctx=ctx, scale=how in ("xy", "fallback_xy"),
+                         observation=audit.pop("_u2_observation", ""))
+        if not _write_is_live(ctx):
+            raise UiAutomationFault("android_uiautomation_input_interrupted", "unknown")
         # adb input text 不支持中文 / 空格；空格转 %s
         safe_text = str(text).replace(" ", "%s")
         rc, out, err = self._adb_shell(serial, "input", "text", safe_text)
@@ -1193,15 +1219,15 @@ class AdbExecutor:
     def _resolve_anchor_xy(self, event, serial: str) -> tuple[Optional[int], Optional[int], dict]:
         """params.target 有语义锚点时，用 UI 层级解析成精确坐标。
 
-        返回 (x, y, audit)。解析不到时 x/y 为 None，调用方回落到模型给的坐标。
+        返回 (x, y, audit)。未命中时 x/y 为 None，不使用旧坐标。
         audit 会进 raw_response，便于回放时看清"这一下点的到底是哪个元素"。
         """
         from mino_scout.platform.android import hierarchy as H
 
         params = H.lift_text_anchor(event.params or {})
-        dump = H.dump_ui_nodes(serial, force_fresh=bool(params.get("require_unique")))
+        dump = H.dump_ui_nodes(serial, force_fresh=True, for_write=True)
         if not dump.ok:
-            return None, None, {"anchor": {"ok": False, "reason": f"层级采集失败: {dump.error[:120]}"}}
+            raise UiAutomationFault(dump.failure_code or "android_uiautomation_invalid_dump")
         anchor = params.get("anchor_between")
         if isinstance(anchor, (list, tuple)) and len(anchor) >= 2:
             match = H.resolve_anchor_between(
@@ -1211,7 +1237,7 @@ class AdbExecutor:
                 x, y = match.node.center
                 audit = {"anchor": {"ok": True, "nodes": len(dump), "dump_ms": dump.elapsed_ms,
                                     **match.to_brief()}}
-                return x, y, audit
+                return x, y, {**audit, "_u2_observation": dump.observation}
         if not H.has_target(params):
             return None, None, {}
         target = dict(params.get("target") or {})
@@ -1235,7 +1261,7 @@ class AdbExecutor:
                             "dump_ms": dump.elapsed_ms, **match.to_brief()}}
         SLog.i(TAG, f"anchor hit by={match.matched_by} label={match.node.label()!r} "
                     f"-> ({x},{y}) candidates={match.candidates}")
-        return x, y, audit
+        return x, y, {**audit, "_u2_observation": dump.observation}
 
     def _point_for(self, event, serial: str) -> tuple[Optional[int], Optional[int], dict, str]:
         """点只有两种。node 只用锚点。其余只用 x,y，不按文案改点，也不吸附。"""
@@ -1245,23 +1271,6 @@ class AdbExecutor:
             ax, ay, audit = self._resolve_anchor_xy(event, serial)
             audit = {**audit, "point_policy": "node"}
             if ax is None or ay is None:
-                if raw.get("require_unique"):
-                    return None, None, audit, "none"
-                # 锚点没命中不是拒绝执行的理由：Nexus 已经算好的坐标就是指令。
-                # 回「不用坐标兜底」会把整条用例判死（cr-9f7f478af02c 的 21 条弹窗），
-                # 而 Scout 的职责是执行收到的指令，不是替 Nexus 决定策略。
-                fy = None if raw.get("require_unique") else raw.get("fallback_xy")
-                if isinstance(fy, (list, tuple)) and len(fy) == 2:
-                    try:
-                        return int(fy[0]), int(fy[1]), {**audit, "point_policy": "anchor_fallback"}, "fallback_xy"
-                    except (TypeError, ValueError):
-                        pass
-                fx, fyy = raw.get("x"), raw.get("y")
-                if fx is not None and fyy is not None:
-                    try:
-                        return int(fx), int(fyy), {**audit, "point_policy": "anchor_fallback"}, "xy"
-                    except (TypeError, ValueError):
-                        pass
                 return None, None, audit, "none"
             return ax, ay, audit, "anchor"
         x, y = raw.get("x"), raw.get("y")
@@ -1305,48 +1314,19 @@ class AdbExecutor:
             x, y, shot=last_capture_size(serial), display=display,
         )
 
-    def _inject_tap(
-        self, serial: str, x: int, y: int, *, settle: bool = True, scale: bool = True,
-    ) -> tuple[bool, str, dict[str, Any]]:
-        """真正把触控送到设备。优先 u2，其次短 swipe，最后才 input tap。
-
-        不能把 `input tap` rc=0 当成点上了：Android 14+ / vivo / 小米上这是常见假成功。
-        scale=True：坐标来自截图/模型，按 wm size 换算。层级锚点已经是设备坐标，不要再乘。
-        """
+    def _inject_tap(self, serial: str, x: int, y: int, *, ctx: ExecutorContext, scale: bool,
+                    observation: str = "") -> dict[str, Any]:
+        """Dispatch exactly one tap. An inconclusive acknowledgement is not a retry."""
         from mino_scout.platform.android import hierarchy as H
 
         if scale:
             x, y = self._map_to_display(serial, x, y)
-        extra: dict[str, Any] = {"x": x, "y": y, "display": list(self._wm_size(serial))}
-
-        ok, why = H.click_xy(serial, x, y)
-        if ok:
-            SLog.i(TAG, f"inject u2 click ({x},{y})")
-            if settle:
-                time.sleep(_TAP_SETTLE_SEC)
-            return True, "u2", extra
-
-        extra["u2"] = why
-        rc, out, err = self._adb_shell(
-            serial, "input", "swipe", str(x), str(y), str(x), str(y), str(_TAP_HOLD_MS),
-        )
-        if rc == 0:
-            SLog.i(TAG, f"inject adb swipe-tap ({x},{y}) hold={_TAP_HOLD_MS}ms")
-            if settle:
-                time.sleep(_TAP_SETTLE_SEC)
-            return True, "adb_swipe", extra
-
-        rc2, out2, err2 = self._adb_shell(serial, "input", "tap", str(x), str(y))
-        extra["stderr"] = (err2 or err or out2 or out)[:240]
-        extra["rc"] = rc2
-        if rc2 == 0:
-            SLog.w(TAG, f"inject adb tap fallback ({x},{y}) swipe_rc={rc} swipe_err={err or out}")
-            if settle:
-                time.sleep(_TAP_SETTLE_SEC)
-            return True, "adb_tap", extra
-        SLog.e(TAG, f"inject failed ({x},{y}) swipe_rc={rc} tap_rc={rc2} err={extra['stderr']}")
-        extra["error"] = extra["stderr"] or f"swipe_rc={rc} tap_rc={rc2}"
-        return False, "failed", extra
+        extra = {"x": x, "y": y, "display": list(self._wm_size(serial)), "inject": "u2"}
+        ok, _ = H.click_xy(serial, x, y, observation=observation, live=lambda: _write_is_live(ctx))
+        if not ok:
+            raise UiAutomationFault("android_uiautomation_write_unknown", "unknown")
+        time.sleep(_TAP_SETTLE_SEC)
+        return extra
 
     # ---------- 通用 low_level 兜底 ----------
 
@@ -1400,7 +1380,7 @@ class AdbExecutor:
         try:
             from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
-            dump = dump_ui_nodes(serial, force_fresh=True)
+            dump = dump_ui_nodes(serial, force_fresh=True, for_write=True)
             if not dump.ok:
                 diag["dump_error"] = str(dump.error)[:120]
                 return diag
