@@ -17,15 +17,16 @@ class PendingIndex:
             if self.path.is_symlink():
                 raise ValueError("record_pending_path_invalid")
             if not self._ready:
-                with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
-                    db.execute("PRAGMA synchronous=EXTRA")
+                with closing(sqlite3.connect(self.path, timeout=8)) as db, db:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("PRAGMA synchronous=FULL")
                     db.execute("CREATE TABLE IF NOT EXISTS pending ("
                                "task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, "
                                "PRIMARY KEY(task_id,attempt_id)) WITHOUT ROWID")
                 self._ready = True
-        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=1)
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=8)
         try:
-            db.execute("PRAGMA synchronous=EXTRA")
+            db.execute("PRAGMA synchronous=FULL")
             return db
         except BaseException:
             db.close()

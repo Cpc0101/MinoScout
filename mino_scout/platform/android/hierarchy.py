@@ -36,15 +36,21 @@ _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _WORKER_CLIENT: WorkerUiClient | None = None
 
 
-def bind_worker(pipe, serial, run_id, attempt_id, *, write_live=lambda: True):
-    global _WORKER_CLIENT
+_MAIL_CLIENT: WorkerUiClient | None = None
+
+
+def bind_worker(pipe, serial, run_id, attempt_id, *, mail_pipe=None, write_live=lambda: True):
+    global _WORKER_CLIENT, _MAIL_CLIENT
     _WORKER_CLIENT = WorkerUiClient(pipe, serial, run_id, attempt_id, write_live=write_live)
 
 
+    _MAIL_CLIENT = WorkerUiClient(mail_pipe, serial, run_id, attempt_id, write_live=write_live)
+
+
 def worker_mail_call(op, args, *, deadline):
-    if _WORKER_CLIENT is None:
+    if _MAIL_CLIENT is None:
         raise UiAutomationFault("otp_broker_unavailable")
-    return _WORKER_CLIENT(_WORKER_CLIENT.serial, op, args, deadline=deadline)
+    return _MAIL_CLIENT(_MAIL_CLIENT.serial, op, args, deadline=deadline)
 
 
 def worker_write_allowed():

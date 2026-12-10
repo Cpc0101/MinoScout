@@ -6,6 +6,11 @@ on:
         description: Successful main native build run ID
         type: string
         required: true
+      rollback_evidence_json:
+        description: Verified fixed-build update, rollback and config evidence for every shipped platform (JSON array)
+        type: string
+        required: false
+        default: '[]'
 permissions:
   contents: read
 jobs:
@@ -52,7 +57,7 @@ jobs:
         env:
           SCOUT_VERSION: ${{ steps.version.outputs.tag }}
           SCOUT_RELEASE_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag }}
-          SCOUT_ROLLBACK_EVIDENCE_JSON: '[]'
+          SCOUT_ROLLBACK_EVIDENCE_JSON: ${{ inputs.rollback_evidence_json || '[]' }}
         run: python scripts/write_manifest.py --dist dist --out dist/manifest.json
       - name: Require all supported native platforms
         run: |

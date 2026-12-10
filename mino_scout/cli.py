@@ -285,17 +285,24 @@ def cmd_records(argv: list[str]) -> int:
     from mino_scout.config import config_dir
     from mino_scout.runtime.record_export import export_database
     parser = argparse.ArgumentParser(prog="mino-scout records")
-    parser.add_argument("operation", choices=["export"])
+    parser.add_argument("operation", choices=["export", "dead-letters", "redrive"])
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--account-profile", help="Account namespace from the Scout record receipt (64 hex characters)")
-    source.add_argument("--records-root", help="Exact records/execution root from a Scout receipt; read-only export without lifecycle configuration")
+    source.add_argument("--records-root", help="Exact records/execution root from a Scout receipt")
     parser.add_argument("--task-id", required=True)
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", help="Required for export")
+    parser.add_argument("--attempt-id", help="Exact rejected attempt for redrive")
+    parser.add_argument("--version", type=int, help="Exact rejected summary version for redrive")
     ns = parser.parse_args(argv)
+    if ns.operation == "export" and not ns.output:
+        parser.error("export requires --output")
+    if ns.operation == "redrive" and (not ns.attempt_id or not ns.version):
+        parser.error("redrive requires --attempt-id and --version")
     if ns.account_profile and not re.fullmatch(r"[0-9a-f]{64}", ns.account_profile):
         parser.error("--account-profile must be 64 lowercase hex characters")
     try:
-        target = Path(ns.output).expanduser().absolute()
+        target = Path(ns.output).expanduser().absolute() if ns.output else None
+        legacy = None
         if ns.records_root:
             root = Path(ns.records_root).expanduser().absolute()
             if root.name not in {"records", "execution"} or any(p.is_symlink() for p in (root,*root.parents)):
@@ -306,13 +313,26 @@ def cmd_records(argv: list[str]) -> int:
             if any(p.is_symlink() for p in (base / "accounts", account, account / "workspaces")):
                 raise ValueError("record_path_invalid")
             root = account / "workspaces" / "execution"
-            if not root.is_dir():
+            if ns.operation == "export" and not root.is_dir():
                 root = account / "records"
-            if target.parent.resolve().is_relative_to(base):
+            elif ns.operation != "export":
+                legacy = account / "records"
+                if legacy.is_symlink():
+                    raise ValueError("record_path_invalid")
+            if target and target.parent.resolve().is_relative_to(base):
                 raise ValueError("record_export_destination_invalid")
             if root.is_symlink() or root.resolve().is_relative_to(base) is not True:
                 raise ValueError("record_path_invalid")
-        result = export_database(root, ns.task_id, target)
+        if ns.operation == "export":
+            result = export_database(root, ns.task_id, target)
+        else:
+            if not root.is_dir():
+                raise ValueError("record_path_invalid")
+            from mino_scout.runtime.records import RecordStore
+            from mino_scout.runtime.record_dead_letters import list_rejected, requeue
+            store = RecordStore(root, legacy_root=legacy)
+            result = ({"task_id": ns.task_id, "dead_letters": list_rejected(store, ns.task_id)}
+                      if ns.operation == "dead-letters" else requeue(store, ns.task_id, ns.attempt_id, ns.version))
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -385,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_records(raw[1:])
     if sub == "mobile-network-sdk":
         parser = argparse.ArgumentParser(prog="mino-scout mobile-network-sdk")
-        parser.add_argument("operation", choices=["export"])
+        parser.add_argument("operation", choices=["export", "dead-letters", "redrive"])
         parser.add_argument("--platform", required=True, choices=["android", "ios"])
         parser.add_argument("--destination", required=True)
         ns = parser.parse_args(raw[1:])

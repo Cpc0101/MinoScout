@@ -33,7 +33,7 @@ def check_thresholds():
     with patch.dict(os.environ), patch("psutil.virtual_memory") as metric:
         os.environ.pop(ENV, None)
         pool = web_v5.WebV5Runtime()
-        for available, expected in ((0, 1), (3 * GIB - 1, 1), (3 * GIB, 2), (6 * GIB, 5), (64 * GIB, 8)):
+        for available, expected in ((0, 0), (3 * GIB - 1, 1), (3 * GIB, 2), (6 * GIB, 5), (64 * GIB, 8)):
             metric.return_value = sample(available)
             assert total(pool) == expected, (available, expected, pool.capacity())
         for value, expected in (("1", 1), ("2", 2), ("0", 1), ("broken", 8), ("1000", 64)):

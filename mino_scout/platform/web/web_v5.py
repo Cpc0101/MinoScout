@@ -60,7 +60,7 @@ def _memory_lane_limit(maximum: int) -> int:
     if available is None:
         return MIN_WEB_LANES
     budgeted = (available - _HOST_MEMORY_RESERVE) // _LANE_MEMORY_BUDGET
-    return min(maximum, max(MIN_WEB_LANES, budgeted))
+    return min(maximum, max(0, budgeted))
 
 
 READS = frozenset({"probe", "read_web_target_facts", "screenshot"})
@@ -261,7 +261,7 @@ class WebV5Runtime:
     legacy/v5 from oversubscribing one SN with independent pools.
     """
 
-    def __init__(self, lanes=None, *, terminal_fence=None, clock=time.monotonic):
+    def __init__(self, lanes=None, *, terminal_fence=None, retain_terminal=None, clock=time.monotonic):
         maximum = configured_lanes()
         count = maximum if lanes is None else int(lanes)
         if not MIN_WEB_LANES <= count <= MAX_WEB_LANES:
@@ -274,8 +274,10 @@ class WebV5Runtime:
                        "process": None, "conn": None} for _ in range(count)]
         self._clock = clock
         self._terminal_fence = terminal_fence
+        self._retain_terminal = retain_terminal
         self._waiters: set[str] = set()
         self._dispatching: set[str] = set()
+        self._memory_ceiling = 0
         self._overflow = False
         self._prune_at = 0.0
         self.closed_runs: dict[str, tuple[float, bool]] = {}
@@ -284,7 +286,7 @@ class WebV5Runtime:
         self._reap()
         with self.condition:
             self._prune_closed_locked()
-            limit = _memory_lane_limit(len(self.lanes))
+            limit = self._memory_limit_locked()
             occupied = self._occupied_locked()
             return {"lanes_total": max(limit, occupied),
                     "lanes_free": 0 if self._new_run_forbidden_locked() else max(0, limit - occupied),
@@ -327,6 +329,10 @@ class WebV5Runtime:
                     and not any(lane["run"] == run and not lane["external"] for lane in self.lanes)):
                 # If this runtime has no authoritative terminal latch, it cannot
                 # forget a refused close and later let that stale ID obtain a lane.
+                if self._retain_terminal is not None:
+                    self._retain_terminal(run, "write_outcome_unknown" if unknown else "run_closed")
+                    if self._terminal(run):
+                        return True
                 if self._terminal(run) and not unknown:
                     return True
                 self._overflow = True
@@ -339,11 +345,19 @@ class WebV5Runtime:
     def _occupied_locked(self) -> int:
         return sum(bool(lane["run"] or lane["quarantined"]) for lane in self.lanes)
 
+    def _memory_limit_locked(self):
+        occupied = self._occupied_locked()
+        free_budget = _memory_lane_limit(len(self.lanes))
+        # New claims reserve memory before starting a process. Retain that
+        # ceiling until the pool empties; don't charge an allocated lane twice.
+        self._memory_ceiling = max(self._memory_ceiling if occupied else 0, free_budget)
+        return min(self._memory_ceiling, occupied + free_budget)
+
     def _free_lane_locked(self):
         free = next(((i, lane) for i, lane in enumerate(self.lanes)
                      if not lane["run"] and not lane["quarantined"]), None)
         # Charge claims before their browser processes have allocated memory.
-        if free is not None and self._occupied_locked() < _memory_lane_limit(len(self.lanes)):
+        if free is not None and self._occupied_locked() < self._memory_limit_locked():
             return free
         return None
 

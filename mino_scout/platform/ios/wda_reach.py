@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,11 @@ _ORPHAN_DEADLINE_SEC = .4
 _MARKER_NAME = re.compile(r"([0-9]{1,5})\.lease\.json\Z")
 _SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _FORWARD_LOCK = threading.RLock()
+_FORWARD_STRIPES = tuple(threading.RLock() for _ in range(64))
+
+
+def _forward_lock(key):
+    return _FORWARD_STRIPES[hash(key) % len(_FORWARD_STRIPES)]
 
 
 @dataclass(frozen=True)
@@ -453,7 +458,8 @@ def _close_forward(forward: _Forward) -> None:
     except (OSError, subprocess.TimeoutExpired):
         if proc.poll() is None:
             return
-    _FORWARDS.pop(forward.key)
+    with _FORWARD_LOCK:
+        _FORWARDS.pop(forward.key)
     if forward.lease is not None:
         _clear_lease(forward.lease_root, forward.lease)
     os.close(forward.fd)
@@ -484,7 +490,14 @@ def reap_iproxy() -> None:
     with _FORWARD_LOCK:
         now = time.monotonic()
         idle = now - _FORWARD_IDLE_SEC
-        for forward in list(_FORWARDS.values()):
+        forwards = list(_FORWARDS.values())
+        sweep = now >= _next_janitor_at
+        if sweep:
+            _next_janitor_at = now + _JANITOR_INTERVAL_SEC
+    for forward in forwards:
+        with _forward_lock(forward.key):
+            if _FORWARDS.get(forward.key) is not forward:
+                continue
             if (forward.closing or forward.process.poll() is not None
                     or (not forward.users and forward.last_used < idle)):
                 _close_forward(forward)
@@ -494,15 +507,14 @@ def reap_iproxy() -> None:
                     forward.marker_written = now
                 except (OSError, RuntimeError):
                     pass
-        sweep = now >= _next_janitor_at
-        if sweep:
-            _next_janitor_at = now + _JANITOR_INTERVAL_SEC
     if sweep:
         _janitor_sweep()
 
 
 def stop_iproxy() -> None:
-    with _FORWARD_LOCK:
+    with ExitStack() as stack:
+        for stripe in _FORWARD_STRIPES:
+            stack.enter_context(stripe)
         for forward in list(_FORWARDS.values()):
             _close_forward(forward)
 
@@ -523,7 +535,7 @@ def ensure_iproxy(hardware_udid: str, *, device_port: int | None = None, network
     if not 1 <= device_port <= 65535:
         raise ValueError("wda_device_port_invalid")
     key = (_device_key(udid), device_port, network)
-    with _FORWARD_LOCK:
+    with _forward_lock(key):
         old = _FORWARDS.get(key)
         if old is not None:
             if not old.closing and _listening(old):
@@ -560,7 +572,8 @@ def ensure_iproxy(hardware_udid: str, *, device_port: int | None = None, network
             os.close(fd)
             raise
         forward = _Forward(key, port, fd, proc, last_used=time.monotonic(), lease_root=root, lease=lease)
-        _FORWARDS[key] = forward
+        with _FORWARD_LOCK:
+            _FORWARDS[key] = forward
         try:
             if lease is not None:
                 try:
@@ -599,7 +612,7 @@ def request_route(route: WdaRoute, request: urllib.request.Request, *, timeout: 
         raise ValueError("wda_request_outside_route")
     forward = route.forward
     if forward is not None:
-        with _FORWARD_LOCK:
+        with _forward_lock(forward.key):
             if _FORWARDS.get(forward.key) is not forward or forward.closing or not _listening(forward):
                 raise RuntimeError("wda_forward_binding_lost")
             forward.users += 1
@@ -608,7 +621,7 @@ def request_route(route: WdaRoute, request: urllib.request.Request, *, timeout: 
             yield response
     finally:
         if forward is not None:
-            with _FORWARD_LOCK:
+            with _forward_lock(forward.key):
                 forward.users -= 1
                 forward.last_used = time.monotonic()
                 if forward.closing:

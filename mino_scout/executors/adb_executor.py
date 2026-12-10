@@ -305,6 +305,7 @@ class AdbExecutor:
     id = "adb"
 
     def __init__(self) -> None:
+        self._focus_lock = threading.Lock()
         self._focus_actions: dict[tuple[str, str], tuple[str, str, str, tuple[int, int, int, int]]] = {}
 
     @staticmethod
@@ -369,9 +370,13 @@ class AdbExecutor:
             if len(candidates) != 1 or not candidates[0].focused:
                 return
             node = candidates[0]
-            self._focus_actions[(str(ctx.device.sn or ""), str(ctx.run_id))] = (
-                f"focus:{ctx.run_id}:{event.seq}", node.package, node.resource_id, node.bounds,
-            )
+            key = (str(ctx.device.sn or ""), str(ctx.run_id))
+            with self._focus_lock:
+                # Failing closed on a forgotten focus ref requires a new observation/tap.
+                self._focus_actions.pop(key, None)
+                while len(self._focus_actions) >= 256:
+                    self._focus_actions.pop(next(iter(self._focus_actions)))
+                self._focus_actions[key] = (f"focus:{ctx.run_id}:{event.seq}", node.package, node.resource_id, node.bounds)
         except Exception as exc:  # noqa: BLE001 — 不重放已执行点击，缺引用交给原有恢复。
             SLog.w(TAG, f"input focus capture failed: {type(exc).__name__}")
 
@@ -419,7 +424,8 @@ class AdbExecutor:
             "tap_element", "input_text", "get_foreground_app",
             "probe_device_state", "read_device_data", "get_app_version",
         ):
-            self._focus_actions.pop(focus_key, None)
+            with self._focus_lock:
+                self._focus_actions.pop(focus_key, None)
         # 上游是 ctx.run_context.adb["serial"]（RunContext 查库 + 跑 connectivity_probe
         # 得来）。Scout 不查库，serial 由 Nexus 在 EXECUTE.device_hint 里注入。
         serial = str(ctx.device.adb_serial or "").strip()
@@ -472,18 +478,21 @@ class AdbExecutor:
             if cap == "tap_xy":
                 return self._tap_xy(event, ctx, serial, started_at, t0)
             if cap == "tap_element":
-                self._focus_actions.pop(focus_key, None)
+                with self._focus_lock:
+                    self._focus_actions.pop(focus_key, None)
                 result = self._tap_element(event, ctx, serial, started_at, t0)
                 return result
             if cap == "long_press_element":
                 return self._long_press_element(event, ctx, serial, started_at, t0)
             if cap == "input_text":
                 if str((event.params or {}).get("target_mode") or "") == "current_focus":
-                    focus = self._focus_actions.get(focus_key)
+                    with self._focus_lock:
+                        focus = self._focus_actions.get(focus_key)
                     node = self._focused_input(serial, expect=focus[1:] if focus else None)
                     if (not focus or focus[0] != str((event.params or {}).get("focus_ref") or "")
                             or node is None or not _same_input_field(node, focus[1:])):
-                        self._focus_actions.pop(focus_key, None)
+                        with self._focus_lock:
+                            self._focus_actions.pop(focus_key, None)
                         # summary/error 必须保持原句（Nexus 按整句识别）；诊断只放 raw_response。
                         return make_event_result(
                             event, status=EventStatus.FAIL, executor_used=self.id, started_at=started_at,
@@ -496,7 +505,8 @@ class AdbExecutor:
                                                         "source": "adb.native.v1"}},
                         )
                 result = self._input_text(event, ctx, serial, started_at, t0)
-                self._focus_actions.pop(focus_key, None)
+                with self._focus_lock:
+                    self._focus_actions.pop(focus_key, None)
                 return result
             if cap == "exec_script":
                 return self._exec_script(event, ctx, serial, started_at, t0)
@@ -506,7 +516,8 @@ class AdbExecutor:
             # 这条分支让"只加 yaml 就多一个能力"成真（见 docs/plan-skill-packs-and-console.md §3.1）。
             return self._run_declared_low_level(event, ctx, serial, started_at, t0)
         except UiAutomationFault as exc:
-            self._focus_actions.pop(focus_key, None)
+            with self._focus_lock:
+                self._focus_actions.pop(focus_key, None)
             unknown = exc.started == "unknown"
             raw = {"execution": {"execution_started": exc.started, "phase": "executor" if unknown else "admission",
                                  "reason_code": exc.code, "source": "android.uiautomation"}}

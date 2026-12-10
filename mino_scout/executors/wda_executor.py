@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,9 @@ class WdaExecutor:
         # probe 之前不知道 WDA 有没有起来；保守只报不依赖 WDA 的能力。
         self._wda_ready = False
         self._attached = False
+        self._probe_lock = threading.Lock()
+        self._probe_until = 0.0
+        self._probe_result = None
 
     @property
     def provides(self) -> list[str]:
@@ -48,6 +52,13 @@ class WdaExecutor:
         return sorted(caps)
 
     def probe(self):
+        with self._probe_lock:
+            if self._probe_result is None or time.monotonic() >= self._probe_until:
+                self._probe_result = self._probe_once()
+                self._probe_until = time.monotonic() + (30 if self._probe_result[0] else 3)
+            return self._probe_result
+
+    def _probe_once(self):
         """设备连上就算可用。WDA 只影响页面动作，不影响装包/卸载/读版本。
 
         WDA 按设备探测：局域网走 CoreDevice 隧道，USB 走 iproxy，不再只认

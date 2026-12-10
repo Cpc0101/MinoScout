@@ -241,7 +241,7 @@ def _stage_pin(url: str, cache: Path, sha: str) -> str:
         previous = None
         if cache.exists():
             # Both renames are protected by the caller's stable sibling lock.
-            previous = cache.with_name(Path(temp).name + ".previous.git")
+            previous = Path(temp) / "previous.git"
             cache.replace(previous)
         try:
             staged.replace(cache)

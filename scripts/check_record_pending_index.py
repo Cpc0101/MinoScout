@@ -104,7 +104,10 @@ def crash_and_race(root):
         assert store.pending()[0]["summary_version"] > sent
 
 
-def legacy_worker(store_root, payload, _request, pipe, _stop, _connected, _changed, _interrupted, launch, _origin, legacy_root, local_pipe=None):
+def legacy_worker(store_root, payload, _request, pipe, _stop, _connected, _changed, _interrupted, launch, _origin, legacy_root, local_pipe=None, desktop_identity=None):
+    if isinstance(local_pipe, tuple):
+        local_pipe, mail = local_pipe
+        mail.close()
     if local_pipe is not None:
         local_pipe.close()
     assert launch.wait(5)

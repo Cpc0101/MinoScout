@@ -49,7 +49,7 @@ def failure_receipt():
 
 
 def _park_at_shutdown(root, payload, _req, pipe, stop, _connected, _changed, _interrupted,
-                      launch, _origin, legacy_root=None, local_pipe=None):
+                      launch, _origin, legacy_root=None, local_pipe=None, desktop_identity=None):
     from mino_scout.runtime.records import RecordStore
     assert launch.wait(5)
     store = RecordStore(Path(root), legacy_root=Path(legacy_root) if legacy_root is not None else None)
@@ -61,8 +61,8 @@ def _park_at_shutdown(root, payload, _req, pipe, stop, _connected, _changed, _in
     pipe.send({"kind": "result", "outcome": {"status": "blocked", "reason_code": "script_timeout",
               "execution_started": "unknown", "resource_isolated": True}})
     pipe.close()
-    if local_pipe is not None:
-        local_pipe.close()
+    for endpoint in local_pipe or ():
+        endpoint.close()
 
 
 def shutdown_receipt():

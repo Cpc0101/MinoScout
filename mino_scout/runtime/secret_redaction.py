@@ -15,7 +15,40 @@ _otp_values: dict[bytes, None] = {}
 _otp_hashes: frozenset[bytes] = frozenset()
 _otp_pattern = re.compile(r"[0-9]{4,8}")
 _digit_run = re.compile(r"[0-9]{4,}")
-_sensitive_runs: set[str] = set()
+class _FingerprintSet:
+    """Fixed memory, append-only; false positives only cause additional redaction."""
+    def __init__(self):
+        self.bits = bytearray(65536)
+
+    def add(self, value):
+        bits = self.bits
+        value = hash(value)
+        for shift in (0, 20, 40):
+            i = (value >> shift) & 0x7ffff
+            bits[i >> 3] |= 1 << (i & 7)
+
+    def __contains__(self, value):
+        bits = self.bits
+        value = hash(value)
+        for shift in (0, 20, 40):
+            i = (value >> shift) & 0x7ffff
+            if not bits[i >> 3] & (1 << (i & 7)):
+                return False
+        return True
+
+
+_sensitive_runs = _FingerprintSet()
+_cold_prefixes: dict[int, _FingerprintSet] = {}
+_cold_otps = _FingerprintSet()
+_has_cold_otps = False
+
+
+def _remember_cold(value):
+    size = min(8, len(value))
+    if size not in _cold_prefixes:
+        _cold_prefixes[size] = _FingerprintSet()
+    _cold_prefixes[size].add(value[:size])
+
 _keys = {"password", "passwd", "secret", "secret_value", "api_key", "access_token", "authorization"}
 _opaque_keys = {"credential", "storage_state", "session_storage"}
 
@@ -27,14 +60,19 @@ def remember(value: Any) -> None:
         digest = hmac.digest(_otp_key, value.encode("ascii"), "sha256") if _otp_pattern.fullmatch(value) else None
         with _lock:
             if digest not in _otp_hashes and value not in _values:
-                _values.add(value)
-                _ordered_values = None
+                if len(value) > 4096:
+                    _remember_cold(value)
+                else:
+                    if len(_values) >= 256:
+                        _remember_cold(_values.pop())
+                    _values.add(value)
+                    _ordered_values = None
             _sensitive_runs.add(current_run_id.get())
 
 
 def remember_otp(value: Any) -> None:
     """Keep a bounded keyed fingerprint for worker log sanitization, not the code."""
-    global _otp_hashes, _ordered_values
+    global _otp_hashes, _ordered_values, _has_cold_otps
     if not isinstance(value, str) or not _otp_pattern.fullmatch(value):
         return
     from mino_scout.tools.keep_alive.log import current_run_id
@@ -46,7 +84,10 @@ def remember_otp(value: Any) -> None:
         _otp_values.pop(digest, None)
         _otp_values[digest] = None
         while len(_otp_values) > 256:
-            _otp_values.pop(next(iter(_otp_values)))
+            oldest = next(iter(_otp_values))
+            _cold_otps.add(oldest)
+            _has_cold_otps = True
+            del _otp_values[oldest]
         _otp_hashes = frozenset(_otp_values)
         _sensitive_runs.add(current_run_id.get())
 
@@ -79,14 +120,19 @@ def sanitize(value: Any) -> Any:
                 _ordered_values = tuple(sorted(_values, key=len, reverse=True))
             secrets = _ordered_values
             otps = _otp_hashes
-        if otps:
+            cold_lengths = tuple(_cold_prefixes.items())
+            cold_otps = _has_cold_otps
+        for size, prefixes in cold_lengths:
+            if any(value[i:i + size] in prefixes for i in range(len(value) - size + 1)):
+                return "[REDACTED]"
+        if otps or cold_otps:
             def redact_otp(match):
                 digits = match[0].encode("ascii")
                 if len(digits) > 128:
                     return "[REDACTED]"
                 for size in range(4, min(8, len(digits)) + 1):
-                    if any(hmac.digest(_otp_key, digits[i:i + size], "sha256") in otps
-                           for i in range(len(digits) - size + 1)):
+                    digests = (hmac.digest(_otp_key, digits[i:i + size], "sha256") for i in range(len(digits) - size + 1))
+                    if any(d in otps or cold_otps and d in _cold_otps for d in digests):
                         return "[REDACTED]"
                 return match[0]
             value = _digit_run.sub(redact_otp, value)

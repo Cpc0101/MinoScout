@@ -52,7 +52,7 @@ class _ProbeReceipt:
     retry_at: float = 0.0
 
 
-_probe_lock = threading.Lock()
+_probe_lock = threading.Condition()
 _probe_cache: _ProbeReceipt | None = None
 _probe_inflight = False
 _PROBE_FAILURE_TTL_SEC = 5.0
@@ -363,6 +363,9 @@ def probe_playwright() -> tuple[str, dict]:
             elif time.monotonic() < old.retry_at:
                 return _probe_result(old)
         if _probe_inflight:
+            if (_probe_lock.wait_for(lambda: not _probe_inflight, timeout=1.0)
+                    and _probe_cache is not None and _probe_cache.generation == generation):
+                return _probe_result(_probe_cache)
             return "disconnected", {"reason": "Playwright 正在刷新本机路径"}
         _probe_inflight = True
 
@@ -387,6 +390,11 @@ def probe_playwright() -> tuple[str, dict]:
             if receipt is not None:
                 _probe_cache = receipt
             _probe_inflight = False
+            _probe_lock.notify_all()
+
+
+class _LaneGeneration:
+    pass
 
 
 class PlaywrightHub:
@@ -395,8 +403,9 @@ class PlaywrightHub:
         self._local = threading.local()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
-        # 同一条 run 超时后 +1。旧线程晚到的写入对不上这个数，不能盖住新线程的页面。
-        self._run_tokens: dict[str, int] = {}
+        from weakref import WeakValueDictionary
+        # Live lanes/sessions hold their generation. Retired IDs need no tombstones.
+        self._run_tokens: WeakValueDictionary[str, _LaneGeneration] = WeakValueDictionary()
         # key_down is intentionally cross-event state.  It belongs to the
         # actor/context lease and is released before that context is closed.
         self._pressed_keys: dict[str, set[str]] = {}
@@ -702,7 +711,9 @@ class PlaywrightHub:
         """本线程开始执行这条 run 时记下代次。超时换线程后再记一次新的。"""
         rid = str(run_id or "")
         with self._lock:
-            token = int(self._run_tokens.get(rid, 0))
+            token = self._run_tokens.get(rid)
+            if token is None:
+                self._run_tokens[rid] = token = _LaneGeneration()
         self._local.lane_run = rid
         self._local.lane_token = token
 
@@ -730,7 +741,10 @@ class PlaywrightHub:
         with self._lock:
             for rid in run_ids:
                 rid = str(rid or "")
-                self._run_tokens[rid] = int(self._run_tokens.get(rid, 0)) + 1
+                if rid:
+                    self._run_tokens.pop(rid, None)
+                else:
+                    self._run_tokens.clear()
                 if not rid:
                     rows = [(key, self._sessions.pop(key, None))
                             for key in list(self._sessions)]
@@ -755,16 +769,16 @@ class PlaywrightHub:
         if local_token is None or local_run != rid:
             return True
         with self._lock:
-            return int(self._run_tokens.get(rid, 0)) == int(local_token)
+            return self._run_tokens.get(rid, 0) == local_token
 
     def _replace_page(self, key: str, page: Any, *, run_id: str) -> bool:
         if not self._lane_open(run_id):
             SLog.w(TAG, f"丢弃过期 Tab 写入 sn={key}")
             return False
-        token = int(getattr(self._local, "lane_token", 0) or 0)
+        token = getattr(self._local, "lane_token", 0)
         with self._lock:
             row = self._sessions.get(key)
-            if not row or int(row.get("lane_token") or 0) != token:
+            if not row or row.get("lane_token", 0) != token:
                 SLog.w(TAG, f"丢弃无主 Tab 写入 sn={key}")
                 return False
             if row.get("focus_proof") and row.get("owner_thread") != threading.get_ident():
@@ -781,9 +795,9 @@ class PlaywrightHub:
             SLog.w(TAG, f"丢弃过期页面写入 sn={key}")
             return False
         row["owner_thread"] = threading.get_ident()
-        row["lane_token"] = int(getattr(self._local, "lane_token", 0) or 0)
+        row["lane_token"] = getattr(self._local, "lane_token", 0)
         with self._lock:
-            if int(self._run_tokens.get(rid, 0)) != int(row["lane_token"]):
+            if self._run_tokens.get(rid, 0) != row["lane_token"]:
                 SLog.w(TAG, f"丢弃过期页面写入 sn={key}")
                 return False
             self._sessions[key] = row
@@ -852,10 +866,10 @@ class PlaywrightHub:
         rid = str(run_id or "")
         with self._lock:
             row = dict(self._sessions.get(key) or {})
-            token = int(self._run_tokens.get(rid, 0))
+            token = self._run_tokens.get(rid, 0)
         if not row:
             return None
-        if "lane_token" in row and int(row.get("lane_token") or 0) != token:
+        if "lane_token" in row and row.get("lane_token", 0) != token:
             return None
         return row.get("page")
 

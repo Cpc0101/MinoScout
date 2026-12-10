@@ -8,12 +8,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -97,6 +99,7 @@ class RecordStore:
         self._pending_index = PendingIndex(self.root)
         self._pending_seed_lock = threading.Lock()
         self._pending_seeded = False
+        self._pending_seed_retry = deque()
 
     def _folder(self, task_id: str) -> Path:
         # Keep wire ids opaque; ':' in legacy session/task ids is not a Windows path character.
@@ -379,7 +382,8 @@ class RecordStore:
         with self._db(task_id, expected_store_id=expected_store_id) as db:
             return json.loads(self._row(db, attempt_id)["metadata"])
 
-    def script_workspace_gc_safe(self, task_id, attempt_id, owner_user_id, record_store_id) -> bool:
+    def script_workspace_gc_safe(self, task_id, attempt_id, owner_user_id, record_store_id, *,
+                                 workspace_id=None, checkout_only=False) -> bool:
         """Read-only authority check for deleting one owned source scratch tree."""
         try:
             task_id, attempt_id = identifier(task_id), identifier(attempt_id)
@@ -389,9 +393,7 @@ class RecordStore:
             with self._db(task_id, expected_store_id=record_store_id, query_only=True, timeout=0.1) as db:
                 db.execute("BEGIN")
                 row = self._row(db, attempt_id)
-                if row["state"] not in TERMINAL or row["state"] == "interrupted":
-                    return False
-                if bool(row["resource_isolated"]) or row["acked_version"] < row["summary_version"]:
+                if row["state"] not in TERMINAL or row["acked_version"] < row["summary_version"]:
                     return False
                 if db.execute("SELECT 1 FROM outbox WHERE attempt_id=?", (attempt_id,)).fetchone():
                     return False
@@ -399,15 +401,25 @@ class RecordStore:
                 if (metadata.get("owner_user_id") != owner_user_id
                         or self._store_identity(db) != record_store_id
                         or metadata.get("record_store_id") not in (None, "", record_store_id)
-                        or metadata.get("first_unknown_write")
-                        or metadata.get("execution_started") not in {"no", "yes"}
-                        or metadata.get("execution_stopped") is not True):
+                        or metadata.get("first_unknown_write")):
                     return False
-                if metadata.get("platform") == "web" and metadata.get("browser_closed") is not True:
-                    return False
-                from mino_scout.runtime.worker_stop import stopped
-                if not stopped(metadata.get("worker_process_stop")):
-                    return False
+                preparation_orphan = (
+                    checkout_only and workspace_id and row["state"] == "interrupted"
+                    and row["reason_code"] == "scout_restarted"
+                    and metadata.get("scratch_checkout") == {"workspace_id": workspace_id, "phase": "preparing"}
+                    and not metadata.get("case_body_started")
+                    and not db.execute("SELECT 1 FROM events WHERE attempt_id=? AND type IN "
+                                       "('tool/call','tool/result','external/callback_intent') LIMIT 1",
+                                       (attempt_id,)).fetchone())
+                # A preparation crash predates script execution. Only source
+                # scratch is disposable; the isolated attempt and its DB stay.
+                if not preparation_orphan:
+                    from mino_scout.runtime.worker_stop import stopped
+                    if (row["resource_isolated"] or metadata.get("execution_started") not in {"no", "yes"}
+                            or metadata.get("execution_stopped") is not True
+                            or metadata.get("platform") == "web" and metadata.get("browser_closed") is not True
+                            or not stopped(metadata.get("worker_process_stop"))):
+                        return False
                 active_writes = set()
                 for event in db.execute(
                         "SELECT type,data FROM events WHERE attempt_id=? AND type IN ('tool/call','tool/result') ORDER BY seq",
@@ -676,10 +688,19 @@ class RecordStore:
     def _seed_pending(self):
         with self._pending_seed_lock:
             if self._pending_seeded:
-                return
-            for task_id in self._record_tasks():
-                with self._db(task_id, query_only=True) as db:
-                    attempts = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
+                if not self._pending_seed_retry or self._pending_seed_retry[0][0] > time.monotonic():
+                    return
+                candidates = (self._pending_seed_retry.popleft()[1],)
+            else:
+                candidates = self._record_tasks()
+            for task_id in candidates:
+                try:
+                    with self._db(task_id, query_only=True, timeout=.1) as db:
+                        attempts = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    self._pending_seed_retry.append((time.monotonic() + 60, task_id))
+                    logging.getLogger(__name__).warning("Outbox seed skipped shard %r: %s", task_id, type(exc).__name__)
+                    continue
                 self._pending_index.seed(task_id, attempts)
             self._pending_seeded = True
 
@@ -754,37 +775,45 @@ class RecordStore:
 
     def recover(self):
         for task_id in self._record_tasks():
-            with self._db(task_id) as db:
-                ids = [row[0] for row in db.execute("SELECT attempt_id FROM attempts WHERE state NOT IN ('pass','fail','blocked','declined','skipped','cancelled','interrupted')")]
-                pending = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
-            self._pending_index.seed(task_id, pending)
-            for attempt_id in ids:
-                # An in-flight write cannot be proved to have stopped after a crash.
-                with self._db(task_id) as db:
-                    calls = db.execute("SELECT type,data FROM events WHERE attempt_id=? AND type IN ('tool/call','tool/result') ORDER BY seq", (attempt_id,)).fetchall()
-                active = set()
-                for row in calls:
-                    data = json.loads(row["data"])
-                    key = data.get("action_seq")
-                    if row["type"] == "tool/call" and data.get("effect_class") == "write":
-                        active.add(key)
-                    elif row["type"] == "tool/result":
-                        active.discard(key)
-                meta = self.metadata(task_id, attempt_id)
-                debug = meta.get("execution_kind") == "debug"
-                uncertain_scope = bool(meta.get("record_store_id"))
-                if debug:
-                    from mino_scout.runtime import debug_commands
-                    command = debug_commands.current(self, task_id, attempt_id)
-                    if command and command["state"] in {"queued", "running"}:
-                        debug_commands.finish(self, task_id, attempt_id, command["request_id"], {"status": "interrupted", "reason_code": "scout_restarted"})
-                    self.update_metadata(task_id, attempt_id, {"debug_state": "interrupted"})
-                self.finish(task_id, attempt_id, {"status": "interrupted", "reason_code": "scout_restarted",
-                    "summary": "Scout 已重启，未自动重放；最后动作需核验",
-                    "resource_isolated": debug or uncertain_scope or bool(active),
-                    **({"execution_started": "unknown", "execution_stopped": False} if debug or uncertain_scope else {})})
+            try:
+                self._recover_task(task_id)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
+                with self._pending_seed_lock:
+                    self._pending_seed_retry.append((time.monotonic() + 60, task_id))
+                logging.getLogger(__name__).warning("Record recovery skipped shard %r: %s", task_id, type(exc).__name__)
         with self._pending_seed_lock:
             self._pending_seeded = True
+
+    def _recover_task(self, task_id):
+        with self._db(task_id) as db:
+            ids = [row[0] for row in db.execute("SELECT attempt_id FROM attempts WHERE state NOT IN ('pass','fail','blocked','declined','skipped','cancelled','interrupted')")]
+            pending = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
+        self._pending_index.seed(task_id, pending)
+        for attempt_id in ids:
+            # An in-flight write cannot be proved to have stopped after a crash.
+            with self._db(task_id) as db:
+                calls = db.execute("SELECT type,data FROM events WHERE attempt_id=? AND type IN ('tool/call','tool/result') ORDER BY seq", (attempt_id,)).fetchall()
+            active = set()
+            for row in calls:
+                data = json.loads(row["data"])
+                key = data.get("action_seq")
+                if row["type"] == "tool/call" and data.get("effect_class") == "write":
+                    active.add(key)
+                elif row["type"] == "tool/result":
+                    active.discard(key)
+            meta = self.metadata(task_id, attempt_id)
+            debug = meta.get("execution_kind") == "debug"
+            uncertain_scope = bool(meta.get("record_store_id"))
+            if debug:
+                from mino_scout.runtime import debug_commands
+                command = debug_commands.current(self, task_id, attempt_id)
+                if command and command["state"] in {"queued", "running"}:
+                    debug_commands.finish(self, task_id, attempt_id, command["request_id"], {"status": "interrupted", "reason_code": "scout_restarted"})
+                self.update_metadata(task_id, attempt_id, {"debug_state": "interrupted"})
+            self.finish(task_id, attempt_id, {"status": "interrupted", "reason_code": "scout_restarted",
+                "summary": "Scout 已重启，未自动重放；最后动作需核验",
+                "resource_isolated": debug or uncertain_scope or bool(active),
+                **({"execution_started": "unknown", "execution_stopped": False} if debug or uncertain_scope else {})})
 
 
 class Recorder:

@@ -60,6 +60,9 @@ def busy(result):
 
 
 def fixture_worker(_store, _payload, _request, pipe, stop, _connected, _changed, _interrupted, launch, _origin, _legacy_root=None, u2_pipe=None):
+    if isinstance(u2_pipe, tuple):
+        u2_pipe, mail = u2_pipe
+        mail.close()
     if u2_pipe is not None:
         u2_pipe.close()
     assert launch.wait(5)
@@ -221,6 +224,17 @@ def test_direct_claims(core, pool):
         busy(core.execute(direct("contested", "after-late-success")))
         assert not activity.idle("contested"), "IME repair must also respect a quarantined write"
         assert dispatch.call_count == 2
+        from mino_scout.platform.android.u2_broker import BROKER
+        shot = handled(direct("contested", "after-stop-shot", "screenshot"))
+        shot.raw_response["image_base64"] = "fixture"
+        with patch.object(core, "_dispatch", return_value=shot), patch.object(
+                BROKER, "attempt_state", return_value=(False, True)) as backend:
+            assert core.execute(direct("contested", "shot-pending-sdk-proof", "screenshot")).status is EventStatus.PASS
+            backend.assert_called_with("contested", "")
+            busy(core.execute(direct("contested", "sdk-still-uncertain")))
+            backend.return_value = (False, False)
+            assert core.execute(direct("contested", "after-sdk-proof", "screenshot")).status is EventStatus.PASS
+            assert core.execute(direct("contested", "released-after-sdk-proof")).status is EventStatus.PASS
 
     entered.clear()
     release.clear()

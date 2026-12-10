@@ -343,7 +343,7 @@ class MailBroker:
                     continue
 
                 # Socket calls belong only to this group owner and never hold the registry lock.
-                timeout = min(3.0, max(.01, max(i.deadline for i in prepare + waiting) - time.monotonic()))
+                timeout = min(25.0, max(.01, max(i.deadline for i in prepare + waiting) - time.monotonic()))
                 try:
                     if mail is None:
                         host, port, inbox, fingerprint, secret = group.mailbox.credential()
@@ -356,6 +356,10 @@ class MailBroker:
                                 guard=lambda m: _guard(m, timeout), io_timeout=lambda: timeout, stats=phase)
                         finally:
                             del secret
+                    else:
+                        _guard(mail, timeout)
+                        if mail.noop()[0] != "OK":
+                            raise imaplib.IMAP4.error("NOOP failed")
                     phase["phase"] = "select"
                     validity, min_uid = _status(mail, timeout)
                     if prepare:
@@ -382,6 +386,7 @@ class MailBroker:
                                 while len(self._search_after) > 64:
                                     self._search_after.pop(next(iter(self._search_after)))
                             self._poll(group, mail, due_waiting, timeout, phase, validity)
+                    failures = 0
                 except (imaplib.IMAP4.error, OSError, M.MailOtpError) as exc:
                     error, retry = ((str(exc), False) if isinstance(exc, M.MailOtpError)
                                     else M._transport_error(exc, phase.get("phase")))

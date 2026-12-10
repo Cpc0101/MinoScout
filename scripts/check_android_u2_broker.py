@@ -333,6 +333,8 @@ def sdk_single_post():
 
 
 def record_worker(root, payload, req, pipe, stop, connected, changed, interrupted, launch, origin, legacy, u2_pipe):
+    u2_pipe, mail_pipe = u2_pipe
+    mail_pipe.close()
     assert launch.wait(5) and connected.is_set() and not changed.is_set()
     H.bind_worker(u2_pipe, req["device_hint"]["adb_serial"], payload["run_id"], payload["attempt_id"])
     store = RecordStore(Path(root), legacy_root=Path(legacy) if legacy is not None else None)

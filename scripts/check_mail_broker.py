@@ -60,6 +60,9 @@ class FakeMailbox:
             self.max_open = max(self.open, self.max_open)
         return self
 
+    def noop(self):
+        return "OK", []
+
     def status(self, mailbox, fields):
         assert mailbox == "INBOX" and fields == "(UIDVALIDITY UIDNEXT)"
         return "OK", [f"INBOX (UIDVALIDITY {self.epoch} UIDNEXT {self.next_uid})".encode()]
@@ -130,7 +133,7 @@ def read_one(pipe):
 
 
 def worker(pipe, report, index, ready, cancelled):
-    H.bind_worker(pipe, "", f"run-{index}", f"attempt-{index}")
+    H.bind_worker(None, "", f"run-{index}", f"attempt-{index}", mail_pipe=pipe)
     rpc = mail_ipc.client(H.worker_mail_call)
     telemetry = []
     recipient = f"worker{index}@fixture.invalid"

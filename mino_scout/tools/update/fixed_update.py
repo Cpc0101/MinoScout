@@ -117,7 +117,7 @@ def loaded_build():
 
 def receipt(data):
     return {k: data[k] for k in ("operation_id", "state", "build_id", "reason", "phase",
-        "preparation_error", "startup_error", "recovery_error",
+        "execution_started", "preparation_error", "startup_error", "recovery_error", "candidate_exit",
         "running_build_id", "running_version_verified", "previous_build_id", "updated_at") if k in data}
 
 
@@ -317,7 +317,10 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
                 kwargs["start_new_session"] = True
                 subprocess.Popen(args, **kwargs)
         except Exception as exc:
-            write(data, state="failed", reason="独立助手启动失败：" + type(exc).__name__,
+            # Even a helper accepted before a systemd-run timeout must re-read
+            # this terminal fence under our install.lock before touching the node.
+            write(data, state="failed", phase="helper_launch_fenced", execution_started="no",
+                  reason="独立助手启动失败：" + type(exc).__name__,
                   retention={"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": time.time()})
             raise
         return receipt(data)
@@ -549,14 +552,23 @@ def _start_and_verify(data, rollback=False):
 
 def _start_managed_and_verify(data, service, *, rollback):
     from mino_scout.service import read_pid
-    from mino_scout.tools.keep_alive.process_control import request_local_stop, stop_requested_for
+    from mino_scout.tools.keep_alive.process_control import stop_requested_for
 
     opid = data["operation_id"]
     if stop_requested_for(data["parent_pid"], data["parent_created"]):
         raise RuntimeError("Scout 已收到本机停止请求，未自动重启服务")
-    requested_at = service.start()
-    deadline = time.monotonic() + 120
+    # A rapid crash loop can exhaust systemd's StartLimitBurst. The same
+    # service must be rearmed before starting the verified previous binary.
+    if rollback and service.systemd:
+        subprocess.run(service.command("reset-failed"), check=False, capture_output=True, timeout=15)
+    start_error = None
+    try:
+        requested_at = service.bootstrap() if not service.systemd and data.get("service_booted_out") else service.start()
+    except subprocess.CalledProcessError as exc:
+        start_error = exc
+    deadline = time.monotonic() + (120 if start_error is None else 0)
     candidate = None
+    candidate_exited = False
     while time.monotonic() < deadline:
         if candidate is None:
             pid = read_pid()
@@ -565,7 +577,11 @@ def _start_managed_and_verify(data, service, *, rollback):
                     process = psutil.Process(pid)
                     created = process.create_time()
                     old = (pid, created) == (data["parent_pid"], data["parent_created"])
-                    if not old and created >= requested_at - 0.05 and service.owns(pid):
+                    # Linux /proc/stat btime (psutil.create_time's origin) is
+                    # integer seconds. Ownership and original parent identity
+                    # are checked separately from this rounded start bound.
+                    slack = 1.05 if service.systemd else .05
+                    if not old and created >= requested_at - slack and service.owns(pid):
                         candidate = (process, created)
                         with lock():
                             write(read(opid), child_pid=pid, child_created=created)
@@ -577,19 +593,21 @@ def _start_managed_and_verify(data, service, *, rollback):
                 return True
             try:
                 if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+                    candidate_exited = True
                     break
             except psutil.NoSuchProcess:
+                candidate_exited = True
                 break
         time.sleep(.4)
-    if service.systemd:
-        # Stop the unit before rollback; a failed child may already be queued
-        # for restart by Restart=on-failure.
-        subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=30)
-    elif candidate is not None:
-        process, created = candidate
-        if process.is_running() and process.create_time() == created and service.owns(process.pid):
-            request_local_stop(process.pid)
-            process.wait(timeout=30)
+    if candidate_exited and not rollback:
+        with lock():
+            write(read(opid), candidate_exit={"pid": candidate[0].pid, "created_at": candidate[1],
+                                              "observed_at": time.time(), "service_owner": service.kind})
+    # Disable KeepAlive / Restart=on-failure before touching the installed bin.
+    subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=30)
+    if not service.systemd:
+        with lock():
+            write(read(opid), service_booted_out=True)
     if service.main_pid():
         raise RuntimeError("服务进程未确认停止，不切换安装目录")
     _startup_failure(opid, "服务未完成连接及运行版本核验", rollback)

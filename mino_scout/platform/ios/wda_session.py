@@ -560,7 +560,10 @@ def _devicectl_devices() -> list[dict[str, Any]]:
         if fresh is not None and observed >= _DEVICE_LIST_RETRY_AT:
             return fresh
         if _DEVICE_LIST_INFLIGHT:
-            _DEVICE_LIST_LOCK.wait_for(lambda: not _DEVICE_LIST_INFLIGHT, timeout=.25)
+            stale = _inventory_snapshot_locked(observed, stale=True)
+            if stale is not None:
+                return stale
+            _DEVICE_LIST_LOCK.wait_for(lambda: not _DEVICE_LIST_INFLIGHT, timeout=_DEVICE_LIST_TIMEOUT_SEC + .5)
             observed = time.monotonic()
             fresh = _inventory_snapshot_locked(observed, stale=False)
             if not _DEVICE_LIST_INFLIGHT and fresh is not None and observed >= _DEVICE_LIST_RETRY_AT:

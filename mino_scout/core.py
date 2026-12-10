@@ -26,7 +26,7 @@ from typing import Any, Optional
 from mino_scout.server_comm import protocol as P
 from mino_scout import screen as SCREEN
 from mino_scout.executors.base import DeviceRef, Executor, make_event_result, now_iso
-from mino_scout.platform.android.device_activity import activity as android_device_activity
+from mino_scout.platform.android.device_activity import activity as android_device_activity, native_activity, native_key
 from mino_scout.platform.android.ime_activity import activity as android_ime_activity
 from mino_scout.tools.keep_alive.log import SLog, current_run_id, current_step_idx
 from mino_scout.router import Router
@@ -164,7 +164,8 @@ class ScoutCore:
         # Playwright sync API binds to its thread. One shared Web lane maps to
         # exactly one single-worker shard; run/debug/script/v5 never get extra pools.
         from mino_scout.platform.web.web_v5 import WebV5Runtime
-        self._web_v5 = WebV5Runtime(terminal_fence=lambda run: self._requests.stopped(run).get("state") == "terminal")
+        self._web_v5 = WebV5Runtime(terminal_fence=lambda run: self._requests.stopped(run).get("state") == "terminal",
+                                    retain_terminal=lambda run, reason: self._requests.stop(run, reason, {}, terminal=True))
         self._pw_shard_count = len(self._web_v5.lanes)
         self._pw_shards = [
             ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"scout-pw-{i}")
@@ -496,15 +497,23 @@ class ScoutCore:
                 raise
         else:
             serial = _android_execute_serial(req, node_id=self.node_id)
-            if serial:
-                android_claim = android_device_activity.claim(serial)
+            native = (req.platform in {"ios", "mac", "win"}
+                      and not _canonical_cap(req.capability_id).startswith(("node.", "plugin."))
+                      and req.capability_id not in {"probe", "cancel_run", "write_stop_status"})
+            if serial or native:
+                registry = native_activity if native else android_device_activity
+                key_sn = native_key(req.platform, req.device_id or req.sn, req.device_hint) if native else serial
+                android_claim = registry.claim(key_sn, observation=req.capability_id in {"screenshot", "hierarchy", "probe_device_state"})
                 if android_claim is None:
                     result = make_event_result(_event_from_execute(req), status=EventStatus.BLOCKED,
-                        executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="Android 设备正在使用或已隔离",
+                        executor_used="core", started_at=now_iso(), elapsed_ms=0, summary="设备正在使用或已隔离",
                         raw_response={"execution": {"execution_started": "no", "phase": "admission",
                                                      "reason_code": "resource_busy"}})
                     finish(result)
                     return result
+                if serial and not native and android_claim.previous is None:
+                    from mino_scout.platform.android.u2_broker import BROKER
+                    android_claim.backend_state = lambda: BROKER.attempt_state(serial, "")
             try:
                 fut = pool.submit(self._execute_body, req)
             except BaseException:
@@ -517,10 +526,14 @@ class ScoutCore:
         # Only actual worker completion releases the in-flight identity. A caller
         # timing out does not prove that the action stopped.
         def completed(future):
+            observed = False
             isolate_device = android_write and not future.cancelled()
             try:
                 value = future.result()
                 if android_claim is not None:
+                    observed = value.status is EventStatus.PASS and bool(
+                        value.raw_response.get("image_base64") if req.capability_id == "screenshot" else
+                        value.raw_response.get("hierarchy_text") if req.capability_id == "hierarchy" else False)
                     control = value.raw_response.get("execution_control")
                     started = execution_started(value.raw_response)
                     isolate_device = ((isinstance(control, dict) and control.get("resource_isolated") is True)
@@ -537,9 +550,9 @@ class ScoutCore:
                     self._web_v5.quarantine_external(lane_key)
             finally:
                 if android_claim is not None:
-                    android_claim.worker_finished(isolated=isolate_device)
+                    android_claim.worker_finished(isolated=isolate_device, observed=observed)
         fut.add_done_callback(completed)
-        caller_isolation = android_write
+        caller_isolation = android_write or bool(android_claim and android_claim.previous)
         try:
             result = fut.result(timeout=timeout)
             caller_isolation = False

@@ -12,3 +12,16 @@
 两种入口互斥；均需 `--task-id` 和 `--output`。根目录必须是真实目录，目标必须是根目录之外的新文件。用 `mino-scout records export --help` 查看参数。源内容仍为敏感取证材料，目标文件不会脱敏；不要把完整快照提交到脚本仓库。
 
 2026-12-02 现场验证：用源码 CLI 的 `--records-root` 导出 `CR261202083731108` 成功，快照包含 1 个 attempt，114585600 字节。该验证不是当前冻结安装版已经提供此命令的证明；发布版支持需随修复 build 验证。
+
+### 查询与重送永久拒绝的摘要
+
+Scout 对经过请求身份校验的 Nexus 明确拒绝（例如 `record_terminal_conflict`）隔离对应 attempt 的**精确摘要版本**。断线、超时、暂时找不到原记录、未知错误和不匹配的回复均不会当作永久拒绝。隔离不是 ACK，不改变测试结果，不删除本地事件和附件。
+
+先从日志定位 task，检查原拒绝原因、节点归属和走的记录库，修正绑定或兼容性后再用同一账号的原记录重送：
+
+```sh
+mino-scout records dead-letters --account-profile "$PROFILE" --task-id "$TASK"
+mino-scout records redrive --account-profile "$PROFILE" --task-id "$TASK" --attempt-id "$ATTEMPT" --version "$VERSION"
+```
+
+`summary_requeued` 仅表示已重新入队，应等待 Nexus ACK；不会重放设备命令。已被较新版本替代、已确认或不存在的摘要不能重送。也可使用 `--records-root` 指定原**活动**记录根；存在旧记录分片时请用 `--account-profile` 让重送唤醒当前 daemon 的索引。

@@ -2,6 +2,8 @@
 """Offline wire compatibility and managed update/restart handoff contracts."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import asyncio
 import io
 import json
@@ -156,6 +158,41 @@ def verify_build():
     assert (verified["child_pid"], verified["child_created"]) == (pid, created)
 
 
+def late_helper(root):
+    opid = "launch-fence-fixture"
+    binary = root / "bin"
+    identity = {"build_id": "old-build", "source_commit": "1" * 40, "dirty": False}
+    (binary / "app/mino_scout").mkdir(parents=True)
+    (binary / ("mino-scout.exe" if os.name == "nt" else "mino-scout")).touch()
+    (binary / "app/mino_scout/BUILD.json").write_text(json.dumps(identity))
+    started = threading.Event()
+    raced = []
+    read_operation = F.read
+
+    def read(operation):
+        result = read_operation(operation)
+        if operation == opid and result and result["state"] == "installing":
+            started.set()
+        return result
+
+    with ThreadPoolExecutor(1) as pool:
+        def lost_ack(*args, **kwargs):
+            raced.append(pool.submit(F.helper, opid))
+            assert started.wait(3), "helper did not load the pre-fence receipt"
+            raise subprocess.TimeoutExpired("accepted-helper", 10)
+
+        with patch("mino_scout.config.development", return_value=False), patch.object(service, "read_pid", return_value=0), \
+             patch.object(F, "read", side_effect=read), patch.object(F, "loaded_build", return_value=identity), \
+             patch.object(F, "fixed_url", return_value="https://fixture.invalid/v1/manifest.json"), \
+             patch.object(subprocess, "Popen", side_effect=lost_ack), patch.object(F, "_wait_parent") as mutation:
+            rejected(subprocess.TimeoutExpired, F.submit, opid, "candidate", release_tag="v1")
+            assert raced[0].result(5) == 0
+            result = F.status(opid)
+            assert (result["state"], result["phase"], result["execution_started"]) == ("failed", "helper_launch_fenced", "no")
+            assert not read_operation(opid).get("helper_started")
+            mutation.assert_not_called()
+
+
 def forced_stop_exit(root):
     from mino_scout.runtime import service_logs
 
@@ -178,5 +215,6 @@ if __name__ == "__main__":
         with patch.dict(os.environ, {"MINO_SCOUT_HOME": temp, "MINO_SCOUT_DEV_HOME": temp}):
             handoff(Path(temp))
             verify_build()
+            late_helper(Path(temp))
             forced_stop_exit(Path(temp))
     print("PASS: legacy v2 roundtrip, strict version mismatch, additive feature baseline, managed stop/reexec/update build verification")

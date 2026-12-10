@@ -43,6 +43,7 @@ _DEVICE_TOMBSTONE_MAX = 64
 _MAX_FRAME_BYTES = 32 * 1024 * 1024
 _WAIT_CAPABILITIES = frozenset({"record.wait", "debug.wait"})
 _CONTROL_CAPABILITIES = frozenset({
+    "node.stop", "node.restart", "node.update", "node.sleep", "node.wake", "node.log_tail", "stop", "restart",
     "cancel_run", "write_stop_status", "record.cancel", "record.status",
     "record.resource_status", "debug.cancel", "debug.close", "debug.status",
 })
@@ -361,10 +362,17 @@ class NodeTransport:
             # REGISTER 要等 REGISTERED 应答，而应答只能由接收循环派发；
             # 反过来写会死等到超时，且一条帧都处理不到。
             recv = asyncio.create_task(self._recv_loop(ws))
+            register = asyncio.create_task(self._register())
             stopper = asyncio.create_task(self._stop.wait())
             hb: Optional[asyncio.Task] = None
             try:
-                await self._register()
+                done, _ = await asyncio.wait({register, recv, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                if recv in done:
+                    await recv
+                    return
+                if stopper in done:
+                    return
+                await register
                 hb = asyncio.create_task(self._heartbeat_loop())
                 done, _pending = await asyncio.wait(
                     {recv, stopper, hb}, return_when=asyncio.FIRST_COMPLETED,
@@ -386,7 +394,7 @@ class NodeTransport:
                     raise
                 SLog.i(TAG, "Nexus 正在重启，连接关闭后将自动重连")
             finally:
-                connection_tasks = [task for task in (hb, recv, stopper) if task is not None]
+                connection_tasks = [task for task in (hb, register, recv, stopper) if task is not None]
                 for task in connection_tasks:
                     if not task.done():
                         task.cancel()
@@ -1110,12 +1118,18 @@ class NodeTransport:
             try:
                 response = await self._request(P.MsgType.EXECUTE, request, timeout=2)
                 result = getattr(response, "payload", None)
-                if result is None or str(getattr(result.status, "value", result.status)) != "pass":
-                    SLog.w(TAG, f"record.sync pending task={summary['task_id']} attempt={summary['attempt_id']} "
-                           f"version={summary['summary_version']} cause={'no_reply' if result is None else 'rejected'}")
+                if result is None:
                     return
                 from mino_scout.server_comm.nexus_link import validate_reply
                 validate_reply(request, result)
+                if str(getattr(result.status, "value", result.status)) != "pass":
+                    from mino_scout.runtime.record_dead_letters import PERMANENT, quarantine
+                    code = (result.data or {}).get("reason_code")
+                    if (result.executor_used == "nexus" and isinstance(code, str) and code in PERMANENT
+                            and await asyncio.to_thread(quarantine, records.store, summary, code)):
+                        SLog.w(TAG, f"record.sync quarantined task={summary['task_id']} attempt={summary['attempt_id']} "
+                               f"version={summary['summary_version']} cause={code}")
+                    return
                 ack = dict(result.data or {})
                 if (ack.get("attempt_id") == summary["attempt_id"]
                         and type(ack.get("ack_version")) is int

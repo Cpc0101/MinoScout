@@ -204,6 +204,10 @@ class ScriptWorkspace:
                 json.dump(marker, stream, sort_keys=True, separators=(",", ":"))
                 stream.flush()
                 os.fsync(stream.fileno())
+            # The worker must replace this durable preparation fence before
+            # executing any checkout code. An absent/old fence proves nothing.
+            store.update_metadata(task_id, attempt_id, {"scratch_checkout": {
+                "workspace_id": workspace_id, "phase": "preparing"}})
             return cls(path, fd, marker)
         except BaseException:
             _unlock_close(fd)
@@ -284,7 +288,9 @@ def collect(store, owner_user_id: str, *, now: float | None = None, batch_limit:
         return removed
     try:
         try:
-            candidates = sorted(root.iterdir(), key=lambda p: p.name)
+            os.lseek(janitor_fd, 0, os.SEEK_SET)
+            cursor = os.read(janitor_fd, 256).strip(b"\0").decode("ascii", "ignore")
+            candidates = sorted(root.iterdir(), key=lambda p: (p.name <= cursor, p.name))
         except OSError:
             return removed
         for path in candidates:
@@ -293,6 +299,7 @@ def collect(store, owner_user_id: str, *, now: float | None = None, batch_limit:
             if not _LEAF.fullmatch(path.name):
                 continue
             examined += 1
+            cursor = path.name
             try:
                 if not _contained_leaf(root, path):
                     continue
@@ -311,7 +318,9 @@ def collect(store, owner_user_id: str, *, now: float | None = None, batch_limit:
                         continue
                     safe = getattr(store, "script_workspace_gc_safe", None)
                     if not callable(safe) or not safe(marker["task_id"], marker["attempt_id"], owner_user_id,
-                                                       marker["record_store_id"]):
+                                                       marker["record_store_id"], workspace_id=path.name,
+                                                       checkout_only=all(child.name in {_LOCK, _MARKER, "source"}
+                                                                         for child in path.iterdir())):
                         continue
                     _unlock_close(fd)
                     fd = None
@@ -323,6 +332,10 @@ def collect(store, owner_user_id: str, *, now: float | None = None, batch_limit:
                     _unlock_close(fd)
             except (OSError, ValueError, TypeError):
                 continue
+        if examined:
+            os.lseek(janitor_fd, 0, os.SEEK_SET)
+            os.write(janitor_fd, cursor.encode("ascii"))
+            os.ftruncate(janitor_fd, len(cursor))
     finally:
         _unlock_close(janitor_fd)
     return removed

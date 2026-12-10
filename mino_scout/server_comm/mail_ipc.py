@@ -44,6 +44,7 @@ class JobMail:
         if not isinstance(account_id, str) or not 0 < len(account_id) <= 320 or not _address(address):
             return
         policy = policy if isinstance(policy, dict) else {}
+        policy = {key: value for key, value in policy.items() if value is not None}
         with self._lock:
             if not self._live():
                 return
@@ -55,6 +56,7 @@ class JobMail:
                 inbox = policy.get("otp_inbox_address", "")
                 wait = policy.get("otp_max_wait_ms", 30_000)
                 mode = policy.get("otp_mode", "auto")
+                mode = mode.strip().lower() if isinstance(mode, str) else None
                 if ((inbox and not _address(inbox)) or type(wait) is not int or not 1 <= wait <= 90_000
                         or mode not in {"auto", "gmail"} or data.get("otp") or policy.get("otp_fixed")):
                     return

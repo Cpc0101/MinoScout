@@ -18,7 +18,7 @@ from dataclasses import asdict
 from multiprocessing.connection import wait as wait_for_process
 from pathlib import Path
 
-from mino_scout.platform.android.device_activity import activity as android_device_activity
+from mino_scout.platform.android.device_activity import activity as android_device_activity, native_activity, native_key
 from mino_scout.platform.android.ime_activity import activity as android_ime_activity
 from mino_scout.platform.android.script import device_serial as android_device_serial
 from mino_scout.platform.android.u2_broker import BROKER as android_u2, serve_worker as serve_android_u2
@@ -115,6 +115,7 @@ def run_legacy(core, req):
 
 
 class ScriptRecords:
+    _admission_locks = tuple(threading.RLock() for _ in range(256))
     def __init__(self, core, store, owner, profile, *, origin=None):
         self.core, self.store, self.owner, self.profile = core, store, owner, profile
         from mino_scout.runtime.storage_scope import authenticated
@@ -217,7 +218,7 @@ class ScriptRecords:
             return {**scope, "owner_user_id": self.owner,
                     P.SCRIPT_STORE_KEY: self.store.admission_store_id(scope["task_id"])}
         if capability == "record.cancel" and params.get(P.SCRIPT_ADMISSION_KEY) is True:
-            with self.lock:
+            with self._admission_locks[hash(params.get("attempt_id")) % len(self._admission_locks)]:
                 if self.store.preaccept_cancel(identifier(params.get("task_id")), identifier(params.get("attempt_id")),
                                                identifier(params.get("session_id")), self.owner, expected_store_id=store_id):
                     return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", params)
@@ -464,7 +465,7 @@ class ScriptRecords:
             return self._admit(req, payload, timeout, metadata, digest, store_id, serial, admitted)
 
     def _admit(self, req, payload, timeout, metadata, digest, store_id, android_serial, ime_admitted):
-        with self.lock:
+        with self._admission_locks[hash(payload.attempt_id) % len(self._admission_locks)]:
             if self.closed:
                 raise ValueError("record_unavailable")
             existing = self.store.existing(payload.task_id, payload.attempt_id, digest, expected_store_id=store_id)
@@ -479,13 +480,14 @@ class ScriptRecords:
             summary, created = self.store.create(payload.task_id, payload.attempt_id, metadata, digest, expected_store_id=store_id)
             if not created:
                 return summary
-            pending = self._admitting.get(payload.attempt_id)
-            active_owner = self.jobs.get(payload.attempt_id, {}).get("task_id") or (pending[0] if pending else None)
+            with self.lock:
+                pending = self._admitting.get(payload.attempt_id)
+                active_owner = self.jobs.get(payload.attempt_id, {}).get("task_id") or (pending[0] if pending else None)
+                conflicts = any(job["sn"] == payload.sn for job in self.jobs.values())
             if active_owner and active_owner != payload.task_id:
                 return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked",
                     "reason_code": "attempt_identity_conflict", "summary": "执行标识已被其他任务占用",
                     "execution_started": "no", "failure_stage": "admission"})
-            conflicts = [job for job in self.jobs.values() if job["sn"] == payload.sn]
             if asleep:
                 return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked", "reason_code": "scout_asleep",
                     "summary": "节点正在休眠", "execution_started": "no", "failure_stage": "admission"})
@@ -495,7 +497,8 @@ class ScriptRecords:
                     "execution_started": "no", "failure_stage": "admission"})
 
             admission = (payload.task_id, payload.run_id, threading.Event())
-            self._admitting[payload.attempt_id] = admission
+            with self.lock:
+                self._admitting[payload.attempt_id] = admission
         try:
             return self._launch_admitted(req, payload, timeout, summary,
                                          cancel_event=admission[2], android_serial=android_serial)
@@ -505,7 +508,7 @@ class ScriptRecords:
                     self._admitting.pop(payload.attempt_id, None)
 
     def _submit_deferred_web(self, req, payload, timeout, metadata, digest, store_id):
-        # Caller holds the manager lock across the nonblocking claim and durable admission.
+        # Caller holds only the attempt stripe across the nonblocking claim and durable admission.
         task_id, attempt_id = payload.task_id, payload.attempt_id
         if self.store.preaccept_cancelled(task_id, attempt_id, payload.session_id, self.owner, expected_store_id=store_id):
             return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", metadata)
@@ -545,8 +548,8 @@ class ScriptRecords:
             claim_state, lane_index, refused = self._claim_web_lane(payload, timeout, cancel_event)
             if refused is not None:
                 return refused
+        current = self.store.status(payload.task_id, payload.attempt_id)
         with self.lock:
-            current = self.store.status(payload.task_id, payload.attempt_id)
             active = self.jobs.get(payload.attempt_id)
             reason = ("cancelled" if current.get("cancel_requested") or (self.closed and cancel_event is not None) else
                       "record_unavailable" if self.closed else
@@ -554,114 +557,138 @@ class ScriptRecords:
                       "attempt_identity_conflict" if active else
                       "resource_busy" if getattr(self.core, "_update_busy", False)
                       or (payload.platform != "web" and any(job["sn"] == payload.sn for job in self.jobs.values())) else "")
-            if reason or current.get("sealed"):
-                if lane_key and claim_state == "created":
-                    self.core._web_v5.release_external(lane_key)
-                if current.get("sealed"):
-                    return current
-                if reason == "cancelled" and not current.get("cancel_requested"):
-                    try:
-                        self.store.cancel(payload.task_id, payload.attempt_id, timeout=.1)
-                    except (OSError, sqlite3.Error, ValueError, RuntimeError):
-                        pass  # The no-start terminal cancellation below is still authoritative.
-                return self.store.finish(payload.task_id, payload.attempt_id, {
-                    "status": "cancelled" if reason == "cancelled" else "blocked", "reason_code": reason,
-                    "summary": "执行前准入已失效", "execution_started": "no", "failure_stage": "admission"})
-            process = parent_pipe = child_pipe = u2_parent = u2_child = job = None
-            device_claim = None
-            if payload.platform == "android":
-                device_claim = android_device_activity.claim(android_serial)
-                if device_claim is None:
-                    return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked",
-                        "reason_code": "resource_busy", "summary": "Android 设备正在使用或已隔离",
-                        "execution_started": "no", "failure_stage": "admission"})
-            try:
-                ctx = multiprocessing.get_context("spawn")
-                stop = ctx.Event()
-                connected = ctx.Event()
-                connection_changed = ctx.Event()
-                connection_interrupted = ctx.Event()
-                if self._connection_generation:
-                    connected.set()
-                else:
-                    connection_changed.set()
-                launch = ctx.Event()
-                parent_pipe, child_pipe = ctx.Pipe()
-                worker_args = (str(self.store.root), asdict(payload), asdict(req), child_pipe, stop, connected,
-                               connection_changed, connection_interrupted, launch, self.origin)
-                u2_parent, u2_child = ctx.Pipe()
-                worker_args += (str(self.store.legacy_root) if self.store.legacy_root is not None else None, u2_child)
-                process = ctx.Process(target=_worker, args=worker_args, daemon=True,
-                                      name="scout-script-" + payload.attempt_id[:16])
-                job = {"task_id": payload.task_id, "attempt_id": payload.attempt_id, "run_id": payload.run_id,
-                       "session_id": payload.session_id, "case_id": payload.case_id,
-                       "sn": payload.sn, "platform": payload.platform, "execution_kind": payload.execution_kind,
-                       "stop": stop, "connected": connected, "connection_changed": connection_changed,
-                       "connection_interrupted": connection_interrupted,
-                       "launch": launch, "process": process, "lane_key": lane_key,
-                       "lane_index": lane_index, "claim_state": claim_state, "android_serial": android_serial,
-                       "android_claim": device_claim}
-                # Process.start drops its args; named semaphores must survive child unpickling.
-                self.jobs[payload.attempt_id] = job
-                process.start()
-                child_pipe.close()
-                if u2_child is not None:
-                    u2_child.close()
-                from mino_scout.runtime.worker_stop import WorkerTree
-                job["tree"] = WorkerTree(process.pid, contain=True)
-                if os.name == "nt" and job["tree"].job is None:
-                    raise RuntimeError("worker_containment_unavailable")
-                if u2_parent is not None:
-                    broker_closed = job["u2_closed"] = threading.Event()
-                    debug_cancel = job["u2_debug_cancel"] = threading.Event()
-                    process_exit = process.sentinel
-                    life_deadline = (float("inf") if payload.execution_kind == "debug" else time.monotonic() + timeout)
-
-                    def broker_stopped():
-                        return (self.closed or broker_closed.is_set() or stop.is_set()
-                                or time.monotonic() >= life_deadline or bool(wait_for_process([process_exit], timeout=0)))
-
-                    def allow_mail():
-                        return (not broker_stopped() and connected.is_set() and not connection_changed.is_set()
-                                and not debug_cancel.is_set())
-                    mail = job["mail"] = JobMail(self.core, owner=self.owner, origin=self.origin,
-                                                 run_id=payload.run_id, task_id=payload.task_id,
-                                                 attempt_id=payload.attempt_id, live=allow_mail)
-
-                    threading.Thread(
-                        target=serve_android_u2, kwargs=dict(pipe=u2_parent, serial=android_serial,
-                            run_id=payload.run_id, attempt_id=payload.attempt_id, stopped=broker_stopped,
-                            write_allowed=lambda: connected.is_set() and not connection_changed.is_set()
-                            and not debug_cancel.is_set(), mail=mail), daemon=True, name="scout-script-local-rpc",
-                    ).start()
-                launch.set()
-                worker = threading.Thread(target=self._monitor, args=(job, parent_pipe, timeout), daemon=True, name="scout-script-monitor")
-                job["monitor"] = worker
-                worker.start()
-            except Exception as exc:
-                self.jobs.pop(payload.attempt_id, None)
-                if job is not None and "u2_closed" in job:
-                    job["u2_closed"].set()
-                    if job.get("mail") is not None:
-                        job["mail"].close()
-                for endpoint in (parent_pipe, child_pipe, u2_parent, u2_child):
-                    if endpoint is not None:
-                        endpoint.close()
-                started = process is not None and process.pid is not None
+        if reason or current.get("sealed"):
+            if lane_key and claim_state == "created":
+                self.core._web_v5.release_external(lane_key)
+            if current.get("sealed"):
+                return current
+            if reason == "cancelled" and not current.get("cancel_requested"):
                 try:
-                    if started:
-                        _terminate(process)
-                finally:
-                    if device_claim is not None:
-                        device_claim.settle(isolated=started)
-                if lane_key and claim_state == "created":
-                    if started:
-                        self.core._web_v5.quarantine_external(lane_key)
-                    else:
-                        self.core._web_v5.release_external(lane_key)
-                return self.store.finish(payload.task_id, payload.attempt_id, {"status": "fail", "reason_code": "worker_start_failed",
-                    "summary": type(exc).__name__, "execution_started": "no", "failure_stage": "admission",
-                    "resource_isolated": bool(started)})
+                    self.store.cancel(payload.task_id, payload.attempt_id, timeout=.1)
+                except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                    pass  # The no-start terminal cancellation below is still authoritative.
+            return self.store.finish(payload.task_id, payload.attempt_id, {
+                "status": "cancelled" if reason == "cancelled" else "blocked", "reason_code": reason,
+                "summary": "执行前准入已失效", "execution_started": "no", "failure_stage": "admission"})
+        process = parent_pipe = child_pipe = u2_parent = u2_child = mail_parent = mail_child = job = None
+        device_claim = None
+        if payload.platform in {"android", "mac", "win", "ios"}:
+            registry = android_device_activity if payload.platform == "android" else native_activity
+            key_sn = android_serial if payload.platform == "android" else native_key(payload.platform, payload.sn, req.device_hint)
+            device_claim = registry.claim(key_sn)
+            if device_claim is None:
+                return self.store.finish(payload.task_id, payload.attempt_id, {"status": "blocked",
+                    "reason_code": "resource_busy", "summary": "设备正在使用或已隔离",
+                    "execution_started": "no", "failure_stage": "admission"})
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            stop = ctx.Event()
+            connected = ctx.Event()
+            connection_changed = ctx.Event()
+            connection_interrupted = ctx.Event()
+            launch = ctx.Event()
+            parent_pipe, child_pipe = ctx.Pipe()
+            worker_args = (str(self.store.root), asdict(payload), asdict(req), child_pipe, stop, connected,
+                           connection_changed, connection_interrupted, launch, self.origin)
+            u2_parent, u2_child = ctx.Pipe()
+            mail_parent, mail_child = ctx.Pipe()
+            desktop_identity = None
+            if payload.platform in {"mac", "win"}:
+                from mino_scout.executors.desktop import get_desktop_runtime
+                desktop_identity = get_desktop_runtime().worker_identity()
+            worker_args += (str(self.store.legacy_root) if self.store.legacy_root is not None else None, (u2_child, mail_child))
+            if desktop_identity is not None:
+                worker_args += (desktop_identity,)
+            process = ctx.Process(target=_worker, args=worker_args, daemon=True,
+                                  name="scout-script-" + payload.attempt_id[:16])
+            job = {"task_id": payload.task_id, "attempt_id": payload.attempt_id, "run_id": payload.run_id,
+                   "session_id": payload.session_id, "case_id": payload.case_id,
+                   "sn": payload.sn, "platform": payload.platform, "execution_kind": payload.execution_kind,
+                   "stop": stop, "connected": connected, "connection_changed": connection_changed,
+                   "connection_interrupted": connection_interrupted,
+                   "launch": launch, "process": process, "lane_key": lane_key,
+                   "lane_index": lane_index, "claim_state": claim_state, "android_serial": android_serial,
+                   "android_claim": device_claim}
+            # Process.start drops its args; named semaphores must survive child unpickling.
+            job["launch_done"] = threading.Event()
+            with self.lock:
+                if (self.closed or (payload.platform != "web" and
+                                    any(j["sn"] == payload.sn for j in self.jobs.values()))):
+                    raise RuntimeError("worker_admission_changed")
+                (connected if self._connection_generation else connection_changed).set()
+                self.jobs[payload.attempt_id] = job
+            process.start()
+            child_pipe.close()
+            if u2_child is not None:
+                u2_child.close()
+                mail_child.close()
+            from mino_scout.runtime.worker_stop import WorkerTree
+            job["tree"] = WorkerTree(process.pid, contain=True)
+            if os.name == "nt" and job["tree"].job is None:
+                raise RuntimeError("worker_containment_unavailable")
+            if u2_parent is not None:
+                broker_closed = job["u2_closed"] = threading.Event()
+                debug_cancel = job["u2_debug_cancel"] = threading.Event()
+                process_exit = process.sentinel
+                life_deadline = (float("inf") if payload.execution_kind == "debug" else time.monotonic() + timeout)
+
+                def broker_stopped():
+                    return (self.closed or broker_closed.is_set() or stop.is_set()
+                            or time.monotonic() >= life_deadline or bool(wait_for_process([process_exit], timeout=0)))
+
+                def allow_mail():
+                    return (not broker_stopped() and connected.is_set() and not connection_changed.is_set()
+                            and not debug_cancel.is_set())
+                mail = job["mail"] = JobMail(self.core, owner=self.owner, origin=self.origin,
+                                             run_id=payload.run_id, task_id=payload.task_id,
+                                             attempt_id=payload.attempt_id, live=allow_mail)
+
+                threading.Thread(
+                    target=serve_android_u2, kwargs=dict(pipe=u2_parent, serial=android_serial,
+                        run_id=payload.run_id, attempt_id=payload.attempt_id, stopped=broker_stopped,
+                        write_allowed=lambda: connected.is_set() and not connection_changed.is_set()
+                        and not debug_cancel.is_set()), daemon=True, name="scout-script-u2-rpc",
+                ).start()
+                threading.Thread(
+                    target=serve_android_u2, kwargs=dict(pipe=mail_parent, serial=android_serial,
+                        run_id=payload.run_id, attempt_id=payload.attempt_id, stopped=broker_stopped,
+                        write_allowed=lambda: False, mail=mail, mail_only=True), daemon=True, name="scout-script-mail-rpc",
+                ).start()
+            if self.closed or (cancel_event is not None and cancel_event.is_set()) or self.store.cancelled(payload.task_id, payload.attempt_id):
+                stop.set()
+            launch.set()
+            worker = threading.Thread(target=self._monitor, args=(job, parent_pipe, timeout), daemon=True, name="scout-script-monitor")
+            job["monitor"] = worker
+            worker.start()
+        except Exception as exc:
+            with self.lock:
+                if self.jobs.get(payload.attempt_id) is job:
+                    self.jobs.pop(payload.attempt_id, None)
+            if job is not None and "u2_closed" in job:
+                job["u2_closed"].set()
+                if job.get("mail") is not None:
+                    job["mail"].close()
+            for endpoint in (parent_pipe, child_pipe, u2_parent, u2_child, mail_parent, mail_child):
+                if endpoint is not None:
+                    endpoint.close()
+            started = process is not None and process.pid is not None
+            try:
+                if started:
+                    _terminate(process)
+            finally:
+                if device_claim is not None:
+                    device_claim.settle(isolated=started)
+            if lane_key and claim_state == "created":
+                if started:
+                    self.core._web_v5.quarantine_external(lane_key)
+                else:
+                    self.core._web_v5.release_external(lane_key)
+            return self.store.finish(payload.task_id, payload.attempt_id, {"status": "fail", "reason_code": "worker_start_failed",
+                "summary": type(exc).__name__, "execution_started": "no", "failure_stage": "admission",
+                "resource_isolated": bool(started)})
+        finally:
+            if job is not None and "launch_done" in job:
+                job["launch_done"].set()
         return summary
 
     def _revalidate(self, job, timeout):
@@ -882,7 +909,18 @@ class ScriptRecords:
                 if (device_claim := job.get("android_claim")) is not None:
                     settled = (terminal_recorded and not process.is_alive() and not outcome.get("resource_isolated")
                                and tree_stopped(stop_proof))
-                    device_claim.settle(isolated=not settled)
+                    stopped = bool(tree_stopped(stop_proof) and not process.is_alive())
+                    backend_state = None
+                    if job["platform"] == "android":
+                        serial, attempt = job["android_serial"], job["attempt_id"]
+                        backend_state = lambda: android_u2.attempt_state(serial, attempt)
+                    if job["platform"] in {"mac", "win"}:
+                        from mino_scout.executors.desktop import get_desktop_runtime
+                        # The new generation inherits a read-before-write barrier;
+                        # keep exclusive device ownership only for unproved workers.
+                        get_desktop_runtime().retire_worker(uncertain=not settled)
+                        settled = stopped
+                    device_claim.settle(isolated=not settled, stopped=stopped, backend_state=backend_state)
 
     def active(self):
         with self.lock:
@@ -920,8 +958,9 @@ class ScriptRecords:
             attempts = {(job["task_id"], job["attempt_id"]) for job in self.jobs.values() if job["run_id"] == run_id}
             attempts.update((task_id, attempt_id) for attempt_id, (task_id, rid, _) in self._admitting.items()
                             if rid == run_id)
-            for task_id, attempt_id in attempts:
-                self.store.cancel(task_id, attempt_id)
+        for task_id, attempt_id in attempts:
+            self.store.cancel(task_id, attempt_id)
+            with self.lock:
                 self._signal_cancel(task_id, attempt_id)
 
     def _signal_cancel(self, task_id, attempt_id):
@@ -969,6 +1008,8 @@ class ScriptRecords:
                     job["stop"].set()
         deadline = time.monotonic() + 8.0
         for job in jobs:
+            if (launching := job.get("launch_done")) is not None:
+                launching.wait(timeout=max(0.0, deadline - time.monotonic()))
             monitor = job.get("monitor")
             if monitor and monitor is not threading.current_thread():
                 monitor.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -983,24 +1024,29 @@ def _terminate(process):
 
 
 def _worker(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed, connection_interrupted,
-            launch, origin, legacy_root=None, u2_pipe=None):
+            launch, origin, legacy_root=None, u2_pipe=None, desktop_identity=None):
     with binding(origin, payload_raw["owner_user_id"]):
         return _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed,
-                             connection_interrupted, launch, legacy_root, u2_pipe)
+                             connection_interrupted, launch, legacy_root, u2_pipe, desktop_identity)
 
 
 def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed,
-                  connection_interrupted, launch, legacy_root=None, u2_pipe=None):
+                  connection_interrupted, launch, legacy_root=None, u2_pipe=None, desktop_identity=None):
     """Spawn entry point: module-level for frozen Windows/macOS launchers."""
+    u2_pipe, mail_pipe = u2_pipe if isinstance(u2_pipe, tuple) else (u2_pipe, None)
+    if desktop_identity is not None:
+        from mino_scout.executors.desktop import get_desktop_runtime
+        get_desktop_runtime().adopt_worker_identity(desktop_identity)
     if not launch.wait(15):
         pipe.close()
-        if u2_pipe is not None:
-            u2_pipe.close()
+        for endpoint in (u2_pipe, mail_pipe):
+            if endpoint is not None:
+                endpoint.close()
         return
     from mino_scout.platform.android.hierarchy import bind_worker as bind_android_u2_worker
     serial = (android_device_serial(payload_raw.get("sn", ""), request_raw.get("device_hint") or {}).strip()
               if payload_raw.get("platform") == "android" else "")
-    bind_android_u2_worker(u2_pipe, serial, payload_raw["run_id"], payload_raw["attempt_id"],
+    bind_android_u2_worker(u2_pipe, serial, payload_raw["run_id"], payload_raw["attempt_id"], mail_pipe=mail_pipe,
                            write_live=lambda: not stop.is_set() and connected.is_set() and not connection_changed.is_set())
     if os.name != "nt":
         os.setsid()
@@ -1108,7 +1154,8 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
         output.mkdir(exist_ok=True)
         os.chdir(output)
         store.update_metadata(payload.task_id, payload.attempt_id,
-                              {"execution_workspace": str(work), "output_workspace": str(output), "revision": payload.revision})
+                              {"execution_workspace": str(work), "output_workspace": str(output), "revision": payload.revision,
+                               "scratch_checkout": {"workspace_id": scratch.path.name, "phase": "execution"}})
         payload.script_path = script_repo.locate_script(root, payload.case_id, payload.script_path)
         payload.device_hint = dict(req.device_hint or {})
         entered_execution = True
@@ -1139,5 +1186,6 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
             pipe.send({"kind": "result", "outcome": outcome or {"status": "blocked", "reason_code": "worker_interrupted", "summary": "执行未完成"}})
         finally:
             pipe.close()
-            if u2_pipe is not None:
-                u2_pipe.close()
+            for endpoint in (u2_pipe, mail_pipe):
+                if endpoint is not None:
+                    endpoint.close()

@@ -68,9 +68,48 @@ def hold_lock(path, ready, release):
     gc._unlock_close(fd)
 
 
+def crash_preparation(root, executing):
+    store = RecordStore(Path(root))
+    task = "crash-executing" if executing else "crash-preparing"
+    ident = store.admission_store_id(task)
+    store.create(task, "a", {"owner_user_id": OWNER, "record_store_id": ident}, "fixture")
+    store.start(task, "a")
+    scratch = gc.ScriptWorkspace.create(store, task, "a", OWNER)
+    source = scratch.path / "source"
+    source.mkdir()
+    (source / "test.py").write_text("pass")
+    if executing:
+        store.update_metadata(task, "a", {"scratch_checkout": {"workspace_id": scratch.path.name, "phase": "execution"}})
+        store.append(task, "a", "tool/call", {"action_seq": 1, "effect_class": "write"})
+    os._exit(71)
+
+
+def check_verified_preparation_crashes(root):
+    ctx = mp.get_context("spawn")
+    store = RecordStore(root)
+    for executing in (False, True):
+        proc = ctx.Process(target=crash_preparation, args=(str(root), executing))
+        proc.start()
+        proc.join(10)
+        assert proc.exitcode == 71
+        proc.close()
+        task = "crash-executing" if executing else "crash-preparing"
+        store.recover()
+        view = store.status(task, "a")
+        assert view["state"] == "interrupted" and view["resource_isolated"]
+        store.acknowledge(task, "a", view["summary_version"])
+        marker = store.metadata(task, "a")["scratch_checkout"]
+        path = gc.workspace_root(store) / marker["workspace_id"]
+        removed = gc.collect(store, OWNER, now=time.time() + gc.TTL_SECONDS + 5)
+        assert (path.name in removed) == (not executing)
+        assert path.exists() == executing
+        assert store.status(task, "a")["resource_isolated"]
+
+
 def main():
     with TemporaryDirectory(prefix="mino-script-gc-") as temporary:
         base = Path(temporary)
+        check_verified_preparation_crashes(base / "crash-fixture" / "execution")
         store = RecordStore(base / "execution")
 
         # A terminal, acknowledged, isolated-free record authorizes deletion.

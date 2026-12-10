@@ -361,15 +361,15 @@ class WorkerUiClient:
             self._lock.release()
 
 
-def serve_worker(pipe, *, serial, run_id, attempt_id, stopped, write_allowed, broker=None, mail=None):
+def serve_worker(pipe, *, serial, run_id, attempt_id, stopped, write_allowed, broker=None, mail=None, mail_only=False):
     try:
-        return _serve_worker(pipe, serial, run_id, attempt_id, stopped, write_allowed, broker, mail)
+        return _serve_worker(pipe, serial, run_id, attempt_id, stopped, write_allowed, broker, mail, mail_only)
     finally:
         if mail is not None:
             mail.close()
 
 
-def _serve_worker(pipe, serial, run_id, attempt_id, stopped, write_allowed, broker, mail):
+def _serve_worker(pipe, serial, run_id, attempt_id, stopped, write_allowed, broker, mail, mail_only):
     from mino_scout.plugins.mail_otp import MailOtpError
     from mino_scout.server_comm.mail_ipc import OPS
 
@@ -398,6 +398,8 @@ def _serve_worker(pipe, serial, run_id, attempt_id, stopped, write_allowed, brok
                 deadline = min(value, time.monotonic() + MAX_SECONDS)
                 if type(op) is str and op in OPS and mail is not None:
                     reply = {"result": mail.dispatch(op, raw["args"], deadline)}
+                elif mail_only:
+                    raise UiAutomationFault("android_uiautomation_scope_mismatch")
                 else:
                     reply = {"result": broker.call(
                         serial, op, raw["args"], deadline=deadline, scope=attempt_id,

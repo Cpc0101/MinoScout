@@ -39,7 +39,7 @@ class Supervisor:
             ctl = ["systemctl", "--user", "--no-ask-password"] if self.kind == "systemd_user" else ["systemctl", "--no-ask-password"]
             if action == "status":
                 return [*ctl, "show", "--property=MainPID", "--value", self.target]
-            if action in {"start", "stop"}:
+            if action in {"start", "stop", "reset-failed"}:
                 return [*ctl, action, self.target]
         elif action in {"status", "start", "stop"}:
             return ["launchctl", {"status": "print", "start": "kickstart", "stop": "bootout"}[action], self.target]
@@ -56,8 +56,28 @@ class Supervisor:
         match = re.fullmatch(r"(\d+)", text) if self.systemd else re.search(r"(?m)^\s*pid = (\d+)\s*$", text)
         return int(match.group(1)) if match else 0
 
+    def unloaded(self) -> bool:
+        if self.systemd:
+            return False
+        try:
+            result = subprocess.run(self.command("status"), capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        diagnostic = (result.stderr + result.stdout).casefold()
+        return result.returncode != 0 and any(text in diagnostic for text in
+                                              ("could not find service", "could not find specified service"))
+
     def owns(self, pid: int) -> bool:
         return self.main_pid() in process_ancestors(pid)
+
+    def bootstrap(self) -> float:
+        """Re-register the exact launchd job after rollback's bootout."""
+        plist = (Path.home() / "Library/LaunchAgents" if self.kind == "launchd_gui" else
+                 Path("/Library/LaunchDaemons")) / f"{_LABEL}.plist"
+        requested_at = time.time()
+        subprocess.run(["launchctl", "bootstrap", self.target.rsplit("/", 1)[0], str(plist)],
+                       check=True, capture_output=True, timeout=15)
+        return requested_at
 
     def start(self) -> float:
         # launchctl kickstart without -k would otherwise accept a still-running

@@ -90,7 +90,7 @@ def check_probe_timeout(pool):
             after = generation(runtime)
             assert after["session_generation"] not in (before["session_generation"], timed_out["session_generation"])
             assert len(probes) == 2 and probes[0] == probes[1], "recovery changed Cua worker"
-            assert runtime._observe_before_write is None
+            assert not runtime._observe_before_write
     finally:
         release.set()
         runtime.shutdown()
@@ -229,7 +229,7 @@ def check_native_dialog_unknown():
             refusal(lambda: runtime.action("tap_element", params, after, "run"), "desktop_observation_required")
             assert calls == ["dialog click"]
             assert runtime.action("get_foreground_app", {}, after, "run")["target_active"] is True
-            assert runtime._observe_before_write is None and calls == ["dialog click"]
+            assert not runtime._observe_before_write and calls == ["dialog click"]
     finally:
         runtime.shutdown()
 

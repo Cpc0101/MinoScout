@@ -174,7 +174,7 @@ class DesktopRuntime:
         self._closed = False
         self._active_call: _NativeCall | None = None
         self._worker_call: _NativeCall | None = None
-        self._observe_before_write: str | None = None
+        self._observe_before_write: set[str] = set()
         self._last_state: dict[str, Any] | None = None
         self._observations: dict[str, dict[str, Any]] = {}
         self._cancelled: set[str] = set()
@@ -278,6 +278,27 @@ class DesktopRuntime:
                             "session_key": dev.session_key, "session_generation": dev.session_generation,
                             "readiness": dev.readiness}}
 
+    def worker_identity(self):
+        self.state()
+        with self._lock:
+            if self._active_call is not None:
+                raise DesktopUnavailable("桌面通道尚未排空或需重新观察")
+            self._clear_admission()
+            return self._boot, self._identity, self._epoch, self._generation, tuple(self._observe_before_write)
+
+    def adopt_worker_identity(self, identity):
+        with self._lock:
+            self._boot, self._identity, self._epoch, self._generation, blocked_targets = identity
+            self._observe_before_write = set(blocked_targets)
+            self._clear_admission()
+
+    def retire_worker(self, *, uncertain):
+        with self._lock:
+            if uncertain:
+                self._observe_before_write.add("")
+            self._change_generation("worker_retired")
+            self._last_state = self._health_cache = None
+
     def _clear_admission(self):
         self._observations.clear()
         self._targets.clear()
@@ -293,7 +314,7 @@ class DesktopRuntime:
         self._change_generation("desktop_lane_invalidated")
         self._last_state = self._health_cache = None
         if write_target is not None:
-            self._observe_before_write = write_target
+            self._observe_before_write.add(write_target)
 
     def _drained(self, call):
         with self._lock:
@@ -326,7 +347,8 @@ class DesktopRuntime:
                 if use_cached_when_busy and self._last_state is not None:
                     return dict(self._last_state)
                 raise _lane_error("desktop_lane_busy", "桌面执行通道繁忙，未提交新操作")
-            if write_target is not None and self._observe_before_write is not None:
+            if (write_target is not None and self._observe_before_write and
+                    (not write_target or "" in self._observe_before_write or write_target in self._observe_before_write)):
                 raise _lane_error("desktop_observation_required", "上一桌面写入结果未知，请重新观察目标后再决定是否写入")
             call = _NativeCall(write_stopped if write_target is not None else None)
             if call.stopped():
@@ -354,10 +376,9 @@ class DesktopRuntime:
                 if call.stopped():
                     raise _lane_error("desktop_write_stopped", "上游已停止写入，先前桌面结果未知；须重新观察",
                                       started="unknown", phase="executor")
-                if (observation_target is not None and self._observe_before_write is not None
-                        and self._observe_before_write in ("", observation_target)
+                if (observation_target is not None and self._observe_before_write
                         and isinstance(result, dict) and result.get("session_generation") == self._generation):
-                    self._observe_before_write = None
+                    self._observe_before_write.difference_update({"", observation_target})
                 return result
         except TimeoutError as exc:
             if write_target is None:

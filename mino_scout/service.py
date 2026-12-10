@@ -293,6 +293,7 @@ def _launch_agent_payload() -> dict[str, Any]:
         "WorkingDirectory": str(prefix),
         "EnvironmentVariables": _service_environment(),
         "RunAtLoad": True,
+        "AbandonProcessGroup": True,
         "KeepAlive": {"SuccessfulExit": False},
         "StandardOutPath": str(prefix / "logs" / "scout.stdout.log"),
         "StandardErrorPath": str(prefix / "logs" / "scout.stderr.log"),
@@ -646,6 +647,9 @@ def request_stop(*, timeout_sec: float = 15.0) -> dict[str, Any]:
                 pass
             subprocess.run(service.command("stop"), check=True, capture_output=True, timeout=max(5.0, timeout_sec))
         except (OSError, subprocess.SubprocessError):
+            if not pid_alive(pid) and service.unloaded():
+                clear_pid(only_if=pid)
+                return {"ok": True, "already": False, "running": False, "pid": 0}
             return {"ok": False, "already": False, "running": pid_alive(pid),
                     "pid": pid, "reason": "scout_service_stop_unconfirmed"}
         deadline = time.monotonic() + max(1.0, timeout_sec)

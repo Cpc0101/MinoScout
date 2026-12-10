@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 _BURST = 2
 _RATE = 0.5
 _MAX_SCOPES = 128
-_MAX_QUEUE = 16
+_MAX_QUEUE = 32
 _MAX_TOTAL_QUEUE = 128
 _MAX_QUEUE_AGE = 60.0
 _TICKET_LEASE = 1.5
@@ -75,12 +75,14 @@ def _secure(path, *, directory):
 
 
 class ModelRateLimiter:
-    def __init__(self, directory=None, *, burst=_BURST, rate=_RATE):
+    def __init__(self, directory=None, *, burst=_BURST, rate=None):
+        if rate is None:
+            rate = float(os.environ.get("MINO_SCOUT_MODEL_RATE_PER_SECOND", _RATE))
         if not (type(burst) is int and 1 <= burst <= 8 and type(rate) in (int, float) and 0 < rate <= 20):
             raise ValueError("invalid model limiter parameters")
         self.directory = Path(directory) if directory is not None else None
         self.burst, self.rate = burst, float(rate)
-        self._initializing = set()
+        self._configured_at = time.time()
 
     def _connect(self):
         root = self.directory if self.directory is not None else _root()
@@ -92,7 +94,6 @@ class ModelRateLimiter:
         except FileExistsError:
             pass
         else:
-            self._initializing.add(db)
             os.close(fd)
         _secure(db, directory=False)
         # No sqlite busy handler: all contention waits are worked into the caller's budget.
@@ -103,16 +104,15 @@ class ModelRateLimiter:
         try:
             path, connection = self._connect()
             connection.execute("PRAGMA trusted_schema=OFF")
+            if connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                    raise ModelRateError("model_rate_state_unavailable")
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
                     raise ModelRateError("model_rate_state_unavailable")
-                if path not in self._initializing:
-                    # Another process may be committing first initialization. An
-                    # abandoned/truncated DB never silently becomes a fresh burst.
-                    raise _Busy()
                 connection.execute("""CREATE TABLE clock(
                     id INTEGER PRIMARY KEY CHECK(id=1), mono REAL NOT NULL, wall REAL NOT NULL,
                     burst INTEGER NOT NULL, rate REAL NOT NULL)""")
@@ -131,10 +131,18 @@ class ModelRateLimiter:
                 raise ModelRateError("model_rate_state_unavailable")
             old = connection.execute("SELECT mono,wall,burst,rate FROM clock WHERE id=1").fetchone()
             if (old is None or not all(self._finite(t) and t > 0 for t in old[:2])
-                    or old[2:] != (self.burst, self.rate)):
+                    or type(old[2]) is not int or not 1 <= old[2] <= 8
+                    or not self._finite(old[3]) or not 0 < old[3] <= 20):
                 raise ModelRateError("model_rate_state_unavailable")
             now, wall = time.monotonic(), time.time()
-            if now < old[0] or abs((wall - old[1]) - (now - old[0])) > _EPOCH_DRIFT:
+            rebase = now < old[0] or abs((wall - old[1]) - (now - old[0])) > _EPOCH_DRIFT
+            changed = old[2:] != (self.burst, self.rate)
+            if changed:
+                connection.execute("CREATE TABLE IF NOT EXISTS policy_change(id INTEGER PRIMARY KEY, configured_at REAL NOT NULL)")
+                applied = connection.execute("SELECT configured_at FROM policy_change WHERE id=1").fetchone()
+                if applied and not rebase and self._configured_at < applied[0]:
+                    raise ModelRateError("model_rate_configuration_stale")
+            if rebase or changed:
                 # On reboot or a clock discontinuity, do not award elapsed tokens or
                 # shorten an outstanding provider penalty. Old tickets cannot settle.
                 rows = connection.execute("SELECT scope,tokens,updated,penalty FROM bucket LIMIT ?",
@@ -142,11 +150,16 @@ class ModelRateLimiter:
                 if len(rows) > _MAX_SCOPES:
                     raise ModelRateError("model_rate_state_unavailable")
                 for scope, *row in rows:
-                    _, _, penalty = self._validate_bucket(row, old[0])
-                    remaining = -1.0 if penalty == -1 else now + max(0.0, penalty - old[0])
-                    connection.execute("UPDATE bucket SET tokens=0,updated=?,penalty=? WHERE scope=?",
-                                       (now, remaining, scope))
-                connection.execute("DELETE FROM waiter")
+                    tokens, updated, penalty = self._validate_bucket(row, old[0], burst=old[2])
+                    remaining = (-1.0 if penalty == -1 else now + max(0.0, penalty - old[0])) if rebase else penalty
+                    balance = 0.0 if rebase else min(self.burst, old[2], tokens + (now - updated) * old[3])
+                    connection.execute("UPDATE bucket SET tokens=?,updated=?,penalty=? WHERE scope=?",
+                                       (balance, now, remaining, scope))
+                if changed:
+                    connection.execute("UPDATE clock SET burst=?,rate=? WHERE id=1", (self.burst, self.rate))
+                    connection.execute("INSERT OR REPLACE INTO policy_change VALUES(1,?)", (self._configured_at,))
+                if rebase:
+                    connection.execute("DELETE FROM waiter")
                 self._touch(connection, now, wall)
             connection.execute("SAVEPOINT quota_operation")
             try:
@@ -157,11 +170,9 @@ class ModelRateLimiter:
                 connection.execute("ROLLBACK TO quota_operation")
                 connection.execute("RELEASE quota_operation")
                 connection.execute("COMMIT")
-                self._initializing.discard(path)
                 raise
             connection.execute("RELEASE quota_operation")
             connection.execute("COMMIT")
-            self._initializing.discard(path)
             return result
         except (OSError, sqlite3.Error) as exc:
             code = getattr(exc, "sqlite_errorcode", 0)
@@ -176,9 +187,9 @@ class ModelRateLimiter:
     def _finite(value):
         return type(value) in (int, float) and math.isfinite(value)
 
-    def _validate_bucket(self, row, now):
+    def _validate_bucket(self, row, now, *, burst=None):
         tokens, updated, penalty = row
-        if (not all(self._finite(v) for v in row) or not 0 <= tokens <= self.burst
+        if (not all(self._finite(v) for v in row) or not 0 <= tokens <= (self.burst if burst is None else burst)
                 or not 0 < updated <= now or not -1 <= penalty <= 1e15 or -1 < penalty < 0):
             raise ModelRateError("model_rate_state_unavailable")
         return tokens, updated, penalty

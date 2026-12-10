@@ -370,12 +370,13 @@ def inventory_frequency_and_identity():
             first = pool.submit(S.list_attached_devices, enrich=False)
             assert enter.wait(3)
             pending = [pool.submit(S.list_attached_devices, enrich=False) for _ in range(5)]
-            # Followers are allowed to return a bounded empty read on cold startup.
-            for work in pending:
-                assert work.result(2) == []
-            assert len(fetches) == 1
+            # A slow first observation must not publish a false disconnected snapshot.
+            time.sleep(.35)
+            assert not any(work.done() for work in pending) and len(fetches) == 1
             release.set()
-            assert len(first.result(4)) == 2
+            first_rows = first.result(4)
+            assert len(first_rows) == 2
+            assert all(work.result(2) == first_rows for work in pending)
         mode[0] = "normal"
         assert len(S.list_attached_devices(enrich=False)) == 2
         assert len(fetches) == 1 and not details
@@ -481,7 +482,7 @@ def request_receipts():
     assert guard.begin(positive)[0] == "request_receipt_expired"
     assert guard.begin(replace(positive, params={}))[0] == "request_receipt_expired"
     assert guard.stop_evidence("run", 1, "phone-a") == proof
-    assert "content" not in guard.requests[("run", 1, None)]
+    assert ("run", 1, None) not in guard.requests and guard.owns("run", 1)
     assert guard.stopped("run")["state"] == "terminal"
 
     refresh = replace(probe, step_idx=-2)

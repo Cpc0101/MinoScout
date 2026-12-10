@@ -349,6 +349,8 @@ write_launchd() {
   </dict>
   <key>RunAtLoad</key>
   <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>
