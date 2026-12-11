@@ -460,6 +460,9 @@ def main(argv: list[str] | None = None) -> int:
         return run()
     if sub == "check":
         return cmd_check(raw[1:])
+    if sub == "sync-repo-apps":
+        from mino_scout.runtime.repo_apps_sync import command as sync_repo_apps_cmd
+        return sync_repo_apps_cmd(raw[1:])
     if sub == "reuse-plan":
         from mino_scout.runtime.reuse_plan import command as reuse_plan
         return reuse_plan(raw[1:])
@@ -502,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "probe":
         return cmd_probe(build_core())
 
-    print(f"未知命令: {sub}（可用: run start probe status stop check reuse-plan update update-check heavy-deps configure）", file=sys.stderr)
+    print(f"未知命令: {sub}（可用: run start probe status stop check sync-repo-apps reuse-plan update update-check heavy-deps configure）", file=sys.stderr)
     return 2
 
 

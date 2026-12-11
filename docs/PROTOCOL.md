@@ -1046,11 +1046,13 @@ ADB Keyboard 的电脑 APK 缓存与手机已安装事实独立：缓存缺失�
 
 ## 仓库应用清单同步
 
-Nexus 不读脚本仓库。脚本仓库根 `config.yaml` 的 `apps` 改动并 push 后，agent 必须调用 MCP `repo_apps_sync` 告知 Nexus；选应用前可用 `repo_apps_get` 查看。
+Nexus 不读脚本仓库。脚本仓库根 `config.yaml` 的 `apps` 改动并 push 后，由本机 Scout 自动同步到 Nexus（`publish_repo.py` 在提交包含 `config.yaml` 且 push 成功后自动调用 `mino-scout sync-repo-apps`），也保留 MCP `repo_apps_sync` 作为手动/兼容入口；选应用前可用 `repo_apps_get` 查看。
 
+- `PUT /runtime/node/repo-apps`（Scout 长期节点凭证，请求头 `X-Mino-Node-Id` + `X-Mino-Node-Token`，拒绝短期安装凭证与未绑定归属节点）：body `{project_id, repo_url, revision, branch, apps, replace_all}`。Scout 仅从已提交的 `git show <revision>:config.yaml` 投影非敏感应用身份（`platform` / `package` / `bundle_id` / `url` / `envs`）；`project_id` 缺省时由 Nexus 在节点归属账号可见项目中按归一化 `repo_url` 唯一匹配（0 个返回 404 `project_repo_not_bound`，多个返回 422 `project_repo_ambiguous`）；显式传入 `project_id` 且提供 `repo_url` 时校验与项目绑定仓库一致（不一致返回 422 `repo_url_mismatch`）。默认 `replace_all=true`，按该提交完整 `config.yaml` 覆盖清单并保留已有 key 的 `app_id` 绑定。
+- S→N 节点回调 `repo.apps_sync`：沿用与 `PUT /runtime/node/repo-apps` 相同的参数与权限校验（取当前已认证节点归属账号）。
 - `PUT /project/{project_id}/repo-apps`（project_maintainer）：body `{revision, branch, apps, remove}`，按差异更新：`apps` 里的应用按 key 新增或整项替换，`remove`（key 数组）删除，其余保留；两者不能同时为空，同一 key 不能同时出现。
 - `GET /project/{project_id}/repo-apps`：返回 `{project_id, revision, branch, apps, synced_by, synced_at}`，未同步时 `apps={}`、`revision=""`。
-- 校验（不合格 422，`reason_code=repo_apps_invalid`，message 指明应用与字段）：本次提交的 apps 逐项校验，合并后 ≤32 个；key 匹配 `^[A-Za-z][A-Za-z0-9_]{0,31}$`；每项必须有 `platform ∈ {android,ios,web,mac,win}`；`app_id` 可选（缺省时 Nexus 按 key 对齐或自动创建应用并回填）；身份字段只允许 `package` / `bundle_id` / `url`（url 须 http/https），可带 `envs: {环境名: {package|bundle_id|url}}`；含 password / token / otp / secret / key 等敏感键名一律拒绝；登录方式、验证码策略、Gmail 收件箱和自动新增序号由 Nexus 项目环境配置下发，`otp.code` 仅作旧仓库兼容，不属于新项目配置方式。`script.run` 的 `device_hint` 在能解析到清单时附带 `app_key`。
+- 校验（不合格 422，`reason_code=repo_apps_invalid`，message 指明应用与字段）：本次提交的 apps 逐项校验，合并后 ≤32 个；key 匹配 `^[A-Za-z][A-Za-z0-9_]{0,31}$`；每项必须有 `platform ∈ {android,ios,web,mac,win,api}`；`app_id` 可选（缺省时 Nexus 按 key 对齐或自动创建应用并回填）；身份字段只允许 `package` / `bundle_id` / `url`（url 须 http/https），可带 `envs: {环境名: {package|bundle_id|url}}`；含 password / token / otp / secret / key 等敏感键名一律拒绝；登录方式、验证码策略、Gmail 收件箱和自动新增序号由 Nexus 项目环境配置下发，`otp.code` 仅作旧仓库兼容，不属于新项目配置方式。`script.run` 的 `device_hint` 在能解析到清单时附带 `app_key`。
 - `case_run`：项目已有清单且 app 不在其中 → 400 `app_not_in_repo_config`；项目无清单则不校验。
 
 ## 应用安装与卸载
