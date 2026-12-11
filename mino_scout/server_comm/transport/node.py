@@ -239,6 +239,21 @@ class NodeTransport:
         try:
             backoff = _BACKOFF_START
             while not self._stop.is_set():
+                from mino_scout.runtime.slot import is_standby
+                if is_standby():
+                    await asyncio.to_thread(
+                        self._write_slot_status,
+                        state="standby",
+                        active_runs=[],
+                        devices=list(self._last_devices.values()),
+                        registered=False,
+                        drain_announced=False,
+                    )
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
                 self._connection_registered = False
                 try:
                     await self._connect_once()
@@ -260,13 +275,33 @@ class NodeTransport:
                     backoff = _BACKOFF_START
                 if self._stop.is_set():
                     break
-                # 加抖动，避免多节点同时重连打爆 Nexus
+                # 加抖动，避免多节点同时重连打爆 Nexus；退避等待期间保持响应本地 drain 请求
                 wait = min(backoff, _BACKOFF_MAX) * (0.8 + 0.4 * random.random())
                 SLog.i(TAG, f"{wait:.1f}s 后重连 {self.nexus_url}")
-                try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=wait)
-                except asyncio.TimeoutError:
-                    pass
+                reconnect_deadline = loop.time() + wait
+                while not self._stop.is_set():
+                    from mino_scout.runtime.slot import is_draining
+                    if is_draining():
+                        active_runs = sorted(getattr(self.core, "_active_runs", set()) or set())
+                        records_mgr = getattr(self.core, "_script_records", None)
+                        if records_mgr:
+                            active_runs = sorted(set(active_runs) | {job["run_id"] for job in records_mgr.active()})
+                        await asyncio.to_thread(
+                            self._write_slot_status,
+                            state="draining",
+                            active_runs=active_runs,
+                            devices=list(self._last_devices.values()),
+                            registered=False,
+                            drain_announced=False,
+                        )
+                    remaining = reconnect_deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=min(0.5, remaining))
+                        break
+                    except asyncio.TimeoutError:
+                        pass
                 self._keep_power()
                 backoff = min(backoff * 2, _BACKOFF_MAX)
         finally:
@@ -290,6 +325,45 @@ class NodeTransport:
             except Exception as exc:
                 SLog.w(TAG, f"playwright 退出清理: {exc}")
             guard.release(HOLDER_NEXUS)
+
+    def _write_slot_status(
+        self,
+        *,
+        state: str,
+        active_runs: list[str],
+        devices: list[Any],
+        registered: bool,
+        drain_announced: bool,
+    ) -> None:
+        from mino_scout.runtime.slot import current_drain_request, write_live_slot_status
+
+        pending_admissions = 0
+        pending_record_sync = 0
+        records_mgr = getattr(self.core, "_script_records", None)
+        if records_mgr is not None:
+            try:
+                with records_mgr.lock:
+                    pending_admissions = len(getattr(records_mgr, "_admitting", None) or {})
+            except Exception:
+                pending_admissions = 0
+            try:
+                pending_record_sync = len(records_mgr.store.pending(limit=64))
+            except Exception:
+                pending_record_sync = 0
+        drain_req = current_drain_request()
+        drain_req_id = str(drain_req.get("drain_request_id") or "") if state == "draining" else ""
+        write_live_slot_status(
+            node_id=self.core.node_id,
+            state=state,
+            active_runs=active_runs,
+            devices=devices,
+            registered=registered,
+            drain_announced=drain_announced,
+            drain_request_id=drain_req_id,
+            process_generation=str(getattr(self.core.binding_guard, "process_generation", "") or ""),
+            pending_admissions=pending_admissions,
+            pending_record_sync=pending_record_sync,
+        )
 
     def _keep_power(self) -> None:
         """休眠时不要把 caffeinate 拉回来。"""
@@ -415,6 +489,22 @@ class NodeTransport:
                     if not waiter.done():
                         waiter.set_exception(NexusCallbackError("nexus_disconnected"))
                 self._connection("disconnected")
+                try:
+                    from mino_scout.runtime.slot import is_draining
+                    active_runs = sorted(getattr(self.core, "_active_runs", set()) or set())
+                    records_mgr = getattr(self.core, "_script_records", None)
+                    if records_mgr:
+                        active_runs = sorted(set(active_runs) | {job["run_id"] for job in records_mgr.active()})
+                    await asyncio.to_thread(
+                        self._write_slot_status,
+                        state="draining" if is_draining() else "disconnected",
+                        active_runs=active_runs,
+                        devices=list(self._last_devices.values()),
+                        registered=False,
+                        drain_announced=False,
+                    )
+                except Exception:
+                    pass
                 await self._cancel_device_refresh()
                 await self._cancel_record_sync()
 
@@ -452,6 +542,9 @@ class NodeTransport:
 
         runtime_caps = runtime_input_capabilities()
         epoch = self.core.binding_guard.announce(execs, runtime_caps)
+        from mino_scout.runtime.slot import host_instance_id, is_draining, slot_generation, slot_managed, vm_image_digest
+        managed = slot_managed()
+        draining = is_draining()
         payload = P.Register(
             node_id=self.core.node_id,
             token=self.token,
@@ -469,6 +562,11 @@ class NodeTransport:
             plugin_warning="正在核验插件账号归属",
             runtime_capabilities=runtime_caps,
             record_api_version=1,
+            node_state="draining" if draining else ("online" if managed else ""),
+            slot_managed=managed,
+            slot_generation=slot_generation(),
+            host_instance_id=host_instance_id(),
+            image_digest=vm_image_digest(),
             **epoch,
             host=await asyncio.to_thread(
                 _announce_host, self.core.node_id, devices, mode=self.core.host_mode(),
@@ -490,6 +588,9 @@ class NodeTransport:
                 cfg.pop("pending_nexus_url", None)
                 save_config(cfg)
                 self.token = ""
+                self.request_shutdown()
+            if str(reg.reason or "").strip() == "slot_generation_stale":
+                SLog.w(TAG, f"当前槽位代次已落后于接管代次（{reg.reason}），停止重连并退出")
                 self.request_shutdown()
             # 不要立刻重试 —— 退避由 run_forever 负责（协议 §4.2）
             raise RuntimeError(f"Nexus 拒绝注册: {reg.reason or '未给原因'}")
@@ -536,7 +637,19 @@ class NodeTransport:
             released = release_installed_import_blocks()
             if released:
                 SLog.i(TAG, f"已安装插件解除导入停用: {', '.join(released)}")
-        await self._send(P.MsgType.HEARTBEAT, await asyncio.to_thread(self._heartbeat_payload, devices))
+        first_hb = await asyncio.to_thread(self._heartbeat_payload, devices)
+        await self._send(P.MsgType.HEARTBEAT, first_hb)
+        try:
+            await asyncio.to_thread(
+                self._write_slot_status,
+                state="draining" if first_hb.node_state == "draining" else "online",
+                active_runs=list(first_hb.active_runs or []),
+                devices=devices,
+                registered=True,
+                drain_announced=(first_hb.node_state == "draining"),
+            )
+        except Exception:
+            pass
         try:
             from mino_scout.tools.keep_alive.runtime_sidecar import write_runtime_sidecar
 
@@ -638,17 +751,28 @@ class NodeTransport:
         await self._send_framework("node.shutting_down", detail=f"active_runs={runs}")
 
     async def _heartbeat_loop(self) -> None:
+        from mino_scout.runtime.slot import is_draining
         loop = asyncio.get_running_loop()
         next_at = loop.time() + float(self.heartbeat_sec)
+        last_draining = is_draining()
         while not self._stop.is_set():
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=max(0.0, next_at - loop.time()))
-                return
-            except asyncio.TimeoutError:
-                pass
+            while not self._stop.is_set():
+                remaining = next_at - loop.time()
+                if remaining <= 0:
+                    break
+                cur_draining = is_draining()
+                if cur_draining != last_draining:
+                    last_draining = cur_draining
+                    break
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=min(1.0, remaining))
+                    return
+                except asyncio.TimeoutError:
+                    pass
             started = loop.time()
             try:
                 await self._tick_heartbeat()
+                last_draining = is_draining()
             except _HeartbeatSendTimeout:
                 # 发送通道已经停滞，继续每拍重试只会把节点拖着不发心跳；
                 # 交给连接循环重建 WebSocket。
@@ -659,6 +783,8 @@ class NodeTransport:
                 SLog.w(TAG, f"心跳发送失败: {exc}")
             # 固定节拍而非「上一轮结束后再等 15s」：单轮慢一点不会把周期越拖越长。
             period = max(1.0, float(self.heartbeat_sec))
+            if last_draining:
+                period = min(period, 2.0)
             next_at = started + period
             if next_at <= loop.time():
                 next_at = loop.time() + period
@@ -696,6 +822,17 @@ class NodeTransport:
             await self._send_heartbeat(hb)
             if generation:
                 self._mark_delta_sent(generation)
+        try:
+            await asyncio.to_thread(
+                self._write_slot_status,
+                state="draining" if hb.node_state == "draining" else "online",
+                active_runs=list(hb.active_runs or []),
+                devices=list(self._last_devices.values()),
+                registered=self._connection_registered,
+                drain_announced=(hb.node_state == "draining"),
+            )
+        except Exception:
+            pass
         self._start_device_refresh()
         self._start_record_sync()
         # _connection already persists the sidecar, including build diagnostics.

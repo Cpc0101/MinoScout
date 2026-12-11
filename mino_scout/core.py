@@ -106,13 +106,14 @@ def _adb_channel_state(dev: P.DeviceManifest) -> str:
 
 
 def connected_android_adb_serials(devices: list[P.DeviceManifest]) -> list[str]:
+    from mino_scout.runtime.slot import resolve_adb_serial
     out: list[str] = []
     for dev in devices:
         if str(dev.platform or "").lower() != "android":
             continue
         if _adb_channel_state(dev) != "connected":
             continue
-        sn = str(dev.sn or "").strip()
+        sn = resolve_adb_serial(str(dev.sn or "").strip())
         if sn:
             out.append(sn)
     return out
@@ -1506,6 +1507,10 @@ class ScoutCore:
         runtime_caps = runtime_input_capabilities()
         executors = self.executor_manifest()
         epoch = self.binding_guard.announce(executors, runtime_caps)
+        from mino_scout.runtime.slot import host_instance_id, is_draining, slot_generation, slot_managed, vm_image_digest
+        managed = slot_managed()
+        draining = is_draining()
+        node_state = "draining" if draining else ("online" if managed else "")
         return P.Heartbeat(
             node_id=self.node_id,
             node_connection_generation=self.binding_guard.connection_generation,
@@ -1525,6 +1530,11 @@ class ScoutCore:
             runtime_environment="development" if development() else "production",
             runtime_capabilities=runtime_caps,
             record_api_version=1,
+            node_state=node_state,
+            slot_managed=managed,
+            slot_generation=slot_generation(),
+            host_instance_id=host_instance_id(),
+            image_digest=vm_image_digest(),
         )
 
     def _remember_run(self, run_id: str) -> None:
@@ -1651,9 +1661,10 @@ def _device_from_execute(req: P.Execute, *, node_id: str = "") -> DeviceRef:
     if platform == "web" and sn != f"web{node_id}":
         raise ValueError("web_identity_conflict")
 
-    adb_serial = str(hint.get("adb_serial") or "")
-    if not adb_serial and platform == "android":
-        adb_serial = _adb_serial_guess(device_id or sn)
+    adb_serial = str(hint.get("adb_serial") or "").strip()
+    if platform == "android":
+        from mino_scout.runtime.slot import resolve_adb_serial
+        adb_serial = resolve_adb_serial(adb_serial) if adb_serial else _adb_serial_guess(device_id or sn)
 
     extra = {k: v for k, v in hint.items()
              if not k.startswith("_scout_") and k not in {
@@ -1741,10 +1752,11 @@ def _stop_playwright_hub() -> bool:
 def _adb_serial_guess(sn: str) -> str:
     """web 槽不是设备；其余 sn 在没带 device_hint.adb_serial 时按 serial 用。"""
     from mino_scout.platform.web.playwright_hub import is_web_slot
+    from mino_scout.runtime.slot import resolve_adb_serial
 
     if not sn or is_web_slot(sn):
         return ""
-    return sn
+    return resolve_adb_serial(sn)
 
 
 
@@ -1820,7 +1832,8 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
         discover = getattr(executor, "discover_targets", None)
         if callable(discover):
             out.extend(discover(scout_id))
-    return out
+    from mino_scout.runtime.slot import apply_vdev_mappings
+    return apply_vdev_mappings(out, scout_id=scout_id)
 
 
 def _parse_adb_device_list(stdout: str) -> list[P.DeviceManifest]:

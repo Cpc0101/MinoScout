@@ -214,6 +214,8 @@ def cmd_run() -> int:
     with daemon_run_lock() as sole:
         if not sole:
             return 0
+        from mino_scout.runtime.slot import clear_drain_on_startup
+        clear_drain_on_startup()
 
         transport = NodeTransport(core, nexus_url=nexus, token=token)
         _install_signals(transport)
@@ -278,12 +280,132 @@ def cmd_check(argv: list[str]) -> int:
     return 0
 
 
+def cmd_slot(argv: list[str]) -> int:
+    from pathlib import Path
+    from mino_scout.runtime.slot import activate_slot, read_slot_status, resume_slot, stop_slot
+
+    parser = argparse.ArgumentParser(prog="mino-scout slot")
+    parser.add_argument("operation", choices=["status", "activate", "stop", "resume"])
+    parser.add_argument("--records-root", default="")
+    parser.add_argument("--account-profile", default="")
+    parser.add_argument("--generation", type=int, default=0)
+    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--drain-request-id", default="")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(argv)
+    try:
+        if ns.operation == "status":
+            root = Path(ns.records_root).expanduser().absolute() if ns.records_root else None
+            result = read_slot_status(records_root=root, account_profile=ns.account_profile)
+        elif ns.operation == "activate":
+            result = activate_slot(generation=ns.generation)
+        elif ns.operation == "stop":
+            result = stop_slot(timeout_sec=ns.timeout)
+        else:
+            result = resume_slot(drain_request_id=ns.drain_request_id)
+        print(json.dumps(result, ensure_ascii=False, indent=None if ns.as_json else 2))
+        return 0 if result.get("ok") else 1
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+def cmd_drain(argv: list[str]) -> int:
+    from mino_scout.runtime.slot import request_drain, resume_slot, wait_for_drain
+
+    parser = argparse.ArgumentParser(prog="mino-scout drain")
+    parser.add_argument("--wait", action="store_true", help="Wait until running Scout reports drained with 0 active tasks")
+    parser.add_argument("--cancel", action="store_true", help="Cancel an active drain on the current host instance")
+    parser.add_argument("--drain-request-id", default="")
+    parser.add_argument("--timeout", type=float, default=900.0, help="Wait timeout in seconds (default 900)")
+    parser.add_argument("--reason", default="host_handoff")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    ns = parser.parse_args(argv)
+    try:
+        if ns.cancel:
+            result = resume_slot(drain_request_id=ns.drain_request_id)
+        elif ns.wait:
+            result = wait_for_drain(timeout_sec=ns.timeout)
+        else:
+            req = request_drain(reason=ns.reason)
+            result = {"ok": True, "drained": False, "state": "draining", **req}
+        print(json.dumps(result, ensure_ascii=False, indent=None if ns.as_json else 2))
+        return 0 if result.get("ok") else 1
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
 def cmd_records(argv: list[str]) -> int:
     import re
     import sqlite3
     from pathlib import Path
     from mino_scout.config import config_dir
     from mino_scout.runtime.record_export import export_database
+    from mino_scout.runtime.slot_records import (
+        DEFAULT_MAX_BYTES,
+        DEFAULT_RETENTION_DAYS,
+        records_import_verify,
+        records_manifest,
+        records_pack_delta,
+        records_prune,
+        resolve_records_root,
+    )
+
+    if argv and argv[0] in {"manifest", "pack-delta", "import-verify", "prune"}:
+        parser = argparse.ArgumentParser(prog=f"mino-scout records {argv[0]}")
+        op = argv[0]
+        source = parser.add_mutually_exclusive_group(required=False)
+        source.add_argument("--account-profile", default="")
+        source.add_argument("--records-root", default="")
+        parser.add_argument("--json", action="store_true", dest="as_json")
+        if op == "pack-delta":
+            parser.add_argument("--exclude-manifest", default="")
+            parser.add_argument("--out-dir", required=True)
+            parser.add_argument("--retention-days", type=float, default=DEFAULT_RETENTION_DAYS)
+            parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+        elif op == "import-verify":
+            parser.add_argument("--in-dir", required=True)
+        elif op == "prune":
+            parser.add_argument("--retention-days", type=float, default=DEFAULT_RETENTION_DAYS)
+            parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+        ns = parser.parse_args(argv[1:])
+        try:
+            root, profile = resolve_records_root(
+                records_root=ns.records_root,
+                account_profile=ns.account_profile,
+                allow_missing=True,
+            )
+            if op == "manifest":
+                result = records_manifest(root, account_profile=profile)
+            elif op == "pack-delta":
+                exclude = Path(ns.exclude_manifest).expanduser().resolve() if ns.exclude_manifest else None
+                result = records_pack_delta(
+                    root,
+                    out_dir=Path(ns.out_dir),
+                    exclude_manifest_path=exclude,
+                    retention_days=ns.retention_days,
+                    max_bytes=ns.max_bytes,
+                    account_profile=profile,
+                )
+            elif op == "import-verify":
+                result = records_import_verify(
+                    root,
+                    in_dir=Path(ns.in_dir),
+                    account_profile=profile,
+                )
+            else:
+                result = records_prune(
+                    root,
+                    retention_days=ns.retention_days,
+                    max_bytes=ns.max_bytes,
+                )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+        except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
     parser = argparse.ArgumentParser(prog="mino-scout records")
     parser.add_argument("operation", choices=["export", "dead-letters", "redrive"])
     source = parser.add_mutually_exclusive_group(required=True)
@@ -404,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
         return _legacy_argparse_entry(raw)
 
     sub = raw[0]
+    if sub == "slot":
+        return cmd_slot(raw[1:])
+    if sub == "drain":
+        return cmd_drain(raw[1:])
     if sub == "records":
         return cmd_records(raw[1:])
     if sub == "mobile-network-sdk":

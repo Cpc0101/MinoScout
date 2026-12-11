@@ -10,4 +10,5 @@ def locator_params(kind: str, value: str, name: str, label: str) -> dict:
 
 
 def device_serial(sn: str, hint: dict) -> str:
-    return str(hint.get("adb_serial") or sn or "")
+    from mino_scout.runtime.slot import resolve_adb_serial
+    return resolve_adb_serial(str(hint.get("adb_serial") or sn or ""))

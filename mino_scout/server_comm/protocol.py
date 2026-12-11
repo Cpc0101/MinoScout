@@ -106,6 +106,8 @@ class DeviceManifest:
     blocked_reason: str = ""
     capabilities: Optional[list[str]] = None
     readiness: Optional[dict[str, Any]] = None
+    device_kind: str = ""
+    pool_tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -135,6 +137,11 @@ class Register:
     capability_revision: str = ""
     execution_binding_version: int = 0
     platform_contract_version: int = 0
+    node_state: str = ""
+    slot_managed: bool = False
+    slot_generation: int = 0
+    host_instance_id: str = ""
+    image_digest: str = ""
 
 
 @dataclass
@@ -188,6 +195,11 @@ class Heartbeat:
     capability_revision: str = ""
     execution_binding_version: int = 0
     platform_contract_version: int = 0
+    node_state: str = ""
+    slot_managed: bool = False
+    slot_generation: int = 0
+    host_instance_id: str = ""
+    image_digest: str = ""
 
 
 @dataclass
@@ -879,7 +891,9 @@ def _encode(value: Any) -> Any:
                 continue
             if f.name in ("runtime_capabilities", "capabilities", "readiness", "executors") and raw is None:
                 continue
-            if f.name in ("os", "session_key", "session_generation", "desktop_state", "blocked_reason") and not raw:
+            if f.name in ("os", "session_key", "session_generation", "desktop_state", "blocked_reason",
+                          "device_kind", "pool_tags", "node_state", "slot_managed", "slot_generation",
+                          "host_instance_id", "image_digest") and not raw:
                 continue
             out[f.name] = _encode(raw)
         return out

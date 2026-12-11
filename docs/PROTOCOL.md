@@ -1649,3 +1649,20 @@ Nexus 在调用分配逻辑前为 inner ID 持久保留 unknown 回执，分配�
 `script.callback/op=account_claim_get` 按原 session/run/node/claim_request_id 只读核对；只允许原已认证节点连接且节点认证账号为原执行账号；不以节点 ID 代替账号授权。HTTP `GET /case-runner/account-claims/{session_id}/{claim_request_id}` / MCP `resource_account_claim_get` 只允许原执行账号，结束后仍可读，不依赖活动 admission。未记录返回 unknown/recorded=false，不推断未执行。allocated 是历史分配事实；lease_owner 保留原归属，current_lease_matches 仅比较当前租约字段，不保证租约仍有效；close 的 stop_confirmed/lease_released 不改变原 claim 结果。凭据不落回执、不在只读核对中返回。
 
 兼容发布先 Nexus 后 Scout。旧 Scout 到新 Nexus 不获得 retroactive 回执；新 Scout 到旧 Nexus 仍单次发送，claim_receipt_supported=false，未知后本地 slot fence 禁止第二次领用。旧端不能只读核对新回执，应先升级，不以缺回执重试。15 秒 Scout 回调、30 秒 Nexus 入站/SQLite busy、外层 debug 60 秒是独立预算；超时不证明请求是否提交、事务是否提交或所等待资源。迟到应答不能满足后续传输请求，不延长预算或自动补发。
+
+
+## 逻辑槽位托管与错峰排空（2026-12-11）
+
+不改变信封版本号（`v=2`），在 `REGISTER`、`HEARTBEAT` 与 `DeviceManifest` 中追加向后兼容的可选字段，空值/默认值在 `dumps` 时省略：
+
+- `REGISTER` / `HEARTBEAT` 可选字段：
+  - `node_state`：`online` \| `draining`。节点收到宿主排空指令后上报 `draining`，Nexus 停止向该节点派发新任务，但在途已准入任务的脚本回调、租约续期与 `record.sync` 继续放行直至自然完成（与 `node.shutting_down` 区分）。
+  - `slot_managed`：`bool`，声明该节点处于外部编排宿主（如 `cc-mobile`）托管的固定逻辑槽位模式；托管模式注册必须携带非空 `host_instance_id`。
+  - `slot_generation`：`int`（正整数），由外部编排宿主单调递增并在激活新实例前持久预留的换班代次；Nexus 持久化每个槽位已接受的最高代次。低代次注册一律拒绝（`slot_generation_stale`）；同代次仅允许相同 `host_instance_id` 正常重连，不同 `host_instance_id` 判定冲突（`slot_instance_conflict`）；更高代次触发正式接管。`node_connection_generation` 仅用于单连接区分，不兼任换班代次。
+  - `host_instance_id`：当前底层物理/云实例标识（最长 128 字符），作审计与换班判定，不作为 `nodes` / `m_device` 主键；存续连接的心跳不允许修改 `host_instance_id`。
+  - `image_digest`：当前边缘容器/虚拟机镜像摘要（最长 128 字符），可选，仅作审计。
+- `DeviceManifest` 可选字段：
+  - `device_kind`：`physical` \| `virtual_slot`。虚拟槽位设备的 `sn` 由宿主映射固定，防止动态虚拟机导致 `m_device` 膨胀；虚拟槽位归属节点认证账号隔离，不适用实体手机的免归属放行规则。
+  - `pool_tags`：字符串标签列表（如 `["android","arm64","virtual","android-14"]`），用于按池标签选取空闲虚拟槽位；与显式 `sn`/`sns` 互斥。
+
+同一逻辑槽位 `node_id` 在新实例顶班注册（`host_instance_id` 变更）时，Nexus 自动将该节点名下当前及历史持久化设备的 `device_app_sessions` 标记为 `stale=1`（`stale_reason="slot_host_instance_changed"`），防止新虚拟机误信旧登录态；若标脏失败，待失效设备集合持久化并在重试成功前阻止该节点接收新任务；未释放资源租约仍受原安全围栏保护，不被换班静默解除。

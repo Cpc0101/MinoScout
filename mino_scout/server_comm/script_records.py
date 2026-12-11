@@ -463,6 +463,9 @@ class ScriptRecords:
             existing = self.store.existing(payload.task_id, payload.attempt_id, digest, expected_store_id=store_id)
             if existing is not None:
                 return existing
+            from mino_scout.runtime.slot import is_draining
+            if is_draining():
+                raise ValueError("node_draining")
             asleep = getattr(self.core, "_asleep", False)
             if (not asleep and payload.platform == "web" and payload.execution_kind == "case"
                     and (req.device_hint or {}).get(P.SCRIPT_ADMISSION_KEY) is True):

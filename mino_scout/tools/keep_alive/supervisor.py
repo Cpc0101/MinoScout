@@ -14,8 +14,11 @@ import psutil
 _LABEL = "com.mino.scout"
 _UNIT = "mino-scout.service"
 _INHERITED_UPDATE_ENV = (
-    "MINO_SCOUT_HOME", "HOME", "PATH", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-    "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+    "MINO_SCOUT_HOME", "HOME", "PATH", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+    "https_proxy", "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+    "MINO_SLOT_NODE_ID", "MINO_HOST_INSTANCE_ID", "MINO_VM_IMAGE_DIGEST", "MINO_VDEV_MAP",
+    "MINO_SLOT_ROLE", "MINO_SLOT_GENERATION", "MINO_ALLOW_PRIVATE_NEXUS", "MINO_ALLOW_INSECURE_HTTP",
+    "MINO_NODE_TOKEN_ORIGIN", "MINO_WEB_POOL_TAGS", "MINO_NEXUS_URL", "MINO_NODE_TOKEN",
 )
 
 

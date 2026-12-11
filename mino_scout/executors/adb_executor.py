@@ -428,7 +428,8 @@ class AdbExecutor:
                 self._focus_actions.pop(focus_key, None)
         # 上游是 ctx.run_context.adb["serial"]（RunContext 查库 + 跑 connectivity_probe
         # 得来）。Scout 不查库，serial 由 Nexus 在 EXECUTE.device_hint 里注入。
-        serial = str(ctx.device.adb_serial or "").strip()
+        from mino_scout.runtime.slot import resolve_adb_serial
+        serial = resolve_adb_serial(str(ctx.device.adb_serial or "").strip())
         try:
             if ctx.device.is_web:
                 return make_event_result(

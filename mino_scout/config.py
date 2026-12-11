@@ -25,15 +25,25 @@ LAN_HOST = "mino.local"
 SCOUT_ID_LEN = 16
 
 
+def _expand_dir(raw: str) -> Path:
+    return Path(os.path.expandvars(raw)).expanduser().resolve()
+
+
 def _environment_dir(dev: bool) -> Path:
     if dev:
         explicit = str(os.environ.get("MINO_SCOUT_DEV_HOME") or "").strip()
         if explicit:
-            return Path(explicit).expanduser().resolve()
+            return _expand_dir(explicit)
+        # Edge/container plugins installed as unfrozen Python packages pass MINO_SCOUT_HOME
+        # together with MINO_SLOT_NODE_ID; normal local dev still stays isolated in ~/.mino-dev.
+        if str(os.environ.get("MINO_SLOT_NODE_ID") or "").strip():
+            managed_home = str(os.environ.get("MINO_SCOUT_HOME") or "").strip()
+            if managed_home:
+                return _expand_dir(managed_home)
         return Path.home() / ".mino-dev" / "scout"
     override = str(os.environ.get("MINO_SCOUT_HOME") or "").strip()
     if override:
-        return Path(override).expanduser().resolve()
+        return _expand_dir(override)
     return Path.home() / ".mino" / "scout"
 
 
@@ -171,12 +181,19 @@ def resolve_hostname() -> str:
 
 
 def resolve_scout_id(*, override: str = "", persist: bool = True) -> str:
-    """CLI `--node-id` wins (sanitized). Else `config.scout_id`. Else generate once."""
+    """CLI `--node-id` wins (sanitized). Else `MINO_SLOT_NODE_ID`. Else `config.scout_id`. Else generate once."""
     sid = sanitize_scout_id(override)
     if sid:
         return sid
+    from mino_scout.runtime.slot import slot_node_id
+    managed_slot = slot_node_id()
     path = config_path()
     cfg = load_config(path)
+    if managed_slot:
+        if persist and cfg.get("scout_id") != managed_slot:
+            cfg["scout_id"] = managed_slot
+            save_config(cfg, path)
+        return managed_slot
     existing = sanitize_scout_id(str(cfg.get("scout_id") or ""))
     if existing:
         if persist and cfg.get("scout_id") != existing:
@@ -227,16 +244,30 @@ def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] 
     cfg = config if config is not None else load_config()
     pending = str(cfg.get("pending_nexus_url") or "").strip()
     configured = pending or str(cfg.get("nexus_url") or "").strip()
-    destination = str(nexus or "").strip() or configured
+    env_nexus = str(os.environ.get("MINO_NEXUS_URL") or "").strip()
+    destination = str(nexus or "").strip() or env_nexus or configured
     if not destination:
         if not development():
             raise ValueError("nexus_url_required: 请通过云端安装请求绑定 Scout")
         destination = "http://127.0.0.1:50101"
     origin = nexus_origin(destination)
     target = urlsplit(origin)
-    if development():
+    from mino_scout.runtime.slot import slot_managed
+    managed_slot = slot_managed()
+    allow_private_nexus = str(os.environ.get("MINO_ALLOW_PRIVATE_NEXUS") or "").strip().lower() in {"1", "true", "yes"}
+    allow_insecure_http = str(os.environ.get("MINO_ALLOW_INSECURE_HTTP") or "").strip().lower() in {"1", "true", "yes"}
+    if development() and not managed_slot:
         if target.hostname != "127.0.0.1" or target.port != 50101:
             raise ValueError("开发 Scout 只能连接本机 Nexus :50101；请检查开发配置")
+    elif managed_slot and allow_private_nexus:
+        # Private/LAN/Tailscale Nexus access requires explicit deployment policy opt-in;
+        # plaintext HTTP is still rejected unless loopback/dev or explicitly opted in.
+        if target.scheme not in {"http", "https"} or not target.hostname:
+            raise ValueError("托管槽位 Scout 需要有效的 HTTP/HTTPS Nexus 地址")
+        if target.scheme != "https" and not (
+            allow_insecure_http or (development() and target.hostname in {"127.0.0.1", "localhost", "::1"})
+        ):
+            raise ValueError("托管槽位访问私网 Nexus 必须使用 HTTPS（明文 HTTP 需显式 MINO_ALLOW_INSECURE_HTTP=1）")
     else:
         if target.scheme != "https" or target.port is not None:
             raise ValueError("正式 Scout 必须使用无开发端口的 HTTPS Nexus 入口")
@@ -251,7 +282,11 @@ def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] 
         else:
             if not address.is_global:
                 raise ValueError("正式 Scout 不能连接本机或私网 Nexus")
-    tok = str(token or "").strip()
+    env_token = str(os.environ.get("MINO_NODE_TOKEN") or "").strip()
+    env_token_origin = str(os.environ.get("MINO_NODE_TOKEN_ORIGIN") or "").strip()
+    if env_token and env_token_origin and nexus_origin(env_token_origin) != origin:
+        raise ValueError("node_token_origin_mismatch: MINO_NODE_TOKEN 与预期 Nexus 源不一致")
+    tok = str(token or "").strip() or env_token
     if not tok:
         pending_token = str(cfg.get("pending_install_token") or "").strip()
         if pending_token:
