@@ -116,6 +116,8 @@ def run_legacy(core, req):
 
 class ScriptRecords:
     _admission_locks = tuple(threading.RLock() for _ in range(256))
+    _entering_submissions = 0
+
     def __init__(self, core, store, owner, profile, *, origin=None):
         self.core, self.store, self.owner, self.profile = core, store, owner, profile
         from mino_scout.runtime.storage_scope import authenticated
@@ -453,8 +455,14 @@ class ScriptRecords:
         if store_id:
             metadata[P.SCRIPT_STORE_KEY] = store_id
         serial = android_device_serial(payload.sn, req.device_hint or {}).strip() if payload.platform == "android" else ""
-        with android_ime_activity.use(serial) as admitted:
-            return self._admit(req, payload, timeout, metadata, digest, store_id, serial, admitted)
+        with self.lock:
+            self._entering_submissions += 1
+        try:
+            with android_ime_activity.use(serial) as admitted:
+                return self._admit(req, payload, timeout, metadata, digest, store_id, serial, admitted)
+        finally:
+            with self.lock:
+                self._entering_submissions -= 1
 
     def _admit(self, req, payload, timeout, metadata, digest, store_id, android_serial, ime_admitted):
         with self._admission_locks[hash(payload.attempt_id) % len(self._admission_locks)]:

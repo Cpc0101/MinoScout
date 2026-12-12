@@ -47,6 +47,15 @@ def op_path(opid):
     return path
 
 
+def _sync_dir(directory):
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def save(path, data):
     tmp = path.with_name("." + path.name + "." + uuid.uuid4().hex)
     with tmp.open("x", encoding="utf-8") as out:
@@ -55,6 +64,7 @@ def save(path, data):
         out.flush()
         os.fsync(out.fileno())
     os.replace(tmp, path)
+    _sync_dir(path.parent)
 
 
 def read(opid):
@@ -138,15 +148,32 @@ def status(opid, running=None):
     return result
 
 
-def fence_unstarted(opid, build_id, *, running=None):
+def matches_submit(old, params):
+    if old.get("phase") == "unstarted_fenced" and "params" not in old:
+        # Legacy tombstones recorded only the build. They are permanent vetoes.
+        return old.get("build_id") == params.get("build_id")
+    return old.get("params") == params
+
+
+def fence_unstarted(opid, build_id, *, running=None, original_params=None):
     """Write a terminal tombstone when proving an operation never started on this node.
 
     Must execute under install.lock. If the operation directory already exists,
     never overwrite it — return the real persisted receipt instead.
     """
+    if not BUILD.fullmatch(build_id) or build_id.lower() == "latest":
+        raise ValueError("必须指定有效的固定 build_id")
+    if original_params is not None and (not isinstance(original_params, dict)
+            or set(original_params) != {"build_id", "release_tag", "action", "rollback_of"}
+            or original_params.get("build_id") != build_id
+            or original_params.get("action") not in {"update", "rollback"}
+            or not all(isinstance(v, str) for v in original_params.values())):
+        raise ValueError("operation_id 参数冲突")
     with lock():
         old = read(opid)
         if old:
+            if old.get("build_id") != build_id or (original_params is not None and not matches_submit(old, original_params)):
+                raise ValueError("operation_id 参数冲突")
             return receipt(old)
         other = active()
         if other:
@@ -162,7 +189,10 @@ def fence_unstarted(opid, build_id, *, running=None):
             if any(installed_build.get(key) != current_build.get(key) for key in ("build_id", "source_commit", "dirty")):
                 raise RuntimeError("磁盘安装与当前进程身份不一致，拒绝签发未开始围栏")
         directory = op_path(opid)
-        directory.mkdir(mode=0o700, exist_ok=True)
+        # A path without an operation receipt is ambiguous, not proof that
+        # no helper was ever staged. Do not adopt or overwrite it.
+        directory.mkdir(mode=0o700)
+        _sync_dir(directory.parent)
         now = time.time()
         data = {
             "operation_id": opid,
@@ -175,6 +205,8 @@ def fence_unstarted(opid, build_id, *, running=None):
             "created_at": now,
             "retention": {"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": now},
         }
+        if original_params is not None:
+            data["params"] = dict(original_params)
         write(data)
         return receipt(data)
 
@@ -191,6 +223,13 @@ def _confirm_build(data, running):
     if (running.get("build_id") != expected or running.get("dirty") is not False
             or (commit and running.get("source_commit") != commit)):
         return False
+    if data.get("phase") == "awaiting_control_plane":
+        # Restore the actual swap/rollback phase for release verification; do
+        # not invent historical rollback evidence for an older receipt.
+        before_wait = data.pop("before_control_plane_wait", {})
+        data.pop("phase", None)
+        data.pop("reason", None)
+        data.update({key: before_wait[key] for key in ("phase", "reason") if key in before_wait})
     retention = dict(data.get("retention") or {})
     if retention.get("owner") == "mino-scout.fixed-update.v1":
         retention.update(closed=True, ended_at=time.time())
@@ -328,7 +367,7 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
     with lock():
         old = read(opid)
         if old:
-            if old["params"] != params:
+            if not matches_submit(old, params):
                 raise ValueError("operation_id 参数冲突")
             return receipt(old)
         other = active()
@@ -567,6 +606,28 @@ def _startup_failure(opid, reason, rollback):
         write(data, **{field: reason[:500]})
 
 
+def _verification_timeout(opid, *, rollback, healthy, candidate_exit=None):
+    # status() confirms the candidate under this same lock. Claim the stop
+    # decision before issuing it so a late status cannot certify a dying child.
+    verifying = "rollback_verifying" if rollback else "verifying"
+    terminal = "rolled_back" if rollback else "succeeded"
+    with lock(wait_sec=5):
+        current = read(opid)
+        if current["state"] == terminal:
+            return True
+        if current["state"] != verifying:
+            raise RuntimeError("原更新核验状态已变化，拒绝停止进程")
+        if healthy:
+            if current.get("phase") != "awaiting_control_plane":
+                current["before_control_plane_wait"] = {key: current[key] for key in ("phase", "reason") if key in current}
+            write(current, phase="awaiting_control_plane",
+                  reason="进程健康且本地 build 匹配，控制面暂不可达；等待重连核验")
+            return "awaiting_control_plane"
+        write(current, state="installing", phase="stopping_unverified",
+              **({"candidate_exit": candidate_exit} if candidate_exit else {}))
+    return False
+
+
 def _start_and_verify(data, rollback=False):
     from mino_scout.tools.keep_alive.supervisor import saved_supervisor
 
@@ -609,13 +670,10 @@ def _start_and_verify(data, rollback=False):
         if child.poll() is not None:
             break
         time.sleep(1)
-    if child.poll() is None and _candidate_locally_healthy(data, child.pid, created, rollback=rollback):
-        with lock():
-            write(read(data["operation_id"]),
-                  state="rollback_verifying" if rollback else "verifying",
-                  phase="awaiting_control_plane",
-                  reason="新版进程健康且本地 build 匹配，控制面暂不可达；保留运行进程等待重连后自动完成在线核验")
-        return "awaiting_control_plane"
+    healthy = child.poll() is None and _candidate_locally_healthy(data, child.pid, created, rollback=rollback)
+    outcome = _verification_timeout(data["operation_id"], rollback=rollback, healthy=healthy)
+    if outcome:
+        return outcome
     from mino_scout.tools.keep_alive.process_control import request_local_stop
     if child.poll() is None:
         try:
@@ -676,6 +734,8 @@ def _start_managed_and_verify(data, service, *, rollback):
             process, created = candidate
             if service.owns(process.pid) and _confirm_registered_process(opid, process.pid, created):
                 return True
+            if read(opid)["state"] == ("rolled_back" if rollback else "succeeded"):
+                return True
             try:
                 if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                     candidate_exited = True
@@ -684,19 +744,14 @@ def _start_managed_and_verify(data, service, *, rollback):
                 candidate_exited = True
                 break
         time.sleep(.4)
-    if (not candidate_exited and start_error is None and candidate is not None
-            and service.owns(candidate[0].pid)
-            and _candidate_locally_healthy(data, candidate[0].pid, candidate[1], rollback=rollback)):
-        with lock():
-            write(read(opid),
-                  state="rollback_verifying" if rollback else "verifying",
-                  phase="awaiting_control_plane",
-                  reason="新版进程健康且本地 build 匹配，控制面暂不可达；保留运行进程等待重连后自动完成在线核验")
-        return "awaiting_control_plane"
-    if candidate_exited and not rollback:
-        with lock():
-            write(read(opid), candidate_exit={"pid": candidate[0].pid, "created_at": candidate[1],
-                                              "observed_at": time.time(), "service_owner": service.kind})
+    healthy = (not candidate_exited and start_error is None and candidate is not None
+               and service.owns(candidate[0].pid)
+               and _candidate_locally_healthy(data, candidate[0].pid, candidate[1], rollback=rollback))
+    exited = ({"pid": candidate[0].pid, "created_at": candidate[1], "observed_at": time.time(),
+               "service_owner": service.kind} if candidate_exited and not rollback else None)
+    outcome = _verification_timeout(opid, rollback=rollback, healthy=healthy, candidate_exit=exited)
+    if outcome:
+        return outcome
     # Disable KeepAlive / Restart=on-failure before touching the installed bin.
     stopped_res = subprocess.run(service.command("stop"), check=False, capture_output=True, timeout=30)
     if stopped_res.returncode != 0 and (service.systemd or not service.unloaded()):
@@ -803,6 +858,8 @@ def _helper(opid, *, recover=False):
             # A child/verification attempt may have added diagnostics since our
             # original snapshot; never overwrite them with stale helper data.
             data = read(opid)
+            if data["state"] in FINAL:
+                return 0 if data["state"] in {"succeeded", "rolled_back"} else 1
             write(data, state="needs_operator", reason=type(exc).__name__ + ": " + str(exc)[:500])
         return 1
 

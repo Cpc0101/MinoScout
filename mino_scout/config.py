@@ -181,12 +181,14 @@ def resolve_hostname() -> str:
 
 
 def resolve_scout_id(*, override: str = "", persist: bool = True) -> str:
-    """CLI `--node-id` wins (sanitized). Else `MINO_SLOT_NODE_ID`. Else `config.scout_id`. Else generate once."""
+    """Managed identities are fixed; only unmanaged Scouts may override the configured ID."""
     sid = sanitize_scout_id(override)
-    if sid:
-        return sid
     from mino_scout.runtime.slot import slot_node_id
     managed_slot = slot_node_id()
+    if managed_slot and override and sid != managed_slot:
+        raise ValueError("slot_node_id_conflict")
+    if sid and not managed_slot:
+        return sid
     path = config_path()
     cfg = load_config(path)
     if managed_slot:
@@ -255,19 +257,12 @@ def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] 
     from mino_scout.runtime.slot import slot_managed
     managed_slot = slot_managed()
     allow_private_nexus = str(os.environ.get("MINO_ALLOW_PRIVATE_NEXUS") or "").strip().lower() in {"1", "true", "yes"}
-    allow_insecure_http = str(os.environ.get("MINO_ALLOW_INSECURE_HTTP") or "").strip().lower() in {"1", "true", "yes"}
     if development() and not managed_slot:
         if target.hostname != "127.0.0.1" or target.port != 50101:
             raise ValueError("开发 Scout 只能连接本机 Nexus :50101；请检查开发配置")
     elif managed_slot and allow_private_nexus:
-        # Private/LAN/Tailscale Nexus access requires explicit deployment policy opt-in;
-        # plaintext HTTP is still rejected unless loopback/dev or explicitly opted in.
-        if target.scheme not in {"http", "https"} or not target.hostname:
-            raise ValueError("托管槽位 Scout 需要有效的 HTTP/HTTPS Nexus 地址")
-        if target.scheme != "https" and not (
-            allow_insecure_http or (development() and target.hostname in {"127.0.0.1", "localhost", "::1"})
-        ):
-            raise ValueError("托管槽位访问私网 Nexus 必须使用 HTTPS（明文 HTTP 需显式 MINO_ALLOW_INSECURE_HTTP=1）")
+        if target.scheme != "https":
+            raise ValueError("托管槽位访问 Nexus 必须使用 HTTPS")
     else:
         if target.scheme != "https" or target.port is not None:
             raise ValueError("正式 Scout 必须使用无开发端口的 HTTPS Nexus 入口")
@@ -284,6 +279,8 @@ def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] 
                 raise ValueError("正式 Scout 不能连接本机或私网 Nexus")
     env_token = str(os.environ.get("MINO_NODE_TOKEN") or "").strip()
     env_token_origin = str(os.environ.get("MINO_NODE_TOKEN_ORIGIN") or "").strip()
+    if managed_slot and env_token and not env_token_origin:
+        raise ValueError("node_token_origin_required")
     if env_token and env_token_origin and nexus_origin(env_token_origin) != origin:
         raise ValueError("node_token_origin_mismatch: MINO_NODE_TOKEN 与预期 Nexus 源不一致")
     tok = str(token or "").strip() or env_token

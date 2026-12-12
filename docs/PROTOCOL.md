@@ -846,6 +846,7 @@ Nexus scout_updates 表持久保存 operation/参数/等待截止/门禁和最�
 needs_operator 不做后台轮询；显式查询原节点、原操作时才核验。终态的目标 build 必须等于原申请。
 成功须 helper 已核验的 build 与当前节点/连接/进程实际加载的 build 均为目标；自动回滚须二者等于派发前记录的基线且等于回执 previous_build_id。
 failed 仅在以下两种有证明情形且具备当前认证连接身份时可解除门禁：（1）`helper_launch_fenced`、`execution_started=no`；（2）显式 `reconcile-unstarted` 核验当前连接仍为派发前同一 `baseline_process_generation` 且运行基线一致，Scout 在本机 `install.lock` 内确认原操作从未创建且无其他安装、写入 `unstarted_fenced`（`execution_started=no`）终止围栏防延迟重放。
+仅当前节点通告 `node.update.features` 包含 `fence_unstarted_v1`、原操作状态明确为 `not_found` 转入人工维护且进程代次未变时，MCP `scout_update_reconcile_unstarted` 可显式请求围栏。传递原固定安装参数及派发前进程代次；残缺的操作目录不构成未开始证明。相同操作晚到的提交只返回持久围栏，不执行安装。查询不创建围栏。
 不满足上述证明（如进程代次已变、旧回执缺失必要字段或回滚无原始基线）时继续保留门禁；不得据此重派、改写原回执或手工删数据库行。
 
 Scout 在同一锁内核对设备/IDE 活动及隔离 lane，再封闭本地新操作。
@@ -1666,3 +1667,9 @@ Nexus 在调用分配逻辑前为 inner ID 持久保留 unknown 回执，分配�
   - `pool_tags`：字符串标签列表（如 `["android","arm64","virtual","android-14"]`），用于按池标签选取空闲虚拟槽位；与显式 `sn`/`sns` 互斥。
 
 同一逻辑槽位 `node_id` 在新实例顶班注册（`host_instance_id` 变更）时，Nexus 自动将该节点名下当前及历史持久化设备的 `device_app_sessions` 标记为 `stale=1`（`stale_reason="slot_host_instance_changed"`），防止新虚拟机误信旧登录态；若标脏失败，待失效设备集合持久化并在重试成功前阻止该节点接收新任务；未释放资源租约仍受原安全围栏保护，不被换班静默解除。
+
+已认证的当前 Scout 通过 `script.callback/op=slot.state_ack` 确认排空或恢复。请求绑定
+`node_connection_generation`、`host_instance_id`、`slot_generation`、`node_state`、
+`drain_request_id`（排空时必填）和连接内递增的正整数 `state_seq`。只有 Nexus 应用状态并在 PASS 的
+data 中回显上述六项，才是该次状态的回执。旧连接、乱序请求、同序号冲突、实例不符及机态失效未完成时的
+online 确认均拒绝；一旦启用确认，该连接后续普通心跳不覆盖已确认状态。托管连接首次注册或重连后，收到本连接的就绪确认前仅允许在途收尾与查询，不按普通心跳开放新派单；未托管连接不要求此确认。单个回执不证明工作进程或记录同步已结束。

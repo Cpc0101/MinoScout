@@ -35,6 +35,9 @@ jobs:
       - run: python -B scripts/check_mail_broker.py
       - run: python -B scripts/check_record_dead_letters.py
       - run: python -B scripts/check_record_pending_index.py
+      - run: python -B scripts/check_slot_handoff_receipts.py
+      - run: python -B scripts/check_slot_handoff_interleavings.py
+      - run: python -B scripts/check_slot_record_handoff.py
       - run: python -B scripts/check_script_workspace_gc.py
       - run: python -B scripts/check_script_repo_pins.py
       - run: python -B scripts/check_account_blocker.py

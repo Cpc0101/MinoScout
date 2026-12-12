@@ -158,6 +158,62 @@ def verify_build():
     assert (verified["child_pid"], verified["child_created"]) == (pid, created)
 
 
+def remote_verdict_at_deadline():
+    # The candidate's real status path confirms its build between the helper's
+    # last local observation and its timeout decision.
+    pid = os.getpid()
+    created = F.psutil.Process(pid).create_time()
+    baseline = {"build_id": "baseline", "source_commit": "a" * 40, "dirty": False}
+    candidate = {"build_id": "candidate", "source_commit": "b" * 40, "dirty": False}
+    for rollback, locally_healthy in ((False, False), (False, True), (True, False)):
+        identity = baseline if rollback else candidate
+        expected = "rolled_back" if rollback else "succeeded"
+        opid = f"deadline-{int(rollback)}-{int(locally_healthy)}"
+        directory = F.op_path(opid)
+        directory.mkdir()
+        data = {"operation_id": opid, "build_id": candidate["build_id"], "source_commit": candidate["source_commit"],
+                "previous_build_id": baseline["build_id"], "previous_source_commit": baseline["source_commit"],
+                "state": "rollback_verifying" if rollback else "verifying", "parent_pid": 1, "parent_created": 0}
+        F.write(data)
+        manager = Mock(systemd=True, owns=lambda child: child == pid)
+        manager.start.return_value = created - .2
+        manager.command.side_effect = lambda op: [op]
+        manager.main_pid.return_value = 0
+        ran = []
+        clock = SimpleNamespace(monotonic=lambda: float(len(ran) * 121), time=F.time.time, sleep=lambda sec: ran.append(True))
+        def late_status(*_args, **_kwargs):
+            receipt = F.status(opid, identity)
+            assert receipt["state"] == expected and receipt["running_version_verified"]
+            return locally_healthy
+        with patch.object(F, "time", clock), patch.object(service, "read_pid", return_value=pid), \
+                patch.object(F, "_confirm_registered_process", return_value=False), \
+                patch.object(F, "_candidate_locally_healthy", side_effect=late_status), \
+                patch("mino_scout.tools.keep_alive.process_control.stop_requested_for", return_value=False), \
+                patch.object(F.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as cmd:
+            outcome = F._start_managed_and_verify(data, manager, rollback=rollback)
+            assert all(call.args[0] != ["stop"] for call in cmd.call_args_list), "helper stopped a confirmed build"
+            assert outcome is True and F.read(opid)["state"] == expected
+
+
+def stop_wins_and_wait_recovers():
+    pid, created = os.getpid(), F.psutil.Process().create_time()
+    identity = {"build_id": "baseline", "dirty": False}
+    for healthy in (False, True):
+        opid = f"rollback-deadline-{int(healthy)}"
+        F.op_path(opid).mkdir()
+        F.write({"operation_id": opid, "state": "rollback_verifying", "phase": "rolling_back",
+                 "build_id": "target", "previous_build_id": "baseline", "child_pid": pid, "child_created": created})
+        outcome = F._verification_timeout(opid, rollback=True, healthy=healthy)
+        assert outcome == ("awaiting_control_plane" if healthy else False)
+        answer = F.status(opid, identity)
+        if healthy:
+            # Package verifier consumes the actual rollback phase after reconnect.
+            assert answer["state"] == "rolled_back" and answer["phase"] == "rolling_back" and not answer.get("reason")
+        else:
+            assert answer["state"] == "installing" and answer["phase"] == "stopping_unverified"
+            assert not answer.get("running_version_verified")
+
+
 def late_helper(root):
     opid = "launch-fence-fixture"
     binary = root / "bin"
@@ -193,6 +249,28 @@ def late_helper(root):
             mutation.assert_not_called()
 
 
+def unstarted_handoff():
+    from mino_scout.runtime.input_contract import runtime_input_capabilities
+    update = next(c for c in runtime_input_capabilities() if c["id"] == "node.update")
+    assert P.SCOUT_UPDATE_FENCE_FEATURE in update["features"]
+    baseline = {"build_id": "old-build", "dirty": False}
+    opid = "before-submit-crash"
+    original = {"build_id": "target", "release_tag": "v1", "action": "update", "rollback_of": ""}
+    result = F.fence_unstarted(opid, "target", running=baseline, original_params=original)
+    assert result["state"] == "failed" and result["phase"] == "unstarted_fenced" and result["execution_started"] == "no"
+    with patch("mino_scout.config.development", return_value=False), patch.object(F.subprocess, "Popen") as launch:
+        assert F.submit(opid, "target", release_tag="v1") == result
+        rejected(ValueError, F.submit, opid, "target", release_tag="different")
+        launch.assert_not_called()
+    assert F.status(opid) == result
+    assert F.fence_unstarted(opid, "target", running=baseline, original_params=original) == result
+    broken = F.op_path("missing-receipt")
+    broken.mkdir()
+    (broken / "helper-bin").mkdir()
+    rejected(FileExistsError, F.fence_unstarted, broken.name, "target", running=baseline, original_params=original)
+    assert not (broken / "operation.json").exists()
+
+
 def forced_stop_exit(root):
     from mino_scout.runtime import service_logs
 
@@ -215,6 +293,11 @@ if __name__ == "__main__":
         with patch.dict(os.environ, {"MINO_SCOUT_HOME": temp, "MINO_SCOUT_DEV_HOME": temp}):
             handoff(Path(temp))
             verify_build()
+            for verify in (remote_verdict_at_deadline, stop_wins_and_wait_recovers):
+                with tempfile.TemporaryDirectory(prefix="scout-update-deadline-") as home, \
+                        patch.dict(os.environ, {"MINO_SCOUT_HOME": home, "MINO_SCOUT_DEV_HOME": home}):
+                    verify()
             late_helper(Path(temp))
+            unstarted_handoff()
             forced_stop_exit(Path(temp))
     print("PASS: legacy v2 roundtrip, strict version mismatch, additive feature baseline, managed stop/reexec/update build verification")

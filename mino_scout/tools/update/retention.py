@@ -57,6 +57,8 @@ def prune_locked(home: Path, *, current_build: str, keep: int = KEEP):
             if data.get('operation_id') != directory.name:
                 return []
             params = data.get('params')
+            if params is None and data.get('phase') == 'unstarted_fenced' and data.get('state') == 'failed':
+                params = {}  # Original v1 tombstones have neither payloads nor rollback references.
             if not isinstance(params, dict):
                 return []
             ref = params.get('rollback_of')

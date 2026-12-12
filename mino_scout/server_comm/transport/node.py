@@ -19,6 +19,7 @@ import json
 import random
 import sqlite3
 import time
+import threading
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -31,6 +32,7 @@ from mino_scout.tools.keep_alive.log import SLog, current_node_id
 from mino_scout.schemas import EventStatus
 
 TAG = "NodeTransport"
+_SLOT_RECEIPT_LOCK = threading.Lock()
 
 _BACKOFF_START = 1.0
 _BACKOFF_MAX = 30.0
@@ -94,6 +96,9 @@ def _apply_registered_credentials(reg: P.Registered, core: ScoutCore, transport:
     changed = False
     new_id = sanitize_scout_id(str(getattr(reg, "node_id", "") or ""))
     if new_id and new_id != core.node_id:
+        from mino_scout.runtime.slot import slot_managed
+        if slot_managed():
+            raise ValueError("slot_registered_identity_mismatch")
         core.node_id = new_id
         core.scout_id = new_id
         cfg["scout_id"] = new_id
@@ -155,6 +160,9 @@ class NodeTransport:
         self._stop = asyncio.Event()
         self._intentional_stop = False
         self._connection_registered = False
+        self._slot_state_seq = 0
+        self._slot_state_ack = None
+        self._slot_status_task: Optional[asyncio.Task] = None
         self._seen_register = False
         self._last_devices: dict[str, P.DeviceManifest] = {}
         # 心跳先发缓存。正常只占用一个探针线程，第二个仅供看门狗恢复；
@@ -203,8 +211,9 @@ class NodeTransport:
 
     async def _local_stop_loop(self):
         from mino_scout.tools.keep_alive.process_control import local_stop_requested
+        from mino_scout.runtime.slot import slot_role
         while not self._stop.is_set():
-            if await asyncio.to_thread(local_stop_requested):
+            if await asyncio.to_thread(lambda: local_stop_requested() or slot_role() == "retired"):
                 self.request_shutdown()
                 return
             try:
@@ -240,6 +249,9 @@ class NodeTransport:
             backoff = _BACKOFF_START
             while not self._stop.is_set():
                 from mino_scout.runtime.slot import is_standby
+                from mino_scout.runtime.slot import slot_role
+                if slot_role() == "retired":
+                    break
                 if is_standby():
                     await asyncio.to_thread(
                         self._write_slot_status,
@@ -316,6 +328,9 @@ class NodeTransport:
             plugin_progress.set_progress_hook(None)
             await self._cancel_device_refresh()
             await self._cancel_record_sync()
+            if self._slot_status_task is not None:
+                self._slot_status_task.cancel()
+                await asyncio.gather(self._slot_status_task, return_exceptions=True)
             self._execution_pool.shutdown(wait=False, cancel_futures=True)
             self._control_pool.shutdown(wait=False, cancel_futures=True)
             self._wait_pool.shutdown(wait=False, cancel_futures=True)
@@ -326,6 +341,49 @@ class NodeTransport:
                 SLog.w(TAG, f"playwright 退出清理: {exc}")
             guard.release(HOLDER_NEXUS)
 
+    def _start_slot_status(self, hb, devices):
+        # At most one in-flight scan per daemon, including across reconnects.
+        if self._slot_status_task is not None and not self._slot_status_task.done():
+            return
+        self._slot_status_task = asyncio.create_task(self._confirmed_slot_status(hb, devices))
+        self._slot_status_task.add_done_callback(self._slot_status_done)
+
+    def _slot_status_done(self, task):
+        if self._slot_status_task is task:
+            self._slot_status_task = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            SLog.w(TAG, f"槽位回执暂不可用: {type(error).__name__}")
+
+    async def _confirmed_slot_status(self, hb, devices):
+        from mino_scout.runtime.slot import _control_marker
+        state = "draining" if hb.node_state == "draining" else "online"
+        req_id = ""
+        confirmed = False
+        generation = hb.node_connection_generation
+        marker = _control_marker()
+        if hb.slot_managed or marker:
+            req_id = str(marker.get("drain_request_id") or "")
+            key = (generation, state, req_id, hb.host_instance_id, hb.slot_generation)
+            if (state == "draining") == bool(marker.get("draining")):
+                if key != self._slot_state_ack:
+                    self._slot_state_seq += 1
+                    fields = dict(node_state=state, drain_request_id=req_id, state_seq=self._slot_state_seq,
+                                  host_instance_id=hb.host_instance_id, slot_generation=hb.slot_generation,
+                                  node_connection_generation=generation)
+                    request = P.Execute(run_id="", step_idx=-1, sn="", capability_id="script.callback",
+                                        params={"op": "slot.state_ack", **fields}, timeout_sec=5.0)
+                    reply = await self._request(P.MsgType.EXECUTE, request, timeout=5.0)
+                    result = getattr(reply, "payload", None)
+                    if (isinstance(result, P.Result) and result.status == P.EventStatus.PASS and
+                            result.run_id == request.run_id and result.step_idx == request.step_idx and
+                            all((result.data or {}).get(k) == v for k, v in fields.items())):
+                        self._slot_state_ack = key
+                confirmed = self._slot_state_ack == key
+        await asyncio.to_thread(self._write_slot_status, state=state, active_runs=list(hb.active_runs or []),
+                                devices=devices, registered=True, drain_announced=confirmed and state == "draining",
+                                confirmed_request_id=req_id if confirmed else "", state_confirmed=confirmed,
+                                node_connection_generation=generation)
+
     def _write_slot_status(
         self,
         *,
@@ -334,36 +392,44 @@ class NodeTransport:
         devices: list[Any],
         registered: bool,
         drain_announced: bool,
+        confirmed_request_id: str = "",
+        state_confirmed: bool = False,
+        node_connection_generation: str = "",
     ) -> None:
-        from mino_scout.runtime.slot import current_drain_request, write_live_slot_status
+        from mino_scout.runtime.slot import write_live_slot_status
 
-        pending_admissions = 0
-        pending_record_sync = 0
-        records_mgr = getattr(self.core, "_script_records", None)
-        if records_mgr is not None:
+        pending_admissions = pending_record_sync = -1
+        mgr = getattr(self.core, "_script_records", None)
+        if state == "draining" and registered and mgr is not None:
+            from mino_scout.plugins import tool_tasks
             try:
-                with records_mgr.lock:
-                    pending_admissions = len(getattr(records_mgr, "_admitting", None) or {})
-            except Exception:
-                pending_admissions = 0
-            try:
-                pending_record_sync = len(records_mgr.store.pending(limit=64))
-            except Exception:
-                pending_record_sync = 0
-        drain_req = current_drain_request()
-        drain_req_id = str(drain_req.get("drain_request_id") or "") if state == "draining" else ""
-        write_live_slot_status(
-            node_id=self.core.node_id,
-            state=state,
-            active_runs=active_runs,
-            devices=devices,
-            registered=registered,
-            drain_announced=drain_announced,
-            drain_request_id=drain_req_id,
-            process_generation=str(getattr(self.core.binding_guard, "process_generation", "") or ""),
-            pending_admissions=pending_admissions,
-            pending_record_sync=pending_record_sync,
-        )
+                # Read jobs after the admission fence, not just from the earlier heartbeat.
+                with mgr.lock:
+                    pending_admissions = len(mgr._admitting) + mgr._entering_submissions
+                    active_runs = sorted(set(active_runs) | {job["run_id"] for job in mgr.jobs.values()})
+                if self.core._update_busy_detail(tool_tasks):
+                    pending_admissions += 1
+                with self.core._lock:
+                    if self.core._update_io or self.core._update_busy:
+                        pending_admissions += 1
+                pending_record_sync, unfinished = mgr.store.handoff_blockers()
+                pending_admissions = max(pending_admissions, unfinished)
+            except Exception as exc:
+                pending_admissions = pending_record_sync = -1
+                SLog.w(TAG, f"槽位排空计数未知: {type(exc).__name__}")
+        # Serialize publishers, never scans or the socket/command admission path.
+        # A late registered writer either precedes disconnect or sees the retired epoch.
+        guard = self.core.binding_guard
+        with _SLOT_RECEIPT_LOCK:
+            if registered and (not node_connection_generation or node_connection_generation != guard.connection_generation):
+                return
+            write_live_slot_status(
+                node_id=self.core.node_id, state=state, active_runs=active_runs, devices=devices,
+                registered=registered, drain_announced=drain_announced, drain_request_id=confirmed_request_id,
+                confirmed_request_id=confirmed_request_id, state_confirmed=state_confirmed,
+                node_connection_generation=node_connection_generation, process_generation=guard.process_generation,
+                pending_admissions=pending_admissions, pending_record_sync=pending_record_sync,
+            )
 
     def _keep_power(self) -> None:
         """休眠时不要把 caffeinate 拉回来。"""
@@ -428,7 +494,14 @@ class NodeTransport:
         if str(self.nexus_url or "").startswith("wss://"):
             connect_kw["ssl"] = ssl.create_default_context(cafile=certifi.where())
         self._last_disconnect = {}
-        async with websockets.connect(self.nexus_url, **connect_kw) as ws:
+        connector = websockets.connect
+        from mino_scout.runtime.slot import slot_managed
+        if slot_managed():
+            class BoundOriginConnect(websockets.connect):
+                def process_redirect(self, exc):
+                    return exc  # The REGISTER credential is issued for the configured origin.
+            connector = BoundOriginConnect
+        async with connector(self.nexus_url, **connect_kw) as ws:
             connected_at = time.monotonic()
             self._ws = ws
             self._connection("registering", connected=True)
@@ -639,17 +712,7 @@ class NodeTransport:
                 SLog.i(TAG, f"已安装插件解除导入停用: {', '.join(released)}")
         first_hb = await asyncio.to_thread(self._heartbeat_payload, devices)
         await self._send(P.MsgType.HEARTBEAT, first_hb)
-        try:
-            await asyncio.to_thread(
-                self._write_slot_status,
-                state="draining" if first_hb.node_state == "draining" else "online",
-                active_runs=list(first_hb.active_runs or []),
-                devices=devices,
-                registered=True,
-                drain_announced=(first_hb.node_state == "draining"),
-            )
-        except Exception:
-            pass
+        self._start_slot_status(first_hb, devices)
         try:
             from mino_scout.tools.keep_alive.runtime_sidecar import write_runtime_sidecar
 
@@ -822,17 +885,7 @@ class NodeTransport:
             await self._send_heartbeat(hb)
             if generation:
                 self._mark_delta_sent(generation)
-        try:
-            await asyncio.to_thread(
-                self._write_slot_status,
-                state="draining" if hb.node_state == "draining" else "online",
-                active_runs=list(hb.active_runs or []),
-                devices=list(self._last_devices.values()),
-                registered=self._connection_registered,
-                drain_announced=(hb.node_state == "draining"),
-            )
-        except Exception:
-            pass
+        self._start_slot_status(hb, list(self._last_devices.values()))
         self._start_device_refresh()
         self._start_record_sync()
         # _connection already persists the sidecar, including build diagnostics.

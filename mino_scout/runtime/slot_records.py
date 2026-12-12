@@ -28,11 +28,12 @@ import uuid
 
 from mino_scout.runtime.record_export import export_database
 from mino_scout.runtime.record_pending import PendingIndex
-from mino_scout.runtime.records import TERMINAL, identifier
+from mino_scout.runtime.records import TERMINAL, UNCONFIRMED_RECORDS, handoff_folders, identifier
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_RETENTION_DAYS = 7.0
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+BUNDLE_VERSION = 2
 _CHUNK_SIZE = 1024 * 1024
 
 
@@ -109,6 +110,8 @@ def resolve_records_root(
                     p.name for p in accounts_dir.iterdir()
                     if p.is_dir() and not p.is_symlink() and _HEX64.fullmatch(p.name)
                 )
+                if len(candidates) > 1:
+                    raise ValueError("account_profile_ambiguous")
                 if len(candidates) == 1:
                     profile = candidates[0]
 
@@ -121,12 +124,8 @@ def resolve_records_root(
     if any(p.is_symlink() for p in (base / "accounts", account, account / "workspaces")):
         raise ValueError("record_path_invalid")
     root = account / "workspaces" / "execution"
-    if not root.is_dir() and (account / "records").is_dir():
-        root = account / "records"
     if root.is_symlink() or not root.resolve().is_relative_to(base):
         raise ValueError("record_path_invalid")
-    if not allow_missing and not root.is_dir():
-        return root, profile
     return root, profile
 
 
@@ -142,16 +141,12 @@ def _legacy_sibling_root(root: Path | None) -> Path | None:
 
 
 def _compute_fingerprint(
-    attempts: list[sqlite3.Row],
+    db_digest: bytes,
     artifacts: list[dict[str, Any]],
     *,
     omit_pass_images: bool = False,
 ) -> str:
-    fp = hashlib.sha256()
-    for r in attempts:
-        fp.update(
-            f"a:{r['attempt_id']}|{r['state']}|{r['seq']}|{r['summary_version']}|{r['finished_at']}\n".encode("utf-8")
-        )
+    fp = hashlib.sha256(db_digest)
     for a in artifacts:
         present = bool(a["present"])
         if omit_pass_images and a["is_image"]:
@@ -160,30 +155,39 @@ def _compute_fingerprint(
     return fp.hexdigest()
 
 
-def _inspect_task_folder(folder: Path, *, source_root: Path | None = None) -> dict[str, Any] | None:
+def _database_digest(db):
+    digest = hashlib.sha256()
+    for statement in db.iterdump():
+        digest.update(statement.encode("utf-8") + b"\0")
+    return digest.digest()
+
+
+def _inspect_task_folder(folder: Path, *, source_root: Path | None = None, metadata_only: bool = False, db_path: Path | None = None, task_id: str | None = None, measure_disk: bool = False) -> dict[str, Any]:
     """Read summary metadata, outbox sync state, artifact inventory, and content digest for one task folder."""
-    db_path = folder / "records.sqlite3"
+    db_path = db_path or folder / "records.sqlite3"
     if folder.is_symlink() or db_path.is_symlink() or not db_path.is_file():
-        return None
-    task_id = unquote(folder.name)
-    identifier(task_id)
+        raise ValueError("record_shard_missing_or_invalid")
+    task_id = identifier(task_id or unquote(folder.name))
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
         attempts = db.execute(
-            "SELECT attempt_id, state, seq, summary_version, created_at, started_at, finished_at "
+            "SELECT attempt_id, state, seq, summary_version, acked_version, created_at, started_at, finished_at "
             "FROM attempts ORDER BY created_at, attempt_id"
         ).fetchall()
         artifacts_rows = db.execute(
             "SELECT artifact_id, attempt_id, mime, size, sha256, filename "
             "FROM artifacts ORDER BY artifact_id"
         ).fetchall()
-        try:
-            pending_attempts = [str(r[0]) for r in db.execute("SELECT DISTINCT attempt_id FROM outbox").fetchall()]
-        except sqlite3.Error:
-            pending_attempts = []
+        pending_attempts = [str(r[0]) for r in db.execute("SELECT attempt_id FROM outbox ORDER BY attempt_id")]
+        unconfirmed = {r[0] for r in db.execute(UNCONFIRMED_RECORDS)}
+        has_cancels_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preaccept_cancels'").fetchone()
+        has_cancel_fence = bool(has_cancels_table and db.execute("SELECT 1 FROM preaccept_cancels LIMIT 1").fetchone())
+        db_digest = b"" if metadata_only else _database_digest(db)
+        sqlite_bytes = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
 
     states = [str(r["state"] or "") for r in attempts]
-    all_terminal = bool(states) and all(s in TERMINAL for s in states)
+    all_terminal = all(s in TERMINAL for s in states)
     if not states:
         agg_status = "empty"
     elif not all_terminal:
@@ -211,19 +215,21 @@ def _inspect_task_folder(folder: Path, *, source_root: Path | None = None) -> di
         rel = str(a["filename"] or "")
         mime = str(a["mime"] or "").lower()
         is_image = mime.startswith("image/")
-        art_path = (folder_resolved / rel).resolve() if rel else None
-        present = bool(
-            art_path is not None
-            and art_path.is_relative_to(folder_resolved)
-            and art_path.is_file()
-            and not art_path.is_symlink()
-        )
-        size_on_disk = 0
-        if present and art_path is not None:
-            try:
-                size_on_disk = art_path.stat().st_size
-            except OSError:
-                size_on_disk = 0
+        relpath = Path(rel)
+        if relpath.is_absolute() or relpath.parts[:1] != ("artifacts",) or ".." in relpath.parts:
+            raise ValueError("record_artifact_path_invalid")
+        art_path = folder_resolved / relpath
+        if art_path.resolve() != art_path:
+            raise ValueError("record_artifact_path_invalid")
+        present = art_path.is_file()
+        size_on_disk = art_path.stat().st_size if present else 0
+        if not metadata_only:
+            if not _HEX64.fullmatch(a["sha256"] or ""):
+                raise ValueError("record_artifact_digest_invalid")
+            if present and (size_on_disk != a["size"] or _sha256_file(art_path) != a["sha256"]):
+                raise ValueError(f"record_artifact_corrupt:{rel}")
+            if not present and not (agg_status == "pass" and is_image and not unconfirmed):
+                raise ValueError(f"record_artifact_missing:{rel}")
         if present and is_image and agg_status == "pass":
             pass_image_bytes += size_on_disk
         artifacts.append({
@@ -236,64 +242,61 @@ def _inspect_task_folder(folder: Path, *, source_root: Path | None = None) -> di
             "size": size_on_disk,
         })
 
-    digest = _compute_fingerprint(attempts, artifacts, omit_pass_images=False)
-    pruned_digest = _compute_fingerprint(attempts, artifacts, omit_pass_images=True)
+    digest = _compute_fingerprint(db_digest, artifacts, omit_pass_images=False)
+    pruned_digest = _compute_fingerprint(db_digest, artifacts, omit_pass_images=True)
 
     return {
         "task_id": task_id,
         "folder": folder,
         "source_root": source_root or folder.parent,
         "attempts": len(attempts),
-        "attempts_rows": attempts,
+        "protected": bool(unconfirmed or has_cancel_fence or not states),
+        "acked_versions": {r["attempt_id"]: r["acked_version"] for r in attempts},
         "artifacts": artifacts,
         "status": agg_status,
         "all_terminal": all_terminal,
         "pending_sync_attempts": pending_attempts,
-        "pending_sync_count": len(pending_attempts),
-        "has_pending_sync": bool(pending_attempts),
+        "pending_sync_count": len(unconfirmed),
+        "has_pending_sync": bool(unconfirmed),
         "updated_ts": updated_ts,
         "updated_at": updated_at,
-        "bytes": _dir_bytes(folder),
+        **({"bytes": _dir_bytes(folder)} if measure_disk else {}),
+        "export_bytes": sqlite_bytes + sum(a["size"] for a in artifacts),
         "pass_image_bytes": pass_image_bytes,
         "sha256": digest,
         "pruned_sha256": pruned_digest,
     }
 
 
-def _scan_tasks(root: Path | None, *, include_legacy: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def _scan_tasks(root: Path | None, *, include_legacy: bool = True, metadata_only: bool = False, measure_disk: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Scan task folders across primary root (and legacy `records/` if present), reporting scan errors."""
     roots: list[Path] = []
     if include_legacy:
         legacy = _legacy_sibling_root(root)
         if legacy is not None:
             roots.append(legacy)
-    if root is not None and root.is_dir():
+    if root is not None:
         roots.append(root)
-    if not roots:
-        return [], []
-
-    # Primary root wins on duplicate folder name, matching RecordStore._folders().
-    by_name: dict[str, tuple[Path, Path]] = {}
-    for scan_root in roots:
-        for entry in sorted(scan_root.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
-                continue
-            if not (entry / "records.sqlite3").is_file():
-                continue
-            by_name[entry.name] = (entry, scan_root)
-
     out: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    for name in sorted(by_name):
-        entry, scan_root = by_name[name]
+    try:
+        folders = sorted(handoff_folders(*roots))
+    except (OSError, ValueError) as exc:
+        return [], [{"folder": str(root or ""), "error": f"{type(exc).__name__}: {exc}"}]
+    for _, entry in folders:
         try:
-            info = _inspect_task_folder(entry, source_root=scan_root)
+            info = _inspect_task_folder(entry, metadata_only=metadata_only, measure_disk=measure_disk)
         except (ValueError, sqlite3.Error, OSError) as exc:
-            errors.append({"folder": name, "error": f"{type(exc).__name__}: {exc}"})
+            errors.append({"folder": entry.name, "error": f"{type(exc).__name__}: {exc}"})
             continue
-        if info is not None:
-            out.append(info)
+        out.append(info)
     return out, errors
+
+
+def records_statistics(root: Path | None, *, account_profile: str = "") -> dict[str, Any]:
+    rows, errors = _scan_tasks(root, metadata_only=True)
+    return {"ok": not errors, "records_count": len(rows), "total_bytes": sum(r["bytes"] for r in rows),
+            "scan_errors": errors}
 
 
 def records_manifest(root: Path | None, *, account_profile: str = "") -> dict[str, Any]:
@@ -312,7 +315,7 @@ def records_manifest(root: Path | None, *, account_profile: str = "") -> dict[st
     ]
     total_bytes = sum(t["bytes"] for t in tasks)
     return {
-        "ok": True,
+        "ok": not bool(scan_errors),
         "account_profile": account_profile,
         "records_root": str(root) if root else "",
         "records_count": len(tasks),
@@ -369,6 +372,8 @@ def records_prune(
     """
     rows, scan_errors = _scan_tasks(root)
     before_bytes = sum(r["bytes"] for r in rows)
+    if scan_errors:
+        return {"ok": False, "error": "scan_errors_present", "scan_errors": scan_errors}
     if root is None or not rows:
         return {
             "ok": True,
@@ -391,7 +396,7 @@ def records_prune(
 
     # Tier 1: prune PASS image artifacts on expired synced tasks or while over budget (preserves SQLite summary).
     for r in ordered:
-        if not r["all_terminal"] or r["has_pending_sync"] or r["status"] != "pass":
+        if not r["all_terminal"] or r["protected"] or r["status"] != "pass":
             continue
         expired = r["updated_ts"] < cutoff
         if not expired and current_bytes <= budget:
@@ -405,7 +410,7 @@ def records_prune(
     # Tier 2: evict oldest synced terminal PASS folders ONLY if still over budget.
     remaining: list[dict[str, Any]] = []
     for r in ordered:
-        if r["all_terminal"] and not r["has_pending_sync"] and r["status"] == "pass" and current_bytes > budget:
+        if r["all_terminal"] and not r["protected"] and r["status"] == "pass" and current_bytes > budget:
             shutil.rmtree(r["folder"], ignore_errors=True)
             current_bytes = max(0, current_bytes - r["bytes"])
             pruned_tasks.append(r["task_id"])
@@ -417,7 +422,7 @@ def records_prune(
         for r in remaining:
             if current_bytes <= budget:
                 break
-            if not r["all_terminal"] or r["has_pending_sync"]:
+            if not r["all_terminal"] or r["protected"]:
                 continue
             shutil.rmtree(r["folder"], ignore_errors=True)
             current_bytes = max(0, current_bytes - r["bytes"])
@@ -445,8 +450,7 @@ def _pack_single_task(
 ) -> dict[str, Any]:
     task_id = task_info["task_id"]
     source_root: Path = task_info["source_root"]
-    quoted = quote(identifier(task_id), safe="-_.")
-    archive_name = f"{quoted}.tar.gz"
+    archive_name = hashlib.sha256(task_id.encode()).hexdigest() + ".tar.gz"
     archive_path = out_dir / archive_name
     folder: Path = task_info["folder"]
 
@@ -472,26 +476,17 @@ def _pack_single_task(
         sqlite_snapshot = Path(tmp) / "records.sqlite3"
         export_database(source_root, task_id, sqlite_snapshot)
 
+        snapshot = _inspect_task_folder(folder, db_path=sqlite_snapshot)
+        if snapshot["sha256"] != task_info["sha256"]:
+            raise ValueError(f"record_changed_during_pack:{task_id}")
+
         # Stream sqlite snapshot + selected artifact files into tar.gz directly on disk.
         tmp_archive = out_dir / f".{archive_name}.{uuid.uuid4().hex}.tmp"
         try:
             with tarfile.open(tmp_archive, mode="w:gz", compresslevel=3) as tar:
                 tar.add(sqlite_snapshot, arcname="records.sqlite3", recursive=False)
-                artifacts_dir = folder / "artifacts"
-                if artifacts_dir.is_dir() and not artifacts_dir.is_symlink():
-                    folder_resolved = folder.resolve()
-                    for dirpath, _dirnames, filenames in os.walk(artifacts_dir):
-                        for name in sorted(filenames):
-                            fpath = Path(dirpath) / name
-                            if fpath.is_symlink() or not fpath.is_file():
-                                continue
-                            resolved = fpath.resolve()
-                            if not resolved.is_relative_to(folder_resolved):
-                                continue
-                            rel = resolved.relative_to(folder_resolved).as_posix()
-                            if rel in omitted_rels:
-                                continue
-                            tar.add(resolved, arcname=rel, recursive=False)
+                for rel in expected_artifacts:
+                    tar.add(folder / rel, arcname=rel, recursive=False)
             os.chmod(tmp_archive, 0o600)
             tmp_archive.replace(archive_path)
         except BaseException:
@@ -537,13 +532,14 @@ def _plan_readonly_export(
     )
     omit_images: dict[str, bool] = {r["task_id"]: False for r in terminal_rows}
     excluded: set[str] = set()
-    est_bytes: dict[str, int] = {r["task_id"]: int(r["bytes"]) for r in terminal_rows}
+    # Only the SQLite backup and referenced artifacts reach the VM, never Git worktrees or WAL sidecars.
+    est_bytes: dict[str, int] = {r["task_id"]: r["export_bytes"] for r in terminal_rows}
     current_bytes = sum(est_bytes.values())
     filtered_bytes = 0
 
     # Tier 1 (export-time): omit PASS image artifacts for expired or over-budget synced PASS tasks.
     for r in terminal_rows:
-        if r["has_pending_sync"] or r["status"] != "pass":
+        if r["protected"] or r["status"] != "pass":
             continue
         expired = r["updated_ts"] < cutoff
         if not expired and current_bytes <= budget:
@@ -559,7 +555,7 @@ def _plan_readonly_export(
     for r in terminal_rows:
         if current_bytes <= budget:
             break
-        if r["has_pending_sync"] or r["status"] != "pass":
+        if r["protected"] or r["status"] != "pass":
             continue
         excluded.add(r["task_id"])
         saved = est_bytes[r["task_id"]]
@@ -570,14 +566,14 @@ def _plan_readonly_export(
     for r in terminal_rows:
         if current_bytes <= budget:
             break
-        if r["has_pending_sync"] or r["task_id"] in excluded:
+        if r["protected"] or r["task_id"] in excluded:
             continue
         excluded.add(r["task_id"])
         saved = est_bytes[r["task_id"]]
         current_bytes = max(0, current_bytes - saved)
         filtered_bytes += saved
 
-    protected_bytes = sum(est_bytes[r["task_id"]] for r in terminal_rows if r["has_pending_sync"])
+    protected_bytes = sum(est_bytes[r["task_id"]] for r in terminal_rows if r["protected"])
     selected = [
         (r, omit_images[r["task_id"]])
         for r in terminal_rows
@@ -604,19 +600,26 @@ def records_pack_delta(
     from mino_scout.runtime.slot import host_instance_id, slot_node_id
 
     out_dir = out_dir.expanduser().resolve()
-    if root is not None and out_dir.is_relative_to(root.resolve()):
+    if any(directory is not None and out_dir.is_relative_to(directory.resolve())
+           for directory in (root, _legacy_sibling_root(root))):
         raise ValueError("pack_out_dir_inside_records_root")
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     peer_digests: dict[str, str] = {}
-    if exclude_manifest_path is not None and exclude_manifest_path.is_file():
+    if exclude_manifest_path is not None:
         raw = json.loads(exclude_manifest_path.read_text(encoding="utf-8"))
-        for item in (raw.get("tasks") or []) if isinstance(raw, dict) else []:
+        if (not isinstance(raw, dict) or raw.get("ok") is False or raw.get("scan_errors")
+                or "tasks" not in raw or raw["tasks"] is not None and not isinstance(raw["tasks"], list)):
+            raise ValueError("exclude_manifest_invalid")
+        for item in raw["tasks"] or []:
             if isinstance(item, dict) and item.get("task_id") and item.get("sha256"):
                 peer_digests[str(item["task_id"])] = str(item["sha256"])
 
-    rows, scan_errors = _scan_tasks(root)
+    rows, scan_errors = _scan_tasks(root, measure_disk=False)
     skipped_active = [r["task_id"] for r in rows if not r["all_terminal"]]
+    if scan_errors or skipped_active:
+        return {"ok": False, "error": "scan_errors_present" if scan_errors else "nonterminal_records_present",
+                "skipped_active": skipped_active, "scan_errors": scan_errors, "chunks": []}
     selected, plan = _plan_readonly_export(rows, retention_days=retention_days, max_bytes=max_bytes)
 
     if plan["budget_exceeded_protected"]:
@@ -636,21 +639,25 @@ def records_pack_delta(
         }
 
     chunks: list[dict[str, Any]] = []
+    unchanged_tasks: dict[str, str] = {}
     for info, omit_imgs in selected:
         effective_sha = info["pruned_sha256"] if omit_imgs else info["sha256"]
-        if peer_digests.get(info["task_id"]) == effective_sha:
+        peer_sha = peer_digests.get(info["task_id"])
+        if not info["protected"] and peer_sha in (info["sha256"], effective_sha):
+            unchanged_tasks[info["task_id"]] = peer_sha
             continue
         chunks.append(_pack_single_task(info, out_dir, omit_pass_images=omit_imgs))
 
     migration_id = uuid.uuid4().hex
     manifest = {
-        "version": 1,
+        "version": BUNDLE_VERSION,
         "migration_id": migration_id,
         "created_at": _now_iso(),
         "slot_node_id": slot_node_id(),
         "host_instance_id": host_instance_id(),
         "account_profile": account_profile,
         "chunks": chunks,
+        "unchanged_tasks": unchanged_tasks,
         "excluded_tasks": plan["excluded_tasks"],
         "scan_errors": scan_errors,
     }
@@ -662,11 +669,11 @@ def records_pack_delta(
 
     total_bytes = sum(c["bytes"] for c in chunks)
     return {
-        "ok": not bool(scan_errors),
-        **({"error": "scan_errors_present"} if scan_errors else {}),
+        "ok": True,
         "migration_id": migration_id,
         "out_dir": str(out_dir),
         "manifest_path": str(manifest_path),
+        "manifest_sha256": _sha256_file(manifest_path),
         "account_profile": account_profile,
         "chunks": chunks,
         "total_bytes": total_bytes,
@@ -680,13 +687,16 @@ def records_pack_delta(
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, mode="r:gz") as tar:
-        for member in tar.getmembers():
+    with tarfile.open(archive_path, mode="r|gz") as tar:
+        for member in tar:
             if member.issym() or member.islnk() or member.isdev():
                 raise ValueError(f"unsafe_tar_member:{member.name}")
             if not (member.isfile() or member.isdir()):
                 raise ValueError(f"unsupported_tar_member:{member.name}")
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
+            parts = Path(member.name).parts
+            if member.name != "records.sqlite3" and parts[:1] != ("artifacts",):
+                raise ValueError("unexpected_tar_member")
+            if member.name.startswith("/") or ".." in parts:
                 raise ValueError(f"unsafe_tar_path:{member.name}")
             target = (dest_resolved / member.name).resolve()
             if not target.is_relative_to(dest_resolved):
@@ -698,7 +708,7 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
             src = tar.extractfile(member)
             if src is None:
                 raise ValueError(f"tar_member_unreadable:{member.name}")
-            with src, target.open("wb") as out:
+            with src, target.open("xb") as out:
                 shutil.copyfileobj(src, out, length=_CHUNK_SIZE)
             os.chmod(target, 0o600)
 
@@ -708,22 +718,20 @@ def _verify_extracted_task(stage_dir: Path, chunk: dict[str, Any] | None = None)
     db_path = stage_dir / "records.sqlite3"
     if not db_path.is_file() or db_path.is_symlink():
         raise ValueError("imported_sqlite_missing")
-    with closing(sqlite3.connect(db_path, timeout=5)) as db:
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         check = db.execute("PRAGMA quick_check").fetchone()
         if not check or check[0] != "ok":
             raise ValueError("imported_sqlite_integrity_failed")
         attempts = db.execute("SELECT state FROM attempts").fetchall()
         artifacts = db.execute("SELECT filename, sha256, mime FROM artifacts").fetchall()
-        try:
-            pending_attempts = [str(r[0]) for r in db.execute("SELECT DISTINCT attempt_id FROM outbox").fetchall()]
-        except sqlite3.Error:
-            pending_attempts = []
+        pending_attempts = [str(r[0]) for r in db.execute("SELECT attempt_id FROM outbox")]
 
     states = [str(r["state"] or "") for r in attempts]
     all_pass = bool(states) and all(s == "pass" for s in states)
     pruned_set = {Path(str(p)).as_posix() for p in ((chunk or {}).get("pruned_artifacts") or []) if str(p or "").strip()}
-    pass_images_pruned = bool((chunk or {}).get("pass_images_pruned"))
+    if any(state not in TERMINAL for state in states):
+        raise ValueError("imported_task_not_terminal")
     expected_set = {Path(str(p)).as_posix() for p in ((chunk or {}).get("expected_artifacts") or []) if str(p or "").strip()}
 
     stage_resolved = stage_dir.resolve()
@@ -745,17 +753,86 @@ def _verify_extracted_task(stage_dir: Path, chunk: dict[str, Any] | None = None)
                 if actual != expected:
                     raise ValueError(f"imported_artifact_sha256_mismatch:{rel}")
         else:
-            allowed_pruned = all_pass and mime.startswith("image/") and (rel_posix in pruned_set or pass_images_pruned)
+            allowed_pruned = all_pass and not pending_attempts and mime.startswith("image/") and rel_posix in pruned_set
             if not allowed_pruned:
                 raise ValueError(f"imported_artifact_missing:{rel}")
 
-    for exp_rel in sorted(expected_set):
-        if exp_rel not in present_rels:
-            fpath = (stage_resolved / exp_rel).resolve()
-            if not fpath.is_relative_to(stage_resolved) or not fpath.is_file():
-                raise ValueError(f"imported_expected_artifact_missing:{exp_rel}")
+    all_rels = {str(row["filename"]) for row in artifacts}
+    if present_rels != expected_set or all_rels - present_rels != pruned_set:
+        raise ValueError("imported_inventory_mismatch")
 
     return pending_attempts
+
+
+def _destination_folder(root: Path, task_id: str) -> Path:
+    primary = root / quote(identifier(task_id), safe="-_.")
+    legacy = _legacy_sibling_root(root)
+    if legacy is not None and (legacy / primary.name).exists():
+        if primary.exists():
+            raise ValueError(f"record_task_root_conflict:{task_id}")
+        return legacy / primary.name
+    return primary
+
+
+def _sync_directory(path: Path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _make_record_root(root: Path):
+    if not root.is_dir():
+        _make_record_root(root.parent)
+        root.mkdir(mode=0o700, exist_ok=True)
+        try:
+            _sync_directory(root.parent)
+        except OSError:
+            try:
+                root.rmdir()
+            except OSError:
+                pass
+            raise
+
+
+def _sync_staged_task(stage: Path, info: dict):
+    directories = {stage}
+    files = [stage / "records.sqlite3", *(stage / a["filename"] for a in info["artifacts"] if a["present"])]
+    for path in files:
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        parent = path.parent
+        while parent != stage:
+            directories.add(parent)
+            parent = parent.parent
+    for path in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        _sync_directory(path)
+
+
+def _matches_after_ack(stage_dir, staged, existing):
+    """Compare the whole shard after simulating only normal, monotone ACKs on the disposable copy."""
+    if staged["acked_versions"].keys() != existing["acked_versions"].keys():
+        return False
+    advanced = []
+    for attempt, previous in staged["acked_versions"].items():
+        version = existing["acked_versions"][attempt]
+        if type(version) is not int or version < previous:
+            return False
+        if version > previous:
+            advanced.append((version, attempt))
+    if not advanced:
+        return False
+    with closing(sqlite3.connect((stage_dir / "records.sqlite3").as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("BEGIN")
+        for version, attempt in advanced:
+            if db.execute("UPDATE attempts SET acked_version=? WHERE attempt_id=? AND summary_version>=?",
+                          (version, attempt, version)).rowcount != 1:
+                return False
+            db.execute("DELETE FROM outbox WHERE attempt_id=? AND version<=?", (attempt, version))
+        # Closing without committing rolls back the simulation. No writes reach the installed shard.
+        return _compute_fingerprint(_database_digest(db), staged["artifacts"]) == existing["sha256"]
 
 
 def records_import_verify(
@@ -769,18 +846,41 @@ def records_import_verify(
     manifest_path = in_dir / "bundle_manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ValueError("bundle_manifest_missing")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("version") != 1:
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if not isinstance(manifest, dict) or manifest.get("version") != BUNDLE_VERSION:
         raise ValueError("bundle_manifest_invalid")
 
-    effective_profile = account_profile or str(manifest.get("account_profile") or "").strip()
-    chunks = manifest.get("chunks") or []
+    from mino_scout.runtime.slot import slot_node_id
+    local_slot = slot_node_id()
+    if local_slot and manifest.get("slot_node_id") != local_slot:
+        raise ValueError("bundle_slot_mismatch")
+    if not re.fullmatch(r"[0-9a-f]{32}", str(manifest.get("migration_id", ""))):
+        raise ValueError("bundle_migration_id_invalid")
+    source_profile = str(manifest.get("account_profile") or "").strip()
+    if account_profile and source_profile != account_profile:
+        raise ValueError("bundle_account_profile_mismatch")
+    if manifest.get("scan_errors"):
+        raise ValueError("bundle_scan_errors")
+    effective_profile = account_profile or source_profile
+    chunks = manifest.get("chunks")
     if not isinstance(chunks, list):
         raise ValueError("bundle_manifest_chunks_invalid")
+    unchanged = manifest.get("unchanged_tasks", {})
+    if not isinstance(unchanged, dict):
+        raise ValueError("bundle_unchanged_tasks_invalid")
+    receipt = {"migration_id": manifest.get("migration_id"), "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest()}
+    if root is None and effective_profile:
+        root, effective_profile = resolve_records_root(account_profile=effective_profile, allow_missing=True)
+    for task_id, expected in unchanged.items():
+        if root is None or not isinstance(expected, str) or not _HEX64.fullmatch(expected):
+            raise ValueError("bundle_unchanged_task_unavailable")
+        existing = _inspect_task_folder(_destination_folder(root, identifier(task_id)))
+        if not existing["all_terminal"] or existing["sha256"] != expected:
+            raise ValueError(f"bundle_unchanged_task_conflict:{task_id}")
     if not chunks:
-        if root is None and effective_profile:
-            root, effective_profile = resolve_records_root(account_profile=effective_profile, allow_missing=True)
         return {
+            **receipt,
             "ok": True,
             "records_root": str(root) if root else "",
             "account_profile": effective_profile,
@@ -792,8 +892,9 @@ def records_import_verify(
 
     if root is None:
         root, effective_profile = resolve_records_root(account_profile=effective_profile, allow_missing=False)
-    assert root is not None
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root is None:
+        raise ValueError("account_profile_unresolved")
+    _make_record_root(root)
 
     pending_index = PendingIndex(root)
     imported_tasks: list[str] = []
@@ -811,7 +912,10 @@ def records_import_verify(
         expected_bytes = int(chunk.get("bytes") or -1)
         if not filename or "/" in filename or "\\" in filename or not expected_sha or expected_bytes < 0:
             raise ValueError(f"bundle_chunk_metadata_invalid:{task_id}")
-        archive_path = (in_resolved / filename).resolve()
+        candidate = in_resolved / filename
+        if candidate.is_symlink():
+            raise ValueError(f"bundle_chunk_path_invalid:{filename}")
+        archive_path = candidate.resolve()
         if not archive_path.is_relative_to(in_resolved) or archive_path.is_symlink() or not archive_path.is_file():
             raise ValueError(f"bundle_chunk_missing:{filename}")
         actual_bytes = archive_path.stat().st_size
@@ -821,39 +925,44 @@ def records_import_verify(
         if actual_sha != expected_sha:
             raise ValueError(f"bundle_chunk_sha256_mismatch:{task_id}")
 
-        dest_dir = root / quote(task_id, safe="-_.")
-        if dest_dir.exists():
-            existing = _inspect_task_folder(dest_dir, source_root=root)
-            incoming_content_sha = str(chunk.get("content_sha256") or "").strip()
-            if existing is not None and incoming_content_sha and existing["sha256"] == incoming_content_sha:
-                skipped_identical.append(task_id)
-                if existing["pending_sync_attempts"]:
-                    pending_index.seed(task_id, existing["pending_sync_attempts"])
-                    seeded_pending += len(existing["pending_sync_attempts"])
-                continue
-            # Refuse to overwrite active/running tasks or conflicting existing task directories.
-            if existing is None or not existing["all_terminal"]:
-                raise ValueError(f"import_conflict_active_task:{task_id}")
-            raise ValueError(f"import_conflict_existing_task:{task_id}")
-
+        dest_dir = _destination_folder(root, task_id)
         stage_dir = root / f".import-{uuid.uuid4().hex}"
         stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             _safe_extract_tar(archive_path, stage_dir)
             pending_attempts = _verify_extracted_task(stage_dir, chunk)
-            stage_dir.replace(dest_dir)
-        except BaseException:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            raise
+            info = _inspect_task_folder(stage_dir, source_root=root, db_path=stage_dir / "records.sqlite3",
+                                        task_id=task_id)
+            if info["sha256"] != chunk.get("content_sha256"):
+                raise ValueError(f"imported_content_digest_mismatch:{task_id}")
+            if dest_dir.exists():
+                existing = _inspect_task_folder(dest_dir)
+                if not existing["all_terminal"]:
+                    raise ValueError(f"import_conflict_active_task:{task_id}")
+                if existing["sha256"] != info["sha256"] and not _matches_after_ack(stage_dir, info, existing):
+                    raise ValueError(f"import_conflict_existing_task:{task_id}")
+                pending_attempts = existing["pending_sync_attempts"]
+                skipped_identical.append(task_id)
+            else:
+                _sync_staged_task(stage_dir, info)
+                stage_dir.rename(dest_dir)
+                imported_tasks.append(task_id)
+            # Repeat the parent flush on identical replay: the previous rename may
+            # have succeeded while its directory flush (or the receipt) failed.
+            _sync_directory(dest_dir.parent)
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir)
 
         if pending_attempts:
             pending_index.seed(task_id, pending_attempts)
             seeded_pending += len(pending_attempts)
+            _sync_directory(root)
 
-        imported_tasks.append(task_id)
         verified_bytes += actual_bytes
 
     return {
+        **receipt,
         "ok": True,
         "records_root": str(root),
         "account_profile": effective_profile,

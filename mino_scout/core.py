@@ -139,10 +139,10 @@ def serials_adb_just_connected(
 
 class ScoutCore:
     def __init__(self, executors: dict[str, Executor], *, node_id: str = ""):
-        from mino_scout.config import resolve_scout_id, sanitize_scout_id
+        from mino_scout.config import resolve_scout_id
 
         # scout_id == Register.node_id. One alphanumeric id; do not add a second.
-        self.node_id = sanitize_scout_id(node_id) or resolve_scout_id()
+        self.node_id = resolve_scout_id(override=node_id)
         self.scout_id = self.node_id
         self.executors = executors
         self._plugins_ready = False
@@ -312,6 +312,9 @@ class ScoutCore:
             if params.get("action") == "status":
                 data = updates.status(opid, self._loaded_build)
             elif params.get("action") == "fence_unstarted":
+                expected = params.get("baseline_process_generation")
+                if expected is not None and expected != self.binding_guard.process_generation:
+                    raise ValueError("未开始围栏的进程代次不符")
                 with self._lock:
                     busy_detail = None
                     if self._update_busy:
@@ -321,13 +324,14 @@ class ScoutCore:
                 if busy_detail is not None:
                     data = {"operation_id": opid, "state": "busy", **busy_detail}
                 else:
-                    data = updates.fence_unstarted(opid, str(params.get("build_id", "")), running=self._loaded_build)
+                    data = updates.fence_unstarted(opid, str(params.get("build_id", "")), running=self._loaded_build,
+                                                   original_params=params.get("original_params"))
             else:
                 old = updates.read(opid)
                 if old:
                     wanted = {"build_id": params.get("build_id", ""), "release_tag": params.get("release_tag", ""), "action": params.get("action", "update"),
                               "rollback_of": params.get("rollback_of", "")}
-                    if old["params"] != wanted:
+                    if not updates.matches_submit(old, wanted):
                         raise ValueError("operation_id 参数冲突")
                     data = updates.status(opid, self._loaded_build)
                 else:

@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, Literal, Optional, get_args, get_origin
 
 PROTOCOL_VERSION = 2
+SCOUT_UPDATE_FENCE_FEATURE = "fence_unstarted_v1"
 
 
 ExecutionMode = Literal["agent", "v5"]

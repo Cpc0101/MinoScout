@@ -42,9 +42,14 @@ def stop_path() -> Path:
     return config_dir() / "scout_stop.json"
 
 
-def request_local_stop(pid: int) -> None:
+def request_local_stop(pid: int, *, expected_created_at: float | None = None) -> None:
     import psutil
-    started = psutil.Process(pid).create_time()
+    try:
+        started = psutil.Process(pid).create_time()
+    except psutil.NoSuchProcess:
+        return
+    if expected_created_at is not None and started != expected_created_at:
+        return
     path = stop_path()
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps({"pid": pid, "created_at": started, "requested_at": time.time()}), encoding="utf-8")

@@ -44,6 +44,28 @@ def identifier(value: Any) -> str:
     return value
 
 
+def handoff_folders(*roots: Path | None):
+    """A handoff cannot discard a shard just because it is shadowed during ordinary lookups."""
+    seen = set()
+    for root in roots:
+        if root is None or not root.exists():
+            continue
+        for folder in sorted(root.iterdir()):
+            if folder.name.startswith(".") or not (folder.is_dir() or folder.is_symlink()):
+                continue
+            key = identifier(unquote(folder.name))
+            if folder.is_symlink() or folder.name != quote(key, safe="-_."):
+                raise ValueError(f"record_task_path_invalid:{folder.name}")
+            if key in seen:
+                raise ValueError(f"record_task_root_conflict:{key}")
+            seen.add(key)
+            yield key, folder
+
+
+# Quarantined and temporarily unindexed versions are not durable ACKs.
+UNCONFIRMED_RECORDS = "SELECT attempt_id FROM outbox UNION SELECT attempt_id FROM attempts WHERE acked_version < summary_version"
+
+
 def scrub(value: Any) -> Any:
     from mino_scout.runtime.secret_redaction import remember, sanitize
     if isinstance(value, dict):
@@ -738,6 +760,19 @@ class RecordStore:
         except (OSError, ValueError, sqlite3.Error):
             # A missing/locked shard or index is not evidence that the wakeup is stale.
             pass
+
+    def handoff_blockers(self) -> tuple[int, int]:
+        """Read authoritative shards; wakeup indexes and an empty worker map cannot certify a handoff."""
+        pending = unfinished = 0
+        terminal = sorted(TERMINAL)
+        states = ",".join("?" for _ in terminal)
+        for task_id, _ in handoff_folders(self.root, self.legacy_root):
+            with self._db(task_id, query_only=True, timeout=.2) as db:
+                outbox, active = db.execute(f"SELECT (SELECT COUNT(*) FROM ({UNCONFIRMED_RECORDS})), "
+                    f"(SELECT COUNT(*) FROM attempts WHERE state NOT IN ({states}))", terminal).fetchone()
+                pending += outbox
+                unfinished += active
+        return pending, unfinished
 
     def pending_page(self, limit=32, after=None, *, owner=None):
         """Page over committed wakeups; advance past inaccessible shards without dropping them."""

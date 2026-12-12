@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mino_scout.server_comm.protocol import WEB_CAPABILITIES
+from mino_scout.server_comm.protocol import SCOUT_UPDATE_FENCE_FEATURE, WEB_CAPABILITIES
 
 
 def runtime_input_capabilities() -> list[dict[str, Any]]:
@@ -54,7 +54,7 @@ def runtime_input_capabilities() -> list[dict[str, Any]]:
     rows.append({"id": "asset.transfer", "executor": "core", "platform_scope": "all", "platforms": [],
         "contract_version": 1, "features": ["publish", "fetch", "sha256", "local_library", "pending_register"]})
     rows.append({"id": "node.update", "executor": "core", "platform_scope": "all", "platforms": [],
-        "contract_version": 1, "features": ["fixed_build", "status", "rollback"]})
+        "contract_version": 1, "features": ["fixed_build", "status", "rollback", SCOUT_UPDATE_FENCE_FEATURE]})
     rows.append({"id": "node.source_read", "executor": "core", "platform_scope": "all", "platforms": [],
         "contract_version": 1, "features": ["csv", "xlsx", "case_api", "complete_snapshot"]})
     rows.append({

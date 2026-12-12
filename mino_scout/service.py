@@ -166,6 +166,19 @@ def run_lock_held() -> bool:
     return _RUN_LOCK_HELD
 
 
+def daemon_lock_idle() -> bool:
+    """Probe the same OS lock as daemon_run_lock without writing a new holder PID."""
+    if run_lock_held():
+        return False
+    try:
+        with lock_path().open("r+b") as stream:
+            return _RunLockHold._try_flock_nb(stream)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 @contextmanager
 def daemon_run_lock(*, stale_wait_sec: float = _STALE_LOCK_WAIT_SEC) -> Iterator[bool]:
     """Yield True 表示已取得 flock，可 dial Nexus；False 时调用方应直接退出 run。"""

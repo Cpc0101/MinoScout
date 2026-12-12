@@ -289,7 +289,7 @@ def cmd_slot(argv: list[str]) -> int:
     parser.add_argument("--records-root", default="")
     parser.add_argument("--account-profile", default="")
     parser.add_argument("--generation", type=int, default=0)
-    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--timeout", type=float, default=45.0)
     parser.add_argument("--drain-request-id", default="")
     parser.add_argument("--json", action="store_true", dest="as_json")
     ns = parser.parse_args(argv)
@@ -298,11 +298,11 @@ def cmd_slot(argv: list[str]) -> int:
             root = Path(ns.records_root).expanduser().absolute() if ns.records_root else None
             result = read_slot_status(records_root=root, account_profile=ns.account_profile)
         elif ns.operation == "activate":
-            result = activate_slot(generation=ns.generation)
+            result = activate_slot(generation=ns.generation, timeout_sec=ns.timeout)
         elif ns.operation == "stop":
-            result = stop_slot(timeout_sec=ns.timeout)
+            result = stop_slot(timeout_sec=ns.timeout, drain_request_id=ns.drain_request_id)
         else:
-            result = resume_slot(drain_request_id=ns.drain_request_id)
+            result = resume_slot(drain_request_id=ns.drain_request_id, timeout_sec=ns.timeout)
         print(json.dumps(result, ensure_ascii=False, indent=None if ns.as_json else 2))
         return 0 if result.get("ok") else 1
     except (OSError, ValueError) as exc:
@@ -323,11 +323,11 @@ def cmd_drain(argv: list[str]) -> int:
     ns = parser.parse_args(argv)
     try:
         if ns.cancel:
-            result = resume_slot(drain_request_id=ns.drain_request_id)
+            result = resume_slot(drain_request_id=ns.drain_request_id, timeout_sec=ns.timeout)
         elif ns.wait:
-            result = wait_for_drain(timeout_sec=ns.timeout)
+            result = wait_for_drain(timeout_sec=ns.timeout, drain_request_id=ns.drain_request_id, reason=ns.reason)
         else:
-            req = request_drain(reason=ns.reason)
+            req = request_drain(reason=ns.reason, drain_request_id=ns.drain_request_id)
             result = {"ok": True, "drained": False, "state": "draining", **req}
         print(json.dumps(result, ensure_ascii=False, indent=None if ns.as_json else 2))
         return 0 if result.get("ok") else 1
@@ -337,6 +337,7 @@ def cmd_drain(argv: list[str]) -> int:
 
 
 def cmd_records(argv: list[str]) -> int:
+    import tarfile
     import re
     import sqlite3
     from pathlib import Path
@@ -402,7 +403,7 @@ def cmd_records(argv: list[str]) -> int:
                 )
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get("ok") else 1
-        except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, sqlite3.Error, tarfile.TarError, EOFError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
 
