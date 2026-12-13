@@ -356,6 +356,16 @@ API_TESTING_FEATURES_V1_REQUIRED = ("http", "frozen_response", "assertions", "no
 _WEB_CAPABILITY_SET = frozenset(WEB_CAPABILITIES)
 
 
+def native_pin(revision: str, lock: str) -> str:
+    import hashlib
+    return "native_pin:" + hashlib.sha256((revision + ":" + lock).encode()).hexdigest()
+
+
+def native_ios_slot(sn: str) -> str:
+    import hashlib
+    return "native_ios:" + hashlib.sha256(sn.encode()).hexdigest()
+
+
 def supports_features(features: Any, required: tuple[str, ...]) -> bool:
     """An additive announcement must include the stable contract's baseline."""
     return (isinstance(features, list) and len(features) <= 64
@@ -651,15 +661,18 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     body.execution_contract = validate_case_execution_contract(body.execution_contract)
     if body.execution_kind == "native":
         import re
-        if (body.platform != "web" or not re.fullmatch(r"[a-f0-9]{40}", body.revision)
+        target = "bundle_id" if body.platform == "ios" else "base_url"
+        pattern = r"[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+" if body.platform == "ios" else r"https?://[a-zA-Z0-9.-]+(:[0-9]+)?"
+        if (body.platform not in {"web", "ios"} or not re.fullmatch(r"[a-f0-9]{40}", body.revision)
                 or not re.fullmatch(r"[A-Za-z0-9_-]+", body.case_id)
                 or body.script_path != f"native/{body.case_id}.spec.ts"
                 or body.execution_contract or body.debug_origin or body.source_context
-                or set(body.inputs) != {"base_url", "lock_sha256", "source_id", "source_sha256"}
+                or set(body.inputs) != {target, "lock_sha256", "source_id", "source_sha256"}
+                or not all(isinstance(v, str) for v in body.inputs.values())
                 or not re.fullmatch(r"[a-f0-9]{64}", str(body.inputs["source_sha256"]))
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", str(body.inputs["source_id"]))
                 or not re.fullmatch(r"[a-f0-9]{64}", str(body.inputs["lock_sha256"]))
-                or not re.fullmatch(r"https?://[a-zA-Z0-9.-]+(:[0-9]+)?", str(body.inputs["base_url"]))):
+                or not re.fullmatch(pattern, body.inputs[target])):
             raise ValueError("native_binding_invalid")
     body.phase_budgets = validate_phase_budgets(body.phase_budgets)
     if not isinstance(body.expected_build, str) or len(body.expected_build) > 200:

@@ -1820,6 +1820,9 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
                 sn=row["udid"], platform="ios", model=row.get("name") or "",
                 channels={"ios": "connected"},
             ))
+        from mino_scout.runtime.native_appium import simulators
+        out.extend(P.DeviceManifest(sn=sn, platform="ios", model=model, channels={"ios": "connected"})
+                   for sn, model in simulators() if not any(d.sn == sn for d in out))
     if "playwright" in executors:
         from mino_scout.platform.web.playwright_hub import PROBE_OK_STATE, probe_playwright, web_slot_sn
 

@@ -1678,3 +1678,10 @@ online 确认均拒绝；一旦启用确认，该连接后续普通心跳不覆�
 仅 case.execution 声明该能力的 Web Scout 经记录 API 接收 execution_kind=native。
 固定完整 Git SHA、native/{case_id}.spec.ts、inputs={base_url,lock_sha256,source_id,source_sha256}，不接受 workspace、调试来源、正式合同或额外参数。
 密封摘要 native_result 保留框架状态、断言步骤、错误及附件引用；不是正式用例判定。旧节点不得降级为 script.run。
+
+### 原生批次与 native_appium_ios_v1（可选）
+一个批次固定项目、应用、环境、设备、Git SHA、依赖锁，同一 task 下每个 case 独立 attempt、顺序执行、分别封存。
+iOS 必须额外使用对应能力 native_appium_ios_v1；platform=ios 时 inputs 以 bundle_id 替换 base_url，其他三项不变。
+Scout 本机映射唯一 UDID 和 Appium 回环端口，客户端不能指定端口、命令或 capabilities。运行前创建 XCUITest 会话，
+关闭回执不确定时隔离资源。复跑要求整批原版本仍在目录、所有记录已封存且释放。原生结果不是正式 PASS。
+带 native_pins_v1 的节点按 native_pin:sha256(revision + ":" + lock_sha256) 声明已准备版本，iOS 还要求 native_ios:sha256(sn)；目录、准入与派发均检查。未升级 Web 节点仍在执行前本机核验。

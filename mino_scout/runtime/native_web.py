@@ -2,23 +2,61 @@
 
 import csv
 import hashlib
+import http.client
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 
-def available():
-    home = Path(os.environ.get("MINO_PW_HOME", ""))
-    return bool(
-        home.is_absolute()
-        and shutil.which("node")
-        and os.getenv("MINO_PW_REVISION")
-        and (home / "node_modules/@playwright/test/cli.js").is_file()
-    )
+def runtimes():
+    raw = os.getenv("MINO_PW_RUNTIMES")
+    try:
+        pins = (
+            json.loads(raw)
+            if raw is not None
+            else {os.getenv("MINO_PW_REVISION", ""): os.getenv("MINO_PW_HOME", "")}
+        )
+        if not isinstance(pins, dict) or len(pins) > 16 or not shutil.which("node"):
+            return {}
+        return {
+            sha: Path(folder)
+            for sha, folder in pins.items()
+            if re.fullmatch("[0-9a-f]{40}", sha)
+            and isinstance(folder, str)
+            and Path(folder).is_absolute()
+            and (Path(folder) / "node_modules/@playwright/test/cli.js").is_file()
+        }
+    except (OSError, ValueError):
+        return {}
+
+
+def capabilities():
+    from mino_scout.runtime.native_appium import slots
+    from mino_scout.server_comm.protocol import native_ios_slot, native_pin
+
+    features = []
+    for revision, folder in runtimes().items():
+        try:
+            lock = hashlib.sha256(
+                (folder / "package-lock.json").read_bytes()
+            ).hexdigest()
+        except OSError:
+            continue
+        features.append(native_pin(revision, lock))
+    if not features:
+        return []
+    features.extend(["native_playwright_ts_v1", "native_pins_v1"])
+    ios = slots()
+    if ios:
+        features.append("native_appium_ios_v1")
+        features.extend(native_ios_slot(sn) for sn in ios)
+    return sorted(features)
 
 
 _REPORTER = r"""
@@ -66,10 +104,16 @@ def _collect(result, output, store, payload):
             continue
         try:
             path = Path(item["file"]).resolve(strict=True)
-            if not path.is_relative_to(output) or not path.is_file() or path.stat().st_size > 32 << 20:
+            if (
+                not path.is_relative_to(output)
+                or not path.is_file()
+                or path.stat().st_size > 32 << 20
+            ):
                 raise ValueError("artifact_invalid")
             data = path.read_bytes()
-            ref = store.artifact(payload.task_id, payload.attempt_id, data, item["mime"])
+            ref = store.artifact(
+                payload.task_id, payload.attempt_id, data, item["mime"]
+            )
             result["artifacts"].append({"name": item["name"], **ref})
             if item["mime"] == "application/json" and len(data) <= 2048:
                 result["observations"][item["name"]] = json.loads(data)
@@ -82,7 +126,9 @@ def _source(payload, root):
     canonical = json.loads((folder / "canonical.json").read_bytes())
     with (folder / "cases.csv").open(encoding="utf-8-sig", newline="") as stream:
         header, *rows = csv.reader(stream)
-    digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    digest = hashlib.sha256(
+        json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
     hits = [r for r in rows if r and r[0] == payload.case_id]
     if (
         header != canonical["csv_columns"]
@@ -104,23 +150,27 @@ def _source(payload, root):
 
 
 def run(payload, root, output, store, stop, interrupted):
-    home = Path(os.environ.get("MINO_PW_HOME", ""))
+    from mino_scout.runtime import native_appium
+
+    mobile = payload.platform == "ios"
+    if mobile and payload.sn not in native_appium.slots():
+        raise ValueError("native_appium_slot_missing")
+    home = runtimes().get(payload.revision)
+    if not home:
+        raise ValueError("native_install_or_pin_mismatch")
     project = root / "native"
     modules = home / "node_modules"
-    if (
-        not available()
-        or payload.revision != os.environ["MINO_PW_REVISION"]
-        or not (root / payload.script_path).is_file()
-        or any(
-            hashlib.sha256((directory / "package-lock.json").read_bytes()).hexdigest()
-            != payload.inputs["lock_sha256"]
-            for directory in (home, project)
-        )
+    if not (root / payload.script_path).is_file() or any(
+        hashlib.sha256((directory / "package-lock.json").read_bytes()).hexdigest()
+        != payload.inputs["lock_sha256"]
+        for directory in (home, project)
     ):
         raise ValueError("native_install_or_pin_mismatch")
     lock = json.loads((project / "package-lock.json").read_bytes())
     for dependency in ("@playwright/test", "playwright", "playwright-core"):
-        version = json.loads((modules / dependency / "package.json").read_bytes())["version"]
+        version = json.loads((modules / dependency / "package.json").read_bytes())[
+            "version"
+        ]
         if version != lock["packages"]["node_modules/" + dependency]["version"]:
             raise ValueError("native_dependency_changed")
     source = _source(payload, root)
@@ -131,16 +181,26 @@ def run(payload, root, output, store, stop, interrupted):
     receipt = output / "result.json"
     env = {
         key: os.environ[key]
-        for key in ("PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "USERPROFILE", "SYSTEMROOT", "TEMP")
+        for key in (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "TEMP",
+        )
         if key in os.environ
     }
-    env.update(BASE_URL=payload.inputs["base_url"], PW_EVIDENCE=str(output), PW_RECEIPT=str(receipt), CI="1")
+    if not mobile:
+        env["BASE_URL"] = payload.inputs["base_url"]
+    env.update(PW_EVIDENCE=str(output), PW_RECEIPT=str(receipt), CI="1")
     spec = Path(payload.script_path).name
     cmd = [
         shutil.which("node"),
         str(modules / "@playwright/test/cli.js"),
         "test",
-        spec,
+        r"(?:^|[\\/])" + re.escape(spec) + "$",
         "--workers=1",
         "--retries=0",
         "--trace=retain-on-failure",
@@ -149,19 +209,50 @@ def run(payload, root, output, store, stop, interrupted):
         "--output=" + str(output / "results"),
     ]
     try:
-        return _execute(payload, store, output, project, cmd, env, receipt, spec, source, stop, interrupted)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+        if stop.is_set() or interrupted.is_set():
+            raise ValueError("native_lease_interrupted")
+        with native_appium.session(payload, env) if mobile else nullcontext():
+            result = _execute(
+                payload,
+                store,
+                output,
+                project,
+                cmd,
+                env,
+                receipt,
+                spec,
+                source,
+                stop,
+                interrupted,
+            )
+        if mobile and result.get("native_result"):
+            result["native_result"].update(
+                driver="Appium / XCUITest", appium_session_closed=True
+            )
+            result["summary"] = result["summary"].replace("Playwright:", "Appium:")
+        return result
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        http.client.HTTPException,
+    ) as exc:
         return {
             "status": "blocked",
             "reason_code": "native_receipt_unknown",
-            "summary": f"未能确认 Playwright 终态：{str(exc)[:300]}",
+            "summary": f"未能确认原生执行或会话回收终态：{str(exc)[:300]}",
             "execution_started": "unknown",
             "resource_isolated": True,
             "failure_stage": "execution",
         }
 
 
-def _execute(payload, store, output, project, cmd, env, receipt, spec, source, stop, interrupted):
+def _execute(
+    payload, store, output, project, cmd, env, receipt, spec, source, stop, interrupted
+):
     deadline = time.monotonic() + payload.execution_timeout_sec
     for listing in (True, False):
         if interrupted.is_set() or stop.is_set():
@@ -177,7 +268,11 @@ def _execute(payload, store, output, project, cmd, env, receipt, spec, source, s
                 stdin=subprocess.DEVNULL,
             )
             while proc.poll() is None:
-                if stop.wait(0.1) or interrupted.is_set() or time.monotonic() > deadline:
+                if (
+                    stop.wait(0.1)
+                    or interrupted.is_set()
+                    or time.monotonic() > deadline
+                ):
                     proc.terminate()
                     try:
                         proc.wait(2)
@@ -194,7 +289,9 @@ def _execute(payload, store, output, project, cmd, env, receipt, spec, source, s
         if not receipt.is_file():
             raise RuntimeError("native_report_missing")
         report = json.loads(receipt.read_bytes())
-        if report["selected"] != [[spec, payload.case_id]] or (listing and proc.returncode):
+        if report["selected"] != [[spec, payload.case_id]] or (
+            listing and proc.returncode
+        ):
             if listing:
                 return {
                     "status": "declined",
@@ -220,7 +317,11 @@ def _execute(payload, store, output, project, cmd, env, receipt, spec, source, s
         result["status"] = state = "interrupted"
     # No formal evidence contract in this lane. Even a green runner is not a Mino PASS.
     return {
-        "status": "fail" if state == "failed" else "skipped" if state == "skipped" else "blocked",
+        "status": "fail"
+        if state == "failed"
+        else "skipped"
+        if state == "skipped"
+        else "blocked",
         "reason_code": "native_" + state,
         "summary": "Playwright: " + state + " · 非正式验证",
         "execution_started": "yes",
