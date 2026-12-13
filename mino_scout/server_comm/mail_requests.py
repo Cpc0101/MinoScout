@@ -22,7 +22,7 @@ def available(case, account):
 
 
 def settings(case, policy, recipient):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     case._guard()
     recipient = str(recipient or "").strip()
@@ -66,7 +66,7 @@ def _scope(config, account_id):
 def prepare(case, policy, recipient, account_id=""):
     from copy import deepcopy
     from mino_scout.plugins.mail_otp import MailOtpError
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.server_comm.otp_progress import case_lock, Progress
 
     config = settings(case, policy, recipient)
@@ -112,7 +112,7 @@ def prepare(case, policy, recipient, account_id=""):
 
 
 def consume(case, policy, recipient, account_id, request):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.server_comm.otp_progress import case_lock
 
     case._guard()

@@ -17,6 +17,9 @@ from urllib.parse import quote
 from mino_scout.runtime import debug_commands as commands
 from mino_scout.runtime import script_exec as runtime
 from mino_scout.runtime.records import scrub
+from mino_scout.runtime.script_hooks import _BlockImports, _execute_hooks
+from mino_scout.runtime.script_lifecycle import _validate_case
+from mino_scout.runtime.script_pages import pages_from_snapshot
 from mino_scout.runtime.workspaces import authoring_workspace, attempt_workspace, source_snapshot
 
 WEB_DEBUG_IDLE_SEC = 30 * 60
@@ -59,21 +62,6 @@ class SnapshotImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module):
         name = Path(module.__spec__.origin).relative_to(self.root).as_posix()
         exec(compile(self.files[name], str(self.root / name), "exec"), module.__dict__)
-
-
-def pages_from_snapshot(files):
-    pages = {}
-    for name, data in files.items():
-        parts = Path(name).parts
-        if parts[0] != "pages" or Path(name).suffix not in {".yaml", ".yml"}:
-            continue
-        if len(parts) < 3:
-            raise ValueError("page_layout_invalid")
-        page = runtime.parse_yaml(data.decode("utf-8"))
-        if not isinstance(page, dict):
-            raise ValueError("page_invalid")
-        pages.setdefault(parts[1], {})[str(page.get("page_key") or Path(name).stem)] = page
-    return pages
 
 
 class FragmentStop:
@@ -220,7 +208,7 @@ def run(core, payload, store, stop):
                      if getattr(module, "__file__", None) and Path(module.__file__).resolve().is_relative_to(root)}
             for name in local:
                 sys.modules.pop(name, None)
-            hooks = [runtime._BlockImports(root), SnapshotImports(root, files)]
+            hooks = [_BlockImports(root), SnapshotImports(root, files)]
             sys.meta_path[:0] = hooks
             for name, value in list(namespace.items()):
                 module_name = getattr(value, "__module__", "")
@@ -263,8 +251,8 @@ def run(core, payload, store, stop):
                     from mino_scout.runtime.case_data import CaseData
                     case._otp_requests.clear()
                     case.data = CaseData(case, getattr(payload, "inputs", {}))
-                    runtime._execute_hooks(root, path, case, source_files=files)
-                    runtime._validate_case(case, assertion_start, allow_observation_only=True)
+                    _execute_hooks(root, path, case, source_files=files)
+                    _validate_case(case, assertion_start, allow_observation_only=True)
                     outcome.update(case_lifecycle_completed=bool(case._assertions[assertion_start:]),
                                    source_coverage=case._coverage(), source_hash=case._source_hash)
                 else:

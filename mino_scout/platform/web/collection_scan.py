@@ -40,7 +40,7 @@ def scan_collection(app: Any, *, scope_css: str, row_css: str, expected_keys: li
                     max_steps: int = 500, max_pages: int = 100) -> Any:
     from mino_scout.platform.web.playwright_context import resolve_locator_scope
     from mino_scout.platform.web.playwright_hub import get_hub
-    from mino_scout.runtime.script_exec import ActionResult, ScriptAbort, _frame_chain
+    from mino_scout.runtime.script_contract import ActionResult, ScriptAbort, _frame_chain
 
     def invalid(message: str) -> None:
         raise ScriptAbort(message, reason_code="data_binding_invalid", status="blocked")

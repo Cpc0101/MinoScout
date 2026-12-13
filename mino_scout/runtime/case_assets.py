@@ -41,7 +41,7 @@ class CaseAssets:
         return call(self.case, "asset." + op, params, remaining)
 
     def _error(self, exc):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         message = {
             "asset_not_task_output": "生成文件必须写在本次任务的 output_dir",
             "asset_case_input_not_publishable": "用例执行副本不能再发布成资产",
@@ -93,11 +93,11 @@ class CaseAssets:
     def fetch(self, asset_id, *, version=1, kind="", attributes=None):
         found = self._call("download", {"asset_id": asset_id, "version": version})
         if found.get("location") != "scout_library" or found.get("transfer"):
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("资产引用只对应本机库，没有可下载的地址", reason_code="asset_location_invalid", status="blocked")
         asset = found["asset"]
         if (kind and asset["kind"] != kind) or any(asset["attributes"].get(k) != v for k, v in (attributes or {}).items()):
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("资产版本不满足用例声明的类型或属性", reason_code="asset_requirements_mismatch", status="blocked")
         # This attempt gets its own copy. The library and the task that generated the file stay unchanged.
         try:
@@ -122,7 +122,7 @@ class CaseAssets:
                 return self.case.data.require(name, kind=kind, attributes=attributes or {},
                     description=description or f"缺少测试资产 {name}；应查找或准备后恢复本用例")
         if not isinstance(reference, dict) or not reference.get("asset_id"):
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("资产引用必须包含 asset_id 和 version", reason_code="asset_reference_invalid", status="blocked")
         return self.fetch(reference["asset_id"], version=reference.get("version", 1), kind=kind, attributes=attributes)
 
@@ -133,7 +133,7 @@ class CaseAssets:
         # Queue stores only sanitized metadata and file bytes, never a signed URL.
         from mino_scout.runtime.records import scrub
         if scrub(manifest) != manifest:
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("资产元数据不能包含凭据", reason_code="asset_metadata_invalid", status="blocked")
         try:
             source = self._generated_file(path)

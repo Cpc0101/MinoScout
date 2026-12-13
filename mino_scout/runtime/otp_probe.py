@@ -14,7 +14,7 @@ def run() -> int:
         from unittest.mock import patch
         from mino_scout.plugins import mail_otp
         from mino_scout.server_comm import callbacks, mail_requests, otp_progress
-        from mino_scout.runtime.script_exec import ScriptAbort, ScriptHalt
+        from mino_scout.runtime.script_contract import ScriptAbort, ScriptHalt
         
         checks = []
         def check(name, condition):
@@ -185,7 +185,7 @@ def run() -> int:
         check('matching UID still accepted',mail_otp._single_literal([(b'1 (UID 501 BODY[] {3}',b'new')],b'501')==b'new')
         check('invalid query input safe',callbacks.otp_status(case(),request=[])=={'state':'unavailable'})
         
-        from mino_scout.runtime.script_exec import _Scout
+        from mino_scout.runtime.script_sdk import _Scout
         c=case(); token=prepared(c)
         check('public SDK existing request status',_Scout(c).otp_status(request=token)['state']=='prepared')
         check('public SDK query preserves request',token in c._otp_requests)

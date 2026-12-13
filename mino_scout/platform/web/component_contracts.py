@@ -11,11 +11,11 @@ import time
 from typing import Any
 
 from mino_scout.platform.web.native_components import _MEDIA, _Operation, _locator, _remove_listener
-from mino_scout.runtime.script_exec import ScriptHalt
+from mino_scout.runtime.script_contract import ScriptHalt
 
 
 def _invalid(message: str) -> None:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     raise ScriptAbort(message, reason_code="data_binding_invalid", status="blocked")
 
 
@@ -32,7 +32,7 @@ def _same_value(actual: Any, expected: Any) -> bool:
 
 
 def _expect(actual: Any, expected: Any, reason: str) -> None:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if not _same_value(actual, expected):
         raise ScriptAbort("组件回读不符合契约", reason_code=reason, status="blocked")
 
@@ -184,7 +184,7 @@ def capture_component(app: Any, *, css: str, baseline_path: str = "", frame: Any
                 matched = not any(high for _, high in ImageChops.difference(reference, image).getextrema())
             baseline_hash = hashlib.sha256(baseline).hexdigest()
         if matched is False:
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("组件像素不符合基准", reason_code="visual_mismatch", status="blocked",
                               details={"image_sha256": hashlib.sha256(raw).hexdigest(), "baseline_sha256": baseline_hash})
         result = op.finish({"image_sha256": hashlib.sha256(raw).hexdigest(), "width": image.width,
@@ -242,7 +242,7 @@ def observe_pdf(app: Any, *, pdf_ref: str, expected_pages: dict[int, str], frame
                 timeout_ms: int = 30000) -> Any:
     """Read explicitly exposed PDF.js document pages, never browser plugin DOM."""
     from mino_scout.platform.web.playwright_context import resolve_frame
-    from mino_scout.runtime.script_exec import _frame_chain
+    from mino_scout.runtime.script_contract import _frame_chain
     if not isinstance(pdf_ref, str) or not re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", pdf_ref):
         _invalid("PDF 需要显式 PDF.js document 引用")
     if any(k in {"constructor", "prototype", "__proto__"} for k in pdf_ref.split('.')):
@@ -346,7 +346,7 @@ def save_editor(app: Any, *, save_css: str, response_url: str, request_json: dic
     import json
     from mino_scout.platform.web.editor_adapter import _READ, _RESOLVE
     from mino_scout.platform.web.playwright_context import resolve_locator_scope
-    from mino_scout.runtime.script_exec import _frame_chain
+    from mino_scout.runtime.script_contract import _frame_chain
     from playwright.sync_api import Error as PlaywrightError
     from mino_scout.runtime.secret_redaction import remember
     if request_method not in {"POST", "PUT", "PATCH"}:

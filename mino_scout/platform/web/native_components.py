@@ -12,13 +12,13 @@ import time
 import uuid
 from typing import Any
 
-from mino_scout.runtime.script_exec import ScriptHalt
+from mino_scout.runtime.script_contract import ScriptHalt
 
 
 class _Operation:
     def __init__(self, app: Any, capability: str, params: dict[str, Any], timeout_ms: int):
         from mino_scout.platform.web.playwright_hub import get_hub
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         if app._platform != "web" or type(timeout_ms) is not int or not 1000 <= timeout_ms <= 120000:
             raise ScriptAbort("Web 组件需要有效平台和 1000..120000 毫秒超时", reason_code="data_binding_invalid", status="blocked")
         app._guard()
@@ -35,7 +35,7 @@ class _Operation:
         app._begin_action(capability, params)
 
     def write(self) -> None:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         self.guard()
         self.app._guard_write_connection()
         if self.hub.current_page(self.app._sn,**self.identity) is not self.page:
@@ -44,7 +44,7 @@ class _Operation:
         self.app.touched = True
 
     def guard(self) -> None:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         self.app._guard()
         if self.hub.current_page(self.app._sn, **self.identity) is not self.page:
             raise ScriptAbort("组件 Page 租约身份已变化", reason_code="component_page_changed", status="blocked")
@@ -56,7 +56,7 @@ class _Operation:
         return max(1, int((self.deadline - time.monotonic()) * 1000))
 
     def finish(self, data: dict[str, Any], summary: str, *, image: Any = None, expected_page: Any = None) -> Any:
-        from mino_scout.runtime.script_exec import ActionResult, ScriptAbort
+        from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
         self.app._guard()
         if self.hub.current_page(self.app._sn, **self.identity) is not (expected_page if expected_page is not None else self.page):
             raise ScriptAbort("组件结果的 Page 身份已变化", reason_code="component_page_changed", status="blocked")
@@ -71,7 +71,7 @@ class _Operation:
         return result
 
     def fail(self, exc: BaseException, *, image: Any = None) -> None:
-        from mino_scout.runtime.script_exec import ActionResult, ScriptAbort
+        from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
         reason = getattr(exc, "reason_code", None) or ("write_outcome_unknown" if self.writing else "preflight_failed")
         data: dict[str, Any] = {**(exc.details if isinstance(exc, ScriptAbort) else {}), "reason_code": reason,
             "execution": {"execution_started": "unknown" if self.writing else "no",
@@ -112,13 +112,13 @@ def _remove_listener(page: Any, event: str, handler: Any, *, strict: bool = Fals
         except Exception:
             pass
         if strict:
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("组件事件监听清理失败", reason_code="component_listener_cleanup_failed", status="blocked") from None
 
 
 def _locator(operation: _Operation, css: str, frame: Any) -> Any:
     from mino_scout.platform.web.playwright_context import resolve_locator_scope
-    from mino_scout.runtime.script_exec import ScriptAbort, _frame_chain
+    from mino_scout.runtime.script_contract import ScriptAbort, _frame_chain
     if not isinstance(css,str) or not css.strip():
         raise ScriptAbort("缺少组件 CSS 定位",reason_code="locator_invalid",status="blocked")
     scope = resolve_locator_scope(operation.page, {"frame_path":_frame_chain(frame)})
@@ -130,7 +130,7 @@ def _locator(operation: _Operation, css: str, frame: Any) -> Any:
 
 def tap_dialog(app: Any, *, css: str, expected_message: str, dialog_type: str = "confirm",
                accept: bool = True, prompt_text: str = "", frame: Any = None, timeout_ms: int = 10000) -> Any:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.runtime.secret_redaction import remember
     if dialog_type not in {"alert","confirm","prompt"} or type(accept) is not bool or not isinstance(expected_message,str):
         raise ScriptAbort("无效对话框契约",reason_code="data_binding_invalid",status="blocked")
@@ -195,7 +195,7 @@ def tap_dialog(app: Any, *, css: str, expected_message: str, dialog_type: str = 
 
 def open_popup(app: Any, *, css: str, expected_url: str = "", activate: bool = True,
                frame: Any = None, timeout_ms: int = 10000) -> Any:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if type(activate) is not bool or not isinstance(expected_url,str):
         raise ScriptAbort("无效弹出窗口契约",reason_code="data_binding_invalid",status="blocked")
     op = _Operation(app,"open_tab",{"css":css,"activate":activate},timeout_ms)
@@ -244,7 +244,7 @@ def open_popup(app: Any, *, css: str, expected_url: str = "", activate: bool = T
 
 
 def drop_files(app: Any, *, css: str, paths: list[str], frame: Any = None, timeout_ms: int = 10000) -> Any:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if not isinstance(paths,list) or not 1<=len(paths)<=20 or any(not isinstance(p,str) or not p for p in paths):
         raise ScriptAbort("拖放需要 1..20 个明确文件路径",reason_code="data_binding_invalid",status="blocked")
     app.case._require_web_capability("file_upload")
@@ -326,7 +326,7 @@ def observe_media(app: Any, *, css: str, frame: Any = None) -> Any:
 
 def control_media(app: Any, *, css: str, action: str, position: float | None = None,
                   frame: Any = None, timeout_ms: int = 10000) -> Any:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if action not in {"play","pause","seek"} or action=="seek" and (type(position) not in {int,float} or not math.isfinite(position) or position<0):
         raise ScriptAbort("无效媒体操作",reason_code="data_binding_invalid",status="blocked")
     if action!="seek" and position is not None:

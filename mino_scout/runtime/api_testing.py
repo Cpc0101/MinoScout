@@ -20,7 +20,7 @@ _SECRET_HEADERS = {'authorization', 'proxy-authorization', 'cookie', 'set-cookie
 
 
 def _abort(case, code, message, *, status='blocked'):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     error = ScriptAbort(message, reason_code=code, status=status, details={
         'resource_isolated': code == 'api_write_outcome_unknown',
         **({'execution_started': 'unknown'} if code == 'api_write_outcome_unknown' else {})})
@@ -88,7 +88,7 @@ class ApiResponse:
             _abort(self._api.case, 'api_body_not_json', '本次响应不是完整 JSON')
 
     def observed(self, path):
-        from mino_scout.runtime.script_exec import ActionResult
+        from mino_scout.runtime.script_contract import ActionResult
         found, value = _field(self.json(), path)
         if not found:
             _abort(self._api.case, 'api_field_missing', '本次响应缺少指定字段')
@@ -243,13 +243,13 @@ class CaseApi:
                 from mino_scout.runtime.investigation_progress import context_key
                 progress = getattr(case, '_investigation_progress_blocks', {}).get(context_key(case, identity={}))
                 if progress:
-                    from mino_scout.runtime.script_exec import ScriptAbort
+                    from mino_scout.runtime.script_contract import ScriptAbort
                     raise ScriptAbort('当前调查路径没有新事实，先读取或继续独立路径',
                         reason_code='investigation_no_progress', status='blocked',
                         details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
             if case._execution_contract and case._source_roles.get(case._source_ref) == 'do' and 'api.request' not in case._action_mapping.get(case._source_ref, []):
                 _abort(case, 'action_mapping_missing', 'API 写请求需要 CASE_ACTIONS 映射 api.request')
-            from mino_scout.runtime.script_exec import guard_record_write
+            from mino_scout.runtime.script_actions import guard_record_write
             guard_record_write(case.core, case._guard, case.deadline)
         request_id, started = 'http_' + uuid.uuid4().hex, time.monotonic()
         budget = min(timeout_ms / 1000, max(0.001, case.deadline - started) if case.deadline else 120)

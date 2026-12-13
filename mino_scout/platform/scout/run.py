@@ -3,28 +3,24 @@ from __future__ import annotations
 
 import time
 
+from mino_scout.runtime.script_contract import ActionResult, ScriptAbort, _EXECUTOR
+from mino_scout.runtime.script_pages import _anchors_match, _locator_nodes, _visible_text
+from mino_scout.runtime.script_sdk import _Scope
+
 
 def prep(case, number: int, source_ref: str = ""):
-    from mino_scout.runtime.script_exec import _Scope
-
     return _Scope(case, number if isinstance(number, str) else int(number), "prep", source_ref=source_ref)
 
 
 def do(case, number: int, source_ref: str = ""):
-    from mino_scout.runtime.script_exec import _Scope
-
     return _Scope(case, number if isinstance(number, str) else int(number), "do", source_ref=source_ref)
 
 
 def check(case, number: int, source_ref: str = ""):
-    from mino_scout.runtime.script_exec import _Scope
-
     return _Scope(case, number if isinstance(number, str) else int(number), "check", source_ref=source_ref)
 
 
 def wait(case, ms: int):
-    from mino_scout.runtime.script_exec import ActionResult
-
     case._guard()
     duration = max(0, int(ms))
     end = time.monotonic() + duration / 1000
@@ -63,10 +59,6 @@ def sample(case, duration_ms: int, interval_ms: int = 300) -> dict:
 
 
 def on_page(case, page_key: str):
-    from mino_scout.runtime.script_exec import (
-        ActionResult, ScriptAbort, _EXECUTOR, _anchors_match, _locator_nodes, _visible_text,
-    )
-
     case._guard()
     page = case._pages.get(str(page_key or "").strip())
     if not isinstance(page, dict):
@@ -98,8 +90,6 @@ def expect(app, *, page: str = "", prompt: str = "", verdict: str = "pass", allo
 
     Only an inconclusive text observation may fall back to a fresh image.
     """
-    from mino_scout.runtime.script_exec import ScriptAbort
-
     app._guard()
     text = str(prompt or "").strip()
     key = str(page or "").strip()
@@ -153,8 +143,6 @@ def screen_text(app) -> str:
 
 
 def fail(case, message: str) -> None:
-    from mino_scout.runtime.script_exec import ScriptAbort
-
     text = str(message or "脚本判定失败")
     case._callback("script.callback", {"op": "fail", "message": text}, 15)
     raise ScriptAbort(text, reason_code="script_failed")

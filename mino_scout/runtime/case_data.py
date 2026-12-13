@@ -28,7 +28,7 @@ class CaseData:
 
     def bind(self, name, value):
         self._case._guard()
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         from mino_scout.runtime.records import scrub
         try:
             values = validate_runtime_data({**self._outputs, name: value})
@@ -46,7 +46,7 @@ class CaseData:
         value = self.get(name)
         if value is not None:
             return value
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         try:
             from mino_scout.server_comm.protocol import validate_data_summary
             need = {"name": name, "description": description, "kind": kind, "attributes": {} if attributes is None else attributes}
@@ -74,7 +74,7 @@ class CaseData:
         Evidence records metadata, length and SHA-256, never the generated value.
         """
         self._case._guard()
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
 
         def invalid(code, message):
             raise ScriptAbort(message, reason_code=code, status="blocked")
@@ -163,5 +163,5 @@ class CaseData:
         if case._recorder:
             case._recorder.append(event_type, event)
         else:
-            from mino_scout.runtime.script_exec import ActionResult
+            from mino_scout.runtime.script_contract import ActionResult
             case._report("data_binding", ActionResult(ok=True, status="pass", summary=event_type, data=event), "script", 0)

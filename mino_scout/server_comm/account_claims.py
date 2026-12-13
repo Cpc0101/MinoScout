@@ -28,7 +28,7 @@ def _pending(case):
 
 
 def identify(case, slot):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     with _LOCK:
         pending = _pending(case)
         if slot in pending:

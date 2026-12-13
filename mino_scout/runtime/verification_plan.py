@@ -7,7 +7,7 @@ def bind_assertion(case, obligation, observation, checker, evidence):
     plan = (case._execution_contract or {}).get('verification_plan')
     if not plan or checker == 'on_page' or case._source_roles.get(case._source_ref) != 'check':
         return {}
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     item = next((r for r in plan['items'] if r['id'] == obligation), None)
     obj = evidence.get('_observed_object') or (observation or {}).get('object')
     if not item or not obj or obj != item['object']:

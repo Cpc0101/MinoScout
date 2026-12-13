@@ -36,7 +36,7 @@ def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
         matches = [fr for fr in page.frames if fr.name == frame_name]
         fr = matches[0] if len(matches) == 1 else None
         if fr is None:
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("frame 名称未找到", reason_code="locator_missing", status="blocked")
         scope = fr
     host = shadow_host_from_params(params)
@@ -44,16 +44,16 @@ def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
         try:
             loc = scope.locator(host) if hasattr(scope, "locator") else page.locator(host)
             if (params or {}).get("require_unique") and int(loc.count()) == 0:
-                from mino_scout.runtime.script_exec import ScriptAbort
+                from mino_scout.runtime.script_contract import ScriptAbort
                 raise ScriptAbort("动态对象作用域未找到", reason_code="locator_missing", status="blocked")
             count = int(loc.count())
             if count != 1:
-                from mino_scout.runtime.script_exec import ScriptAbort
+                from mino_scout.runtime.script_contract import ScriptAbort
                 raise ScriptAbort("Shadow host 缺失或不唯一", reason_code="locator_ambiguous" if count else "locator_missing", status="blocked")
             if count > 0:
                 if (params or {}).get("require_unique"):
                     if int(loc.count()) != 1:
-                        from mino_scout.runtime.script_exec import ScriptAbort
+                        from mino_scout.runtime.script_contract import ScriptAbort
                         raise ScriptAbort("动态对象作用域不唯一", reason_code="locator_ambiguous", status="blocked")
                     scope = loc
                 else:
@@ -64,11 +64,11 @@ def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
     if container:
         scope = scope.locator(container)
         if int(scope.count()) != 1:
-            from mino_scout.runtime.script_exec import ScriptAbort
+            from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("动态对象作用域不唯一", reason_code="locator_ambiguous", status="blocked")
     related = str((params or {}).get("related_to_css") or "").strip()
     if related:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         trigger = scope.locator(related)
         if int(trigger.count()) != 1:
             raise ScriptAbort("浮层触发器缺失或不唯一", reason_code="locator_ambiguous", status="blocked")

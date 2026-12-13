@@ -5,7 +5,7 @@ import hashlib
 from typing import Any
 
 from mino_scout.platform.web.native_components import _Operation
-from mino_scout.runtime.script_exec import ScriptHalt
+from mino_scout.runtime.script_contract import ScriptHalt
 
 
 _RESOLVE = """(root, params) => {
@@ -67,7 +67,7 @@ _READ = r"""h => {
 def edit_editor(app: Any, *, scope_css: str, text: str, adapter: str,
                 frame: Any = None, timeout_ms: int = 10000, editor_ref: str = "") -> Any:
     from mino_scout.platform.web.playwright_context import resolve_locator_scope
-    from mino_scout.runtime.script_exec import ScriptAbort, _frame_chain
+    from mino_scout.runtime.script_contract import ScriptAbort, _frame_chain
 
     if app._platform != "web" or adapter not in {"monaco","codemirror5","codemirror6","prosemirror","contenteditable"}:
         raise ScriptAbort("不支持的编辑器适配", reason_code="editor_adapter_unavailable", status="blocked")

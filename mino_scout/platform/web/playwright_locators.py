@@ -112,7 +112,7 @@ def role_pattern(params):
     regex = params.get("role_name_regex")
     if regex is None:
         return exact_visible_pattern(str(params.get("role_name") or ""))
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if not isinstance(regex, str) or not regex or len(regex) > 256:
         raise ScriptAbort("role_name_regex 无效", reason_code="locator_invalid", status="blocked")
     try:
@@ -127,7 +127,7 @@ def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str =
     scope = resolve_locator_scope(page, p)
     css = css_selector_from_params(p)
     if p.get("require_unique") or p.get("role"):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         if css:
             loc = scope.locator(css)
         elif p.get("role"):
@@ -145,7 +145,7 @@ def locator_from_params(page: Any, params: dict[str, Any] | None, *, name: str =
             raise ScriptAbort("动态对象有多个候选", reason_code="locator_ambiguous", status="blocked")
         return loc if count == 1 else None
     if css:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         loc = scope.locator(css)
         count = int(loc.count())
         if count > 1:

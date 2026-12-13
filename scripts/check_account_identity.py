@@ -10,6 +10,7 @@ from mino_scout.runtime.script_exec import _Nexus, ScriptAbort
 
 class Case:
     def __init__(self, inputs=None):
+        self.session_id = "offline-account-attempt"
         self.data = SimpleNamespace(inputs=inputs or {})
         self._source_snapshot = {}
         self._accounts_by_slot = {}

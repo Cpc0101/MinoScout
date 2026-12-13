@@ -16,7 +16,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 
 def _abort(message, code):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     return ScriptAbort(message, reason_code=code, status="blocked")
 
 
@@ -126,7 +126,7 @@ def recognize(image, *, language="", timeout_ms=10000):
 
 def observe(app, *, region=None, language="", timeout_ms=10000):
     from PIL import Image
-    from mino_scout.runtime.script_exec import ActionResult
+    from mino_scout.runtime.script_contract import ActionResult
     box = region_box(region)
     started = time.monotonic()
     app.screenshot(full_page=False, screenshot_params={"compress_ratio": 1.0})
@@ -199,7 +199,7 @@ def select_target(nodes, selector, width, height):
 
 def locate(app, selector):
     from PIL import Image
-    from mino_scout.runtime.script_exec import ActionResult
+    from mino_scout.runtime.script_contract import ActionResult
     validate_selector(selector)
     result = observe(app, region=selector.get("region"), language=str(selector.get("language") or ""),
                      timeout_ms=selector.get("timeout_ms", 10000))

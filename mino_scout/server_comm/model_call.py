@@ -23,7 +23,7 @@ _MAX_RESPONSE_BYTES = 1048576
 
 
 def _provider():
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.runtime.user_model_config import load_provider
 
     try:
@@ -62,7 +62,7 @@ def complete(case, prompt: str, text: str = "", schema: dict | None = None, *, p
 
 
 def _budget_error():
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     return ScriptAbort("模型请求或退避超出本次耗时预算", reason_code="model_budget_exceeded", status="blocked")
 
@@ -91,7 +91,7 @@ def _retry_after(value):
 
 
 async def _send(url, key, payload, empty_message, *, deadline, scope, check):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     async with httpx.AsyncClient(verify=ssl.create_default_context(), follow_redirects=False, headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept-Encoding": "identity",
@@ -123,7 +123,7 @@ async def _send(url, key, payload, empty_message, *, deadline, scope, check):
 
 
 def _rate_error(exc):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     if exc.code == "model_budget_exceeded":
         return _budget_error()
@@ -131,7 +131,7 @@ def _rate_error(exc):
 
 
 async def _request_bytes(url, key, payload, empty_message, *, deadline, scope, check):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     try:
         # One absolute budget covers quota, I/O and all retries. Check stop while
@@ -185,7 +185,7 @@ def _run_transport(url, key, payload, empty_message, *, deadline, scope, check):
 
 
 def _chat(cfg, body, deadline, usage, empty_message, check):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     base = cfg["base_url"]
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -238,7 +238,7 @@ def see(case, prompt: str, *, verdict: str = "", index: int | None = None) -> st
 
 
 def _see(case, prompt: str, *, verdict: str = "", index: int | None = None, deadline, usage, check) -> str:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     shot = getattr(case, "_shot", None)
     if shot is None or not getattr(shot, "has_image", lambda: False)():

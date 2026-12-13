@@ -9,7 +9,7 @@ from mino_scout.platform.web.web_url import normalize_goto_url, origin, resolve_
 
 
 def _abort(message, code):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     return ScriptAbort(message, reason_code=code, status="blocked")
 
 
@@ -87,7 +87,7 @@ def _timeout(value):
 
 
 def _report(app, operation, started, data):
-    from mino_scout.runtime.script_exec import ActionResult
+    from mino_scout.runtime.script_contract import ActionResult
     result = ActionResult(ok=True, status="pass", summary="认证准备已完成", data=data)
     app._report(operation, result, "playwright", int((time.monotonic() - started) * 1000))
     return result
@@ -156,7 +156,7 @@ def launch(app, uri, account, auth, identity_control, identity_field, ready_cont
         return _report(app, "web_auth_restore", started, {"account_id": account.id, "revision": snapshot["revision"],
             "requested_url": url, "actual_url": actual_url, "identity_verified": True, "ready_control": ready_control})
     except Exception as exc:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         reason = exc.reason_code if isinstance(exc, ScriptAbort) else "web_auth_preparation_error"
         diagnostics = {"stage": stage, "reason_code": reason, "revision": snapshot.get("revision"),
                        "identity_verified": identity_verified, "ready_verified": ready_verified,
@@ -181,7 +181,7 @@ def launch(app, uri, account, auth, identity_control, identity_field, ready_cont
 
 
 def _report_failure(app, started, diagnostics):
-    from mino_scout.runtime.script_exec import ActionResult
+    from mino_scout.runtime.script_contract import ActionResult
     app._report("web_auth_restore", ActionResult(ok=False, status="blocked", summary="认证准备未通过",
         data=diagnostics), "playwright", int((time.monotonic() - started) * 1000))
 
@@ -236,7 +236,7 @@ def save(app, account, identity_control, identity_field, ttl_seconds, timeout_ms
             raise _abort("认证快照超过 192 KiB", "web_auth_snapshot_too_large")
         register_secrets(credential)
     except Exception as exc:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         if isinstance(exc, ScriptAbort):
             raise
         raise _abort("认证快照读取失败", "web_auth_capture_failed") from None

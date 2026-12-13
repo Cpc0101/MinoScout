@@ -76,6 +76,31 @@ core.py  ScoutCore             ← execute() / observe() / manifest() / heartbea
 
 **`ScoutCore` 里禁止出现连接形态的分支**（`if 本地 / if 远程`）。core 只认 `ExecuteRequest → ExecuteResult`，transport 是外层的事。
 
+### 脚本输入、执行与证据的依赖方向
+
+`runtime/script_exec.py` 仍是脚本执行入口，保留 `Case`、`App` 和旧导入名，调用时把具体的 `Case` 工厂传给生命周期模块。下列模块不在运行时导入执行入口：
+
+- `script_contract.py`：静态检查与运行时共用的导入策略、异常、动作结果和执行器名。
+- `script_yaml.py`、`script_config.py`：脚本仓 YAML 子集、应用身份和环境覆盖；仓库同步和复用计划直接消费。
+- `script_pages.py`：从正式工作区文件或调试快照加载页面，使用已有观察匹配锚点并投影定位证据。调试读取捕获字节，不重新读取工作区。
+- `script_sdk.py`：步骤作用域与 `case.scout`、`case.nexus` 命名空间；静态检查直接反射同一组 SDK 类，不维护第二份方法清单。
+- `script_lifecycle.py`：持有进程内唯一的正式运行锁，从用途识别到资源清理都在原锁区间内。沿用原准入、覆盖、构建与有效断言规则，生成结果并保留未知写入的隔离标记。
+- `script_hooks.py`：导入拦截与来源识别放在同一个模块；正式脚本和调试整例复用同一前后置顺序。主体异常优先于清理异常。
+- `script_run_resources.py`：封装浏览器运行通道登记、网络恢复、观察摘要刷写和临时资源关闭；网络恢复未核验时不能保留通过结论。
+- `script_actions.py`：负责写入准入、渠道分派和异常传播。构建校验可能嵌套读取，因此写入前再次检查连接，记录意图后才能分派。先锁存需要停止的动作失败，再上报结果；若同时上报失败，保留原始未知写入与隔离信息。
+- `script_evidence.py`：负责调用参数脱敏、结果与断言记录、观察快照索引。写入前只让本应用的临时观察失效，不丢弃持久网络观察。
+- `script_assertions.py`：从当前 Case 登记的结果快照提取事实，核验观察有效性和预期项绑定。断言记录交给 `script_evidence.py`，不经动作分派。
+- `script_device.py`：每个 Case 绑定一个 `ScriptDevice`，把动作上下文转换成驱动事件、设备引用和执行上下文。截图临时文件的回收包围证据写入，写入异常也会清理；层级采集保持原始作用域。移动网络续期和恢复仍走单独的维护调用，不占脚本序号。
+
+普通动作路径：`App._device → script_actions → DeviceAction → ScriptDevice.dispatch → Router / executor`。动作层只依赖轻量契约；不会自行创建 `PlanEvent` 或 `ExecutorContext`。适配器在分派时才解析设备，向驱动传递实时写停止检查、网络等待守卫、Web 观察和标准输出附件四个回调，不传 Case 或 App 对象。有 Router 时只调用 Router；仅当 Router 不存在时才直连原渠道，失败不换路。驱动结果交回动作层决定锁存与上报顺序。平台和回调模块直接从 `script_contract` 获取结果类型、异常和 frame 归一化函数，不再反向加载执行入口。
+
+在仓库根运行以下离线检查，使用临时脚本仓和模拟执行器，不操作真机或外部服务：
+
+- `python -B scripts/check_script_inputs.py`：静态扫描不加载执行入口、旧导入兼容、环境继承、快照和定位证据。
+- `python -B scripts/check_script_lifecycle.py`：运行锁、磁盘与快照前后置、脚本导入隔离、准入与取消、清理异常和封存结果。
+- `python -B scripts/check_script_actions.py`：模拟路由与直连，检查调用意图、执行、结果、断言的顺序，以及观察篡改、过期、写入与上报同时失败和取消。
+- `python -B scripts/check_script_device.py`：五平台合成设备、渠道准入、路由失败不重试、执行上下文、实时停止信号、维护通道与截图清理。
+
 ## 4. 一次 `EXECUTE` 的完整路径
 
 以 `tap_element`、`executor_order: ["adb"]` 为例：

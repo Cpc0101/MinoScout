@@ -25,7 +25,7 @@ def _locked(cache, key, case, deadline):
             handle = cache._scratch_lock(directory / (key + '.lock'))
             if handle is None:
                 if time.monotonic() >= deadline:
-                    from mino_scout.runtime.script_exec import ScriptAbort
+                    from mino_scout.runtime.script_contract import ScriptAbort
                     raise ScriptAbort('原配方仍在执行，不能重入', reason_code='recipe_busy', status='blocked')
                 time.sleep(.05)
         yield
@@ -46,7 +46,7 @@ class Preparation:
         self.case = case
 
     def _read(self, inspect, state):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         case = self.case
         before = len(case._successful_actions)
         serial = case._event_serial
@@ -97,7 +97,7 @@ class Preparation:
 
     def _operate(self, recipe_id, *, version, account_ref, inspect, original_task_id,
                  timeout_ms, interval_ms, prepare=None, resume=None, restore=None):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         case = self.case
         if case._recipe_inspecting:
             raise ValueError('recipe_inspection_reentry_forbidden')

@@ -11,7 +11,7 @@ _CELLS = {'android': 'uiautomator', 'ios': 'xcuitest', 'web': 'playwright', 'mac
 
 
 def _reject(message, reason='page_asset_invalid'):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     raise ScriptAbort(message, reason_code=reason, status='blocked')
 
 

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from mino_scout.runtime.script_yaml import parse_yaml
+
 Finding = tuple[str, int, str, str, str]
 _CONTROLS = {"tap", "input", "long_press", "bind", "hover"}
 _ROLES = {"prep": "preconditions", "do": "steps", "check": "expectations"}
@@ -25,7 +27,6 @@ def _scope(call: ast.AST) -> str:
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
-    from mino_scout.runtime.script_exec import parse_yaml
     value = parse_yaml(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("YAML top level must be an object")

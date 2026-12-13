@@ -26,7 +26,7 @@ from mino_scout.config import (
     resolve_runtime,
     resolve_scout_id,
 )
-from mino_scout.runtime.script_exec import parse_yaml
+from mino_scout.runtime.script_yaml import parse_yaml
 
 _KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
 _PLATFORMS = frozenset({"android", "ios", "web", "mac", "win", "api"})

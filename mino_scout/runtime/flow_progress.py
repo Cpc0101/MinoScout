@@ -40,7 +40,7 @@ class CaseFlow:
         self.active = ''
 
     def _abort(self, code, message, details=None):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         error = ScriptAbort(message, reason_code=code, status='blocked', details=details or {})
         self.case._latched_error = self.case._latched_error or error
         raise error

@@ -103,7 +103,7 @@ class NativeExpectation:
                 index = (self.occurrence or 1) - 1
                 if len(matches) > index:
                     event = deepcopy(matches[index])
-                    from mino_scout.runtime.script_exec import ActionResult
+                    from mino_scout.runtime.script_contract import ActionResult
                     result = ActionResult(ok=True, status='pass', summary='本次移动端网络响应', data=event)
                     self.app._report('network_expect_wait', result, 'mobile_instrumentation', 0)
                     self.response.update(event); self.response._receipt = result
@@ -161,11 +161,9 @@ class NativeNetwork:
             recorder.append('network/' + kind, scrub({'app': self.app.key, 'session_id': self.session, **data}))
 
     def _invoke(self, capability, params):
-        from mino_scout.executors.base import ExecutorContext
-        from mino_scout.schemas import PlanEvent
-        executor = self.app._require_channel()
-        result = executor.execute(PlanEvent(seq=0, capability_id=capability, params=params),
-                                  ExecutorContext(device=self.app._device_ref(), run_id=self.app.run_id))
+        result = self.app._case._driver.network_maintenance(
+            self.app._require_channel(), self.app._device_ref, self.app.run_id, capability, params,
+        )
         if str(getattr(result.status, 'value', result.status)) != 'pass':
             raise ValueError((result.raw_response or {}).get('reason_code', 'mobile_network_unavailable'))
         return dict(result.raw_response or {})

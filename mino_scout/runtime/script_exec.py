@@ -4,63 +4,45 @@
 """
 from __future__ import annotations
 
-import ast
-from copy import deepcopy
-import difflib
 import hashlib
-import importlib.util
 import json
-import sys
-import threading
 import time
 import uuid
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
-from mino_scout.executors.base import DeviceRef, ExecutorContext
 from mino_scout.platform.web.viewports import DEFAULT_WEB_RESOLUTION, normalize_web_resolution
 from mino_scout.platform.web.web_keyboard import normalize_key, normalize_key_value
-from mino_scout.schemas import PlanEvent
+
+# Keep the script_exec import surface for existing SDK and tooling consumers.
+from mino_scout.runtime import script_actions, script_assertions, script_device, script_evidence, script_lifecycle
+from mino_scout.runtime.script_actions import _HIDDEN, _WEB_DEVICE_CAPABILITIES, _public, guard_record_write
+from mino_scout.runtime.script_config import (
+    AppRef, _Config, _IDENTITY_FIELDS, _fixtures_of, _load_apps, _otp_code_of,
+    app_identity_missing, resolve_app_env,
+)
+from mino_scout.runtime.script_contract import (
+    ActionResult, ScriptAbort, ScriptHalt, _BANNED, _EXECUTOR, _build_matches, _frame_chain,
+)
+from mino_scout.runtime.script_device import DeviceRef, ExecutorContext, PlanEvent, _ITEM
+from mino_scout.runtime.script_hooks import (
+    _BlockImports, _execute_hooks, _has_function, _is_hook, _issued_by_script, _load,
+    _load_hook, _outside_import_machinery,
+)
+from mino_scout.runtime.script_lifecycle import _RUN_LOCK, _enforce_build, _failure, _report_outcome, _validate_case
+from mino_scout.runtime.script_pages import (
+    _LOCATOR_KEYS, _anchors_match, _hierarchy_evidence, _load_pages, _locator_nodes,
+    _visible_nodes, _visible_text,
+)
+from mino_scout.runtime.script_sdk import _Nexus, _Scope, _Scout, _public_names, _unknown
+from mino_scout.runtime.script_yaml import (
+    _flow, _flow_list, _flow_map, _flow_value, _quoted, _read_block, _read_list,
+    _read_map, _scalar, _skip, _split_key, parse_yaml,
+)
 
 _CELLS = {"android": "uiautomator", "ios": "xcuitest", "web": "playwright", "mac": "ax", "win": "uia"}
-_EXECUTOR = {"android": "adb", "ios": "ios_wda", "web": "playwright", "mac": "mac", "win": "win"}
-_ITEM = {"android": "adb", "ios": "appium", "web": "chromium", "mac": "mac", "win": "win"}
-_BANNED = {"adbutils", "uiautomator2", "playwright", "facebook", "facebook_wda", "wda", "appium", "selenium", "subprocess"}
-_HIDDEN = {"otp", "password", "text", "image_base64", "image", "secret", "token"}
-_RUN_LOCK = threading.Lock()
-
 _WEB_PERMISSIONS = {"geolocation", "notifications", "clipboard-read", "clipboard-write"}
-
-_WEB_DEVICE_CAPABILITIES = {
-    "read_web_auth": "auth_snapshot",
-    "network_conditions_set": "network_conditions",
-    "network_conditions_close": "network_conditions",
-    "network_expect_register": "network_observation",
-    "network_expect_wait": "network_observation",
-    "network_expect_cancel": "network_observation",
-    "read_browser_errors": "browser_errors",
-    "read_web_environment": "locale_timezone",
-    "set_page_time": "page_clock",
-    "drag_control": "drag",
-    "focus_element": "keyboard_focus",
-    "check_focused": "keyboard_focus",
-    "read_focused": "keyboard_focus",
-    "key_down": "key_down",
-    "key_up": "key_up",
-    "set_clipboard": "clipboard",
-    "read_clipboard": "clipboard",
-    "assert_clipboard": "clipboard",
-    "set_web_permission": "permissions",
-    "set_geolocation": "geolocation",
-    "reload_page": "navigation",
-    "forward_page": "navigation",
-    "navigate_page": "navigation",
-    "open_tab": "navigation",
-    "switch_tab": "navigation",
-    "upload_file": "file_upload",
-    "exec_script": "javascript_execution",
-}
 
 
 def _normalize_web_options(value: dict[str, Any] | None) -> dict[str, Any]:
@@ -141,198 +123,6 @@ def _normalize_web_options(value: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-class ScriptHalt(BaseException):
-    def __init__(self, message: str, *, reason_code: str):
-        self.reason_code = reason_code
-        super().__init__(message)
-
-
-class ScriptAbort(Exception):
-    def __init__(self, message: str, *, reason_code: str, status: str = "fail", details: dict | None = None):
-        self.reason_code = reason_code
-        self.status = status
-        self.details = dict(details or {})
-        super().__init__(message)
-
-
-def guard_record_write(core, check, script_deadline=0):
-    """Pause at a pre-write boundary until the parent validates the current lease."""
-    from mino_scout.server_comm.nexus_link import NexusCallbackError
-
-    connection = getattr(core, "_record_connection", None)
-    changed = getattr(core, "_record_connection_changed", None)
-    check()
-    if ((connection is None or connection.is_set()) and (changed is None or not changed.is_set())):
-        return
-    wait_until = time.monotonic() + 60
-    if script_deadline:
-        wait_until = min(wait_until, script_deadline)
-    revalidate = getattr(core, "_record_revalidate", None)
-    details = {"phase": "admission", "execution_started": "no"}
-    while True:
-        remaining = wait_until - time.monotonic()
-        if remaining <= 0:
-            reason = "node_disconnected" if connection is not None and not connection.is_set() else "node_connection_revalidation_required"
-            raise ScriptAbort("等待原执行占用重验超时，设备写操作尚未开始",
-                              reason_code=reason, status="blocked", details={**details, "wait_timeout_sec": 60})
-        check()
-        if connection is not None and not connection.is_set():
-            connection.wait(min(0.1, remaining))
-            continue
-        if callable(revalidate) and changed is not None:
-            try:
-                revalidate(min(10.0, remaining))
-            except NexusCallbackError as exc:
-                if exc.code not in {"nexus_disconnected", "nexus_unreachable", "nexus_timeout", "nexus_transport_error"}:
-                    break
-                time.sleep(min(0.1, max(0, wait_until - time.monotonic())))
-                continue
-            check()
-            if not changed.is_set() and (connection is None or connection.is_set()):
-                return
-            if connection is not None and not connection.is_set():
-                continue
-        break
-    raise ScriptAbort("连接身份或原执行占用未重新验证，禁止新增写操作",
-                      reason_code="node_connection_revalidation_required", status="blocked", details=details)
-
-
-def _public_names(obj: Any) -> list[str]:
-    """这个对象上能用的公开方法名，报错时给出来。"""
-    names: list[str] = []
-    for name in dir(type(obj)):
-        if name.startswith("_") or name in {"core", "nexus", "scout"}:
-            continue
-        attr = getattr(obj, name, None)
-        if callable(attr):
-            names.append(name)
-    return sorted(set(names))
-
-
-def _unknown(owner: str, name: str, available: list[str], hint: str = "") -> ScriptAbort:
-    """写错属性名时给出相近的名字和可用列表，而不是干巴巴一句报错。"""
-    close = difflib.get_close_matches(str(name or ""), list(available or []), n=3, cutoff=0.4)
-    bits = [f"{owner} 上没有 {name}"]
-    if close:
-        bits.append("最相近的是 " + "、".join(close))
-    if available:
-        bits.append("可用：" + "、".join(sorted(set(available))))
-    text = "；".join(bits)
-    if hint:
-        text += hint
-    return ScriptAbort(text, reason_code="method_unknown")
-
-
-class ActionResult:
-    def __init__(self, *, ok: bool, summary: str, status: str, data: dict[str, Any] | None = None):
-        self.ok = bool(ok)
-        self.summary = str(summary or "")
-        self.status = str(status or "")
-        self.data = dict(data or {})
-
-    def __bool__(self) -> bool:
-        return self.ok
-
-
-class _Scope:
-    def __init__(self, case: "Case", number: "int | str", role: str, source_ref: str = "", obligation: str = ""):
-        self._case = case
-        self._number = number
-        self._role = role
-        self._source_ref = str(source_ref or "")
-        self._obligation = str(obligation or "")
-
-    def _body(self, **extra: Any) -> dict[str, Any]:
-        key = "title" if isinstance(self._number, str) else "number"
-        return {"op": "step", "role": self._role, key: self._number,
-                "source_ref": self._source_ref, "obligation": self._obligation, "step_id": self._step_id, **extra}
-
-    def __enter__(self) -> "Case":
-        self._case._guard()
-        if self._source_ref and self._case._source_clauses and self._source_ref not in self._case._source_clauses:
-            raise ScriptAbort("source_ref 不在用例原文中", reason_code="source_ref_unknown", status="blocked")
-        if self._source_ref in self._case._source_roles and self._case._source_roles[self._source_ref] != self._role:
-            raise ScriptAbort("source_ref 的原文类型与步骤不符", reason_code="source_ref_role_mismatch", status="blocked")
-        if self._obligation and self._obligation not in {r['id'] for r in self._case._obligations.get(self._source_ref, [])}:
-            raise ScriptAbort('obligation 不属于该原文预期', reason_code='obligation_invalid', status='blocked')
-        self._previous_obligation = self._case._obligation
-        self._case._obligation = self._obligation
-        self._start_actions = len(self._case._successful_actions)
-        self._start_inconclusive = len(self._case._inconclusive_steps)
-        self._previous = (self._case._step, self._case._role, self._case._source_ref, self._case._step_id)
-        self._start_assertions = len(self._case._assertions)
-        self._start_error = self._case._latched_error
-        self._step_id = "step_" + uuid.uuid4().hex
-        self._case._step = self._number
-        self._case._role = self._role
-        self._case._source_ref = self._source_ref
-        self._case._step_id = self._step_id
-        self._case._callback("script.callback", self._body(action="enter"), 15)
-        return self._case
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        latched = self._case._latched_error is not self._start_error
-        empty = exc_type is None and not latched and self._role == "check" and len(self._case._assertions) == self._start_assertions
-        assertions = self._case._assertions[self._start_assertions:]
-        page_only = (exc_type is None and not latched and bool(assertions)
-                     and all(row.get("status") == "pass" for row in assertions)
-                     and self._case._source_roles.get(self._source_ref) == "check"
-                     and all(row.get("assertion_kind") == "page_identity" or row.get("checker") == "on_page"
-                             for row in assertions))
-        no_action = (exc_type is None and not latched and self._role in {'prep', 'do'}
-                     and self._source_ref and len(self._case._successful_actions) == self._start_actions
-                     and (self._role == 'do' or not assertions))
-        performed = {a['capability'] for a in self._case._successful_actions[self._start_actions:]}
-        missing_actions = set(self._case._action_mapping.get(self._source_ref, [])) - performed
-        inconclusive = (self._case.authoring and self._role != "check" and exc_type is None and not latched
-                        and all(row["status"] == "pass" for row in assertions)
-                        and len(self._case._inconclusive_steps) > self._start_inconclusive)
-        invalid_check = 'action_coverage_missing' if missing_actions and exc_type is None and not latched else "check_empty" if empty else "check_page_only" if page_only else 'step_empty' if no_action else ""
-        if inconclusive:
-            invalid_check = ""
-        failed = exc_type is not None or bool(invalid_check) or latched or any(row["status"] != "pass" for row in assertions)
-        if failed:
-            self._case._failure_role = self._case._failure_role or self._role
-            self._case._failure_ref = self._case._failure_ref or self._source_ref
-            self._case._failure_title = self._case._failure_title or str(self._number)
-        if exc_type is not None and isinstance(exc, Exception):
-            self._case._latched_error = self._case._latched_error or (
-                exc if isinstance(exc, ScriptAbort) else ScriptAbort(str(exc), reason_code="script_failed"))
-        try:
-            error = self._case._latched_error if latched else exc
-            self._case._callback("script.callback", self._body(action="leave", failed=failed or inconclusive,
-                status="blocked" if inconclusive or invalid_check or any(row["status"] == "unknown" for row in assertions) else
-                       str(getattr(error, "status", "fail")) if failed else "pass",
-                reason_code="inconclusive" if inconclusive else invalid_check or str(getattr(error, "reason_code", "") or "")), 15)
-            if not failed and not inconclusive and self._source_ref:
-                if self._role != 'check' or all(r['id'] in self._case._obligations_covered for r in self._case._obligations.get(self._source_ref, [])):
-                    self._case._covered.add(self._source_ref)
-                if not self._case._execution_contract or not self._case._execution_contract.get('verification_plan'):
-                    if self._role == 'check' and any(r.get('assertion_kind') == 'business' for r in assertions):
-                        self._case._knowledge_used.update(self._case._knowledge_mapping.get(self._source_ref, []))
-            if invalid_check:
-                error = ScriptAbort("原文操作未执行映射的 capability：" + ", ".join(sorted(missing_actions)) if missing_actions else "check 中没有执行有效断言" if empty else "步骤没有执行真实动作／前置核验" if no_action else "页面到达不能代替原文业务预期，请补充业务断言",
-                                    reason_code=invalid_check, status="blocked")
-                self._case._latched_error = self._case._latched_error or error
-                raise error
-        except Exception:
-            if exc_type is None:
-                raise
-        finally:
-            self._case._obligation = self._previous_obligation
-            self._case._step, self._case._role, self._case._source_ref, self._case._step_id = self._previous
-        return False
-
-
-def _frame_chain(frame: Any) -> list[str]:
-    """frame 参数归一成 iframe 选择器链；空值表示主文档。"""
-    if frame is None or frame == "":
-        return []
-    if isinstance(frame, (list, tuple)):
-        return [str(x).strip() for x in frame if str(x).strip()]
-    return [str(frame).strip()]
-
-
 def _apply_frame(params: dict[str, Any], frame: Any) -> None:
     chain = _frame_chain(frame)
     if chain:
@@ -393,651 +183,13 @@ class _FrameScope:
         return str(node.get("value") or node.get("text") or "")
 
 
-class _BlockImports:
-    """只拦住脚本仓库自己写的 import。Scout 执行时的渠道导入照常放行。"""
-
-    def __init__(self, root: Path):
-        self._root = Path(root).resolve()
-
-    def find_spec(self, fullname, path, target=None):
-        name = str(fullname or "")
-        top = name.split(".", 1)[0]
-        if top not in _BANNED and name not in _BANNED:
-            return None
-        if not _issued_by_script(self._root):
-            return None
-        raise ScriptAbort("脚本不能连接 adb、WDA、Playwright 或 Appium", reason_code="script_forbidden")
-
-
-def _issued_by_script(root: Path) -> bool:
-    """import 语句所在文件在脚本仓库里，才算脚本自己在连设备。"""
-    hook = Path(__file__).resolve()
-    frame = sys._getframe(1)
-    while frame is not None:
-        filename = frame.f_code.co_filename or ""
-        if _outside_import_machinery(filename) and not _is_hook(filename, hook):
-            try:
-                return Path(filename).resolve().is_relative_to(root)
-            except (OSError, ValueError):
-                return False
-        frame = frame.f_back
-    return False
-
-
-def _is_hook(filename: str, hook: Path) -> bool:
-    try:
-        return Path(filename).resolve() == hook
-    except OSError:
-        return False
-
-
-def _outside_import_machinery(filename: str) -> bool:
-    if filename.startswith("<frozen importlib"):
-        return False
-    if "importlib._bootstrap" in filename:
-        return False
-    normalized = filename.replace("\\", "/")
-    return "/importlib/" not in f"/{normalized}" and not normalized.endswith("/importlib")
-
-
 def run(core, payload, root: Path, *, deadline: float, stop) -> dict[str, Any]:
     """执行一份已经落盘的脚本包。异常留在返回值里。"""
-    with _RUN_LOCK:
-        from mino_scout.runtime.model_policy import declarations
-        import ast
-        purpose = "unclassified"
-        try:
-            purpose, _ = declarations(ast.parse((root / payload.script_path).read_text(encoding="utf-8")))
-        except (ValueError, SyntaxError, OSError):
-            pass
-        recorder = getattr(core, "_recording", None)
-        if recorder:
-            recorder.store.update_metadata(recorder.task_id, recorder.attempt_id, {"run_purpose": purpose})
-        started = time.time()
-        result = _run_locked(core, payload, root, deadline=deadline, stop=stop)
-        from datetime import datetime, timezone
-        result.update(run_purpose=purpose, started_at=datetime.fromtimestamp(started, timezone.utc).isoformat(),
-                      finished_at=datetime.now(timezone.utc).isoformat())
-        return result
+    return script_lifecycle.run(core, payload, root, deadline=deadline, stop=stop, case_factory=Case)
 
 
 def _run_locked(core, payload, root: Path, *, deadline: float, stop) -> dict[str, Any]:
-    case = None
-    try:
-        origin = getattr(payload, "debug_origin", {})
-        if origin:
-            from mino_scout.runtime.workspaces import source_snapshot
-            files, hashes, digest = source_snapshot(root)
-            if origin.get('dependency_hashes'):
-                from mino_scout.runtime.case_dependencies import dependency_snapshot
-                _, hashes, digest = dependency_snapshot(files, payload.script_path)
-            matched = (payload.script_path == origin["script_path"] and digest == origin["workspace_hash"]
-                       and hashes.get(payload.script_path) == origin["script_hash"])
-            recorder = getattr(core, "_recording", None)
-            if recorder:
-                recorder.append("debug/origin", {**origin, "revision": payload.revision, "matched": matched, "actual_workspace_hash": digest})
-                recorder.store.update_metadata(recorder.task_id, recorder.attempt_id,
-                    {"debug_origin": origin, "debug_origin_matched": matched})
-            if not matched:
-                raise ScriptAbort("正式源码与已验证调试版本不一致", reason_code="debug_version_mismatch", status="blocked")
-        from mino_scout.runtime.account_literals import find_account_literals
-        try:
-            source_text = (root / str(payload.script_path)).read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            source_text = ""
-        hits = find_account_literals(source_text) if source_text else []
-        if hits:
-            line, kind = hits[0]
-            label = {"email": "邮箱", "phone": "手机号", "password": "密码"}.get(kind, kind)
-            raise ScriptAbort(
-                f"脚本第 {line} 行硬编码了{label}，账号只能通过 case.nexus.account(...) 从 Nexus 号池租用；"
-                "页面文案断言需保留字面量时在该行写 # account-literal-ok: 原因",
-                reason_code="hardcoded_account_literal", status="blocked",
-                details={"execution_started": "no", "phase": "admission", "line": line, "kind": kind},
-            )
-        if str(payload.platform) == "web":
-            from mino_scout.platform.web.playwright_hub import get_hub
-            get_hub().note_lane(str(payload.run_id or ""))
-        case = Case(core, payload, root, deadline=deadline, stop=stop)
-        if getattr(payload, "revision", ""):
-            case._report("checkout", ActionResult(ok=True, summary=f"脚本仓库提交 {payload.revision}", status="pass"), "scout", 0)
-        from mino_scout.runtime.case_dependencies import admission_check
-        case._admission = admission_check(root, payload.script_path)
-        if case._recorder:
-            case._recorder.append('run/admission', case._admission)
-        if not case._admission['passed']:
-            raise ScriptAbort('静态准入失败，修复脚本后再运行', reason_code='script_admission_failed', status='blocked')
-        _execute_hooks(root, payload.script_path, case)
-        _validate_case(case)
-        return _report_outcome(case, {"status": "pass", "summary": "脚本执行完成且断言通过", "error": "", "reason_code": "", "touched": bool(case.touched),
-                "execution_started": "yes" if case.touched else "no", "source_coverage": case._coverage(), **case.data.snapshot()})
-    except ScriptHalt as exc:
-        return _failure(exc, case)
-    except ScriptAbort as exc:
-        return _failure(exc, case)
-    except Exception as exc:
-        return _failure(ScriptAbort(f"{type(exc).__name__}: {exc}", reason_code="script_failed", status="blocked"), case)
-    finally:
-        if case is not None and hasattr(case, "assets"):
-            try:
-                case.assets.close()
-            except Exception as exc:
-                try:
-                    if case._recorder:
-                        case._recorder.append("asset/cleanup_gap", {"exception_type": type(exc).__name__})
-                except Exception:
-                    pass  # Cleanup diagnostics cannot replace the execution outcome.
-
-
-def _failure(exc: BaseException, case: Case | None) -> dict[str, Any]:
-    details = getattr(exc, "details", {}) if isinstance(getattr(exc, "details", {}), dict) else {}
-    explicit_started = str(details.get("execution_started") or "")
-    execution_started = explicit_started if explicit_started in {"yes", "no", "unknown"} else (
-        "yes" if case and case.touched else "no"
-    )
-    return _report_outcome(case, {
-        "status": str(getattr(exc, "status", "") or ("cancelled" if getattr(exc, "reason_code", "") == "cancelled" else "fail")),
-        "summary": str(exc)[:300],
-        "error": str(exc)[:400],
-        "reason_code": str(getattr(exc, "reason_code", "") or "script_failed"),
-        "touched": execution_started != "no",
-        "execution_started": execution_started,
-        "failure_stage": str(details.get("phase") or ((case._failure_role or case._role) if case else "admission")),
-        "failure_source_ref": case._failure_ref if case else "",
-        "failure_title": case._failure_title if case else "",
-        "resource_isolated": bool(details.get("resource_isolated")),
-        "source_coverage": case._coverage() if case else {},
-        **({"nexus_error": details["nexus_error"]} if isinstance(details.get("nexus_error"), dict) else {}),
-        **(case.data.snapshot() if case and hasattr(case, "data") else {}),
-    })
-
-
-def _build_matches(actual: str, expected: str) -> bool:
-    actual, expected = actual.strip(), expected.strip()
-    return bool(expected) and (actual == expected or actual.startswith(expected + " ") or actual.startswith(expected + "("))
-
-
-def _enforce_build(case, outcome):
-    expected = str(getattr(case, "_expected_build", "") or "")
-    if not expected or outcome.get("status") == "cancelled":
-        return outcome
-    actual = case._tested_build
-    recorder = getattr(case, "_recorder", None)
-    if recorder:
-        actual = str(recorder.store.metadata(recorder.task_id, recorder.attempt_id).get("tested_build") or actual)
-    if _build_matches(actual, expected):
-        return outcome
-    return {**outcome, "status": "blocked",
-            "reason_code": "tested_build_mismatch" if actual else "tested_build_unverified",
-            "summary": f"被测构建是 {actual or '未读取'}，要求 {expected}"}
-
-
-def _report_outcome(case, outcome):
-    if case is None:
-        return outcome
-    outcome = _enforce_build(case, outcome)
-    outcome["inconclusive_steps"] = deepcopy(case._inconclusive_steps)
-    if outcome.get("status") == "pass" and case._inconclusive_steps:
-        outcome.update(status="blocked", reason_code="inconclusive", summary="步骤有未确认操作，不能判通过")
-    for app in case._apps.values():
-        network = getattr(app, '_native_network', None) or getattr(app, '_web_network_conditions', None)
-        if network is not None:
-            try:
-                network.close(failed=outcome.get('status') != 'pass')
-            except Exception as exc:
-                if case._recorder:
-                    case._recorder.append('network/cleanup_gap', {'app': app.key, 'reason_code': type(exc).__name__,
-                        **({'automatic_expiry_ms': 10000} if app._platform in {'android', 'ios'} else {'context_retirement_required': True})})
-                outcome['resource_isolated'] = True
-                if outcome.get('status') == 'pass':
-                    outcome.update(status='blocked', reason_code='network_restore_unverified', summary='网络配置恢复尚未核验')
-    from mino_scout.runtime.execution_contract import evidence
-    outcome['execution_evidence'] = evidence(case)
-    outcome['execution_evidence']['network_capture_gaps'] = getattr(case, '_network_evidence_gaps', 0)
-    outcome.update(case_body_started=case._case_body_started, contract_hash=case._contract_hash, source_text_hash=(case._execution_contract or {}).get('source_text_hash', ''), source_hash=case._source_hash)
-    if case._recorder:
-        from mino_scout.platform.web.playwright_hub import get_hub
-        for app in case._apps.values():
-            if app._platform == "web":
-                try:
-                    obs = get_hub().current_observability(app._sn, run_id=app.run_id, **app._web_identity())
-                    if obs is not None:
-                        obs.flush_summary()
-                except Exception as exc:
-                    case._recorder.append("browser/observation", {
-                        "app": app.key, **app._web_identity(), "collection_gap": type(exc).__name__,
-                    })
-    from mino_scout.runtime.business_report import build_report
-    assertions = case._assertions
-    counts = {"total": len(assertions), "pass": sum(r["status"] == "pass" for r in assertions),
-              "fail": sum(r["status"] == "fail" for r in assertions), "unknown": sum(r["status"] not in {"pass", "fail"} for r in assertions)}
-    # The durable path builds the final report from full events at RecordStore.finish.
-    # Legacy synchronous nodes still return a bounded business projection.
-    meta = {"source_snapshot": case._source_snapshot, "source_hash": case._source_hash,
-            "run_purpose": case._model_gate.run_purpose, "source_context": case._source_context,
-            "contract_hash": case._contract_hash, "source_text_hash": (case._execution_contract or {}).get('source_text_hash', '')}
-    outcome.update(assertions=counts, accepted_differences=list(case._accepted_differences),
-                   test_report=build_report(meta, outcome, [(0, "assertion/result", r) for r in assertions]))
-    usage = outcome["test_report"]["model_usage"]
-    gate = case._model_gate
-    usage.update(calls=gate.calls, llm_calls=sum(count for key, count in gate.by_rule.items() if key[0] == "llm"),
-                 vlm_calls=sum(count for key, count in gate.by_rule.items() if key[0] == "vlm"), elapsed_ms=int(gate.elapsed_ms),
-                 total_tokens=0 if not gate.calls else None, usage_complete=not bool(gate.calls))
-    return outcome
-
-
-def _validate_case(case, assertion_start=0, *, allow_observation_only=False):
-    case._guard()
-    for app in case._apps.values():
-        app._ensure_build()
-    if case._latched_error is not None:
-        raise case._latched_error
-    if any(r['status'] not in {'ready', 'complete', 'cleaned'} or r['cleanup_status'] not in {'not_started', 'complete'} for r in case._recipe_results.values()):
-        raise ScriptAbort('准备、恢复或清理仍未完成，不能结束验证', reason_code='recipe_pending', status='blocked')
-    if case._inconclusive_steps and not case.authoring:
-        first = case._inconclusive_steps[0]
-        raise ScriptAbort("步骤未确认：" + str(first.get("source_ref") or first.get("step_id") or "")
-                          + " " + first["message"], reason_code="inconclusive", status="blocked")
-    if not case._assertions[assertion_start:]:
-        if allow_observation_only and case.authoring:
-            return
-        raise ScriptAbort("脚本没有有效断言；观察记录已保留", reason_code="assertion_missing", status="blocked")
-    if case._admission.get('passed') and not case._debug:
-        from mino_scout.runtime.case_dependencies import dependency_snapshot
-        from mino_scout.runtime.workspaces import source_snapshot
-        files, _, _ = source_snapshot(case.workspace)
-        _, _, current = dependency_snapshot(files, case._script_path)
-        if current != case._admission['scope_hash']:
-            raise ScriptAbort('执行中代码或依赖已变更', reason_code='script_version_changed', status='blocked')
-    missing = sorted(set(case._source_clauses) - case._covered)
-    required = set((case._execution_contract or {}).get('knowledge', {}).get('required_refs', []))
-    if required - case._knowledge_used:
-        raise ScriptAbort('关键知识尚未落实到成功步骤或业务断言', reason_code='knowledge_coverage_missing', status='blocked')
-    if missing:
-        raise ScriptAbort("原文条目未覆盖：" + ", ".join(missing), reason_code="source_coverage_missing", status="blocked")
-
-
-def _execute_hooks(root: Path, script_path: str, case: "Case", *, source_files=None) -> None:
-    inserted = str(root) not in sys.path
-    if inserted:
-        sys.path.insert(0, str(root))
-    blocker = _BlockImports(root)
-    sys.meta_path.insert(0, blocker)
-    loaded: list[str] = []
-    def load(path, name, hook=""):
-        if source_files is None:
-            return _load_hook(path, hook, name, loaded) if hook else _load(path, name, loaded)
-        raw = source_files.get(path.relative_to(root).as_posix())
-        if raw is None and hook:
-            return None
-        tree = ast.parse(raw, filename=str(path))
-        if hook and not any(isinstance(node, ast.FunctionDef) and node.name == hook for node in tree.body):
-            return None
-        from types import ModuleType
-        module = ModuleType(name)
-        module.__file__ = str(path)
-        sys.modules[name] = module
-        loaded.append(name)
-        exec(compile(tree, str(path), "exec"), module.__dict__)
-        return getattr(module, hook, None) if hook else module
-    try:
-        project_pre = load(root / "pretest.py", "mino_project_pretest", "pretest")
-        project_post = load(root / "posttest.py", "mino_project_posttest", "posttest")
-        module = load(root / script_path, "mino_case_run")
-        run_fn = getattr(module, "run", None)
-        if not callable(run_fn):
-            raise ScriptAbort("用例没有 run(case)", reason_code="script_failed")
-        case_pre = getattr(module, "pretest", None)
-        case_post = getattr(module, "posttest", None)
-        run_error: BaseException | None = None
-        try:
-            if callable(project_pre):
-                project_pre(case)
-            if callable(case_pre):
-                case_pre(case)
-            case._case_body_started = True
-            if case._recorder:
-                case._recorder.store.update_metadata(case._recorder.task_id, case._recorder.attempt_id,
-                                                     {'case_body_started': True})
-                case._recorder.append('case/body_enter', {'case_id':case._case_id,
-                    'contract_hash':case._contract_hash, 'source_hash':case._source_hash})
-            run_fn(case)
-        except BaseException as exc:
-            run_error = exc
-            raise
-        finally:
-            post_error: BaseException | None = None
-            for name, hook in (("case_posttest", case_post), ("project_posttest", project_post)):
-                try:
-                    if callable(hook):
-                        hook(case)
-                except BaseException as exc:
-                    post_error = post_error or exc
-                    if case._recorder:
-                        from mino_scout.runtime.records import scrub
-                        case._recorder.append("cleanup/error", {"hook": name, "summary": scrub(str(exc))[:300],
-                            "reason_code": str(getattr(exc, "reason_code", "") or type(exc).__name__)})
-            if post_error is not None and run_error is None:
-                raise post_error
-    finally:
-        if blocker in sys.meta_path:
-            sys.meta_path.remove(blocker)
-        if inserted:
-            try:
-                sys.path.remove(str(root))
-            except ValueError:
-                pass
-        for name in loaded:
-            sys.modules.pop(name, None)
-        for name in [key for key in sys.modules if key in {"scripts", "flows"} or key.startswith(("scripts.", "flows."))]:
-            sys.modules.pop(name, None)
-
-
-class AppRef:
-    """case.config.<KEY> 的值。只表示 config.yaml 里的一个应用，不能自己构造。
-
-    fixtures 是环境差异的唯一落点（商品 id、场景 id、运营配置 id 等）。
-    脚本跨环境复用同一份源码，只允许从这里取环境相关数据；缺失即报错，
-    不允许回退到别的环境的硬编码值。
-    """
-
-    __slots__ = ("key", "app_id", "platform", "package", "url", "otp_code", "fixtures")
-
-    def __init__(self, key: str, platform: str, package: str, url: str, app_id: str = "",
-                 otp_code: str = "", fixtures: dict | None = None):
-        self.key = key
-        self.app_id = app_id
-        self.platform = platform
-        self.package = package
-        self.url = url
-        self.otp_code = otp_code
-        self.fixtures = MappingProxyType(dict(fixtures or {}))
-
-    def fixture(self, name: str):
-        """按名字取环境 fixture；没有就中止，不猜。"""
-        key = str(name)
-        try:
-            return self.fixtures[key]
-        except KeyError:
-            raise ScriptAbort(
-                f"config.yaml 的 {self.key}.fixtures 缺少 {key}：环境相关数据必须显式配置，"
-                f"脚本不会回退到其他环境的值",
-                reason_code="fixture_missing",
-            ) from None
-
-
-def _otp_code_of(row: dict) -> str:
-    """兼容旧脚本仓的 otp.code；新项目验证码策略由 Nexus 项目环境下发。"""
-    otp = row.get("otp")
-    if not isinstance(otp, dict):
-        return ""
-    return str(otp.get("code") or "").strip()
-
-
-def _fixtures_of(*rows: dict) -> dict:
-    """合并应用级与环境级 fixtures，环境级覆盖同名键。"""
-    merged: dict = {}
-    for row in rows:
-        fixtures = row.get("fixtures")
-        if isinstance(fixtures, dict):
-            merged.update({str(k): v for k, v in fixtures.items()})
-    return merged
-
-
-_IDENTITY_FIELDS = ("package", "bundle_id", "bundle", "url")
-
-
-def app_identity_missing(platform: str, row: dict) -> str:
-    """平台必需的应用身份字段；缺失时返回字段名，调用方必须求助而不是猜。
-
-    URL 只在 Web 上是身份；package/bundle_id 在多端上互为兼容写法。
-    """
-    plat = str(platform or "").strip().lower()
-    def has(name: str) -> bool:
-        return bool(str(row.get(name) or "").strip())
-    if plat == "web" and not has("url"):
-        return "url"
-    if plat == "android" and not (has("package") or has("bundle_id") or has("bundle")):
-        return "package"
-    if plat == "ios" and not (has("bundle_id") or has("package") or has("bundle")):
-        return "bundle_id"
-    return ""
-
-
-def resolve_app_env(row: dict, env: str) -> tuple[dict, dict]:
-    """应用级配置是默认值，envs.<env> 只在真正不同时覆盖。
-
-    返回 (merged, meta)。meta["layers"] 标出身份字段来自哪一层，
-    meta["env_block"] 表示该环境是否有独立配置块。缺 env 块不是错误：
-    包名/URL 等身份默认继承应用级；fixtures 同样继承，环境级同名键覆盖。
-    """
-    base = {k: v for k, v in row.items() if k != "envs"} if isinstance(row, dict) else {}
-    picked: dict = {}
-    envs = row.get("envs") if isinstance(row, dict) else None
-    if isinstance(envs, dict) and isinstance(envs.get(env), dict):
-        picked = envs[env]
-    merged = {**base, **picked}
-    merged["fixtures"] = _fixtures_of(base, picked)
-    layers = ["app"]
-    if any(field in picked for field in _IDENTITY_FIELDS + ("platform",)):
-        layers.append("env")
-    return merged, {"layers": layers, "env_block": bool(picked)}
-
-
-def _load_apps(root: Path) -> tuple[dict | None, str]:
-    """读脚本仓库根的 config.yaml。返回（apps, 失败原因）。"""
-    path = root / "config.yaml"
-    if not path.is_file():
-        return None, "仓库根目录没有 config.yaml"
-    try:
-        doc = parse_yaml(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return None, f"config.yaml 解析失败：{exc}"
-    apps = doc.get("apps") if isinstance(doc, dict) else None
-    if not isinstance(apps, dict):
-        return None, "config.yaml 顶层要有 apps"
-    return apps, ""
-
-
-class _Config:
-    """config.yaml 的 apps。应用级身份默认继承，envs.<env> 只覆盖差异。"""
-
-    def __init__(self, apps: Any, env: str, problem: str = ""):
-        self._apps: dict[str, AppRef] = {}
-        self._problem = problem
-        if not isinstance(apps, dict):
-            return
-        for key, row in apps.items():
-            if not isinstance(row, dict):
-                continue
-            merged, _meta = resolve_app_env(row, env)
-            package = str(merged.get("package") or merged.get("bundle_id") or merged.get("bundle") or "")
-            self._apps[str(key)] = AppRef(
-                str(key),
-                str(merged.get("platform") or ""),
-                package,
-                str(merged.get("url") or ""),
-                str(merged.get("app_id") or ""),
-                _otp_code_of(merged),
-                merged.get("fixtures") or {},
-            )
-
-    def __getattr__(self, name: str) -> AppRef:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        if self._problem:
-            raise ScriptAbort(self._problem, reason_code="config_missing")
-        ref = self._apps.get(name)
-        if ref is None:
-            raise ScriptAbort(f"config.yaml 的 apps 里没有 {name}", reason_code="config_missing")
-        return ref
-
-
-class _Scout:
-    """本机能力。不绑定设备，不需要实例化。"""
-
-    def __init__(self, case: "Case"):
-        self._case = case
-
-    def __getattr__(self, name: str):
-        raise _unknown("case.scout", name, _public_names(self),
-                       "；设备动作使用 app，步骤与账号租用使用 case.nexus")
-
-    def wait(self, ms: int) -> ActionResult:
-        from mino_scout.platform.scout.run import wait
-
-        return wait(self._case, ms)
-
-    def otp_request(self, account=None):
-        """发码前捕获邮箱边界；固定验证码无需邮箱，返回 None。"""
-        from mino_scout.server_comm.callbacks import otp_request
-
-        return otp_request(self._case, account)
-
-    def otp_status(self, *, request=None) -> dict:
-        """只读已有请求进度；不准备新请求、不访问邮箱、不消费验证码。"""
-        from mino_scout.server_comm.callbacks import otp_status
-
-        return otp_status(self._case, request=request)
-
-    def otp(self, account, *, request=None) -> str:
-        """取验证码：账号自带码 → Nexus 登录策略 → 旧脚本仓固定码 → 人工。"""
-        from mino_scout.server_comm.callbacks import otp
-
-        return otp(self._case, account, request=request)
-
-    def otp_mail(self, *, slot: str = "default", request=None) -> str:
-        from mino_scout.server_comm.callbacks import otp_mail
-
-        return otp_mail(self._case, slot=slot, request=request)
-
-    def llm(self, prompt: str, text: str = "", schema: dict | None = None) -> Any:
-        from mino_scout.server_comm.callbacks import llm
-
-        return llm(self._case, prompt, text=text, schema=schema)
-
-
-class _Nexus:
-    """写入 Nexus 的能力。不绑定设备，不需要实例化。"""
-
-    def __init__(self, case: "Case"):
-        self._case = case
-
-    def __getattr__(self, name: str):
-        raise _unknown("case.nexus", name, _public_names(self),
-                       "；本机等待与验证码使用 case.scout，不是 case.nexus.scout")
-
-    def prep(self, number: int | str, source_ref: str = "") -> _Scope:
-        from mino_scout.platform.scout.run import prep
-
-        return prep(self._case, number, source_ref=source_ref)
-
-    def do(self, number: int | str, source_ref: str = "") -> _Scope:
-        from mino_scout.platform.scout.run import do
-
-        return do(self._case, number, source_ref=source_ref)
-
-    def check(self, number: int | str, source_ref: str = "", *, obligation: str = "") -> _Scope:
-        return _Scope(self._case, number, 'check', source_ref, obligation)
-
-    def account(
-        self,
-        requirements: dict | None = None,
-        prefer: list | None = None,
-        data_need: str | None = None,
-        data_requirements: list | None = None,
-        *,
-        slot: str = "default",
-        app_id: str | None = None,
-        platform: str | None = None,
-        account_id: str | None = None,
-    ) -> SimpleNamespace:
-        from mino_scout.server_comm.callbacks import account
-
-        result = account(
-            self._case,
-            requirements=requirements,
-            prefer=prefer,
-            data_need=data_need,
-            data_requirements=data_requirements,
-            slot=slot,
-            app_id=app_id,
-            platform=platform,
-            account_id=account_id,
-        )
-        accounts = getattr(self._case, "_accounts_by_slot", None)
-        if isinstance(accounts, dict):
-            accounts[str(getattr(result, "slot", "") or slot)] = result
-        return result
-
-    def observed(self, result: ActionResult, path: str = "value") -> ActionResult:
-        return self._case._observed_result(result, path)
-
-    def assert_equal(self, actual: Any, expected: Any, message: str = "", *, observation: ActionResult | None = None) -> None:
-        self._case._guard()
-        signal = actual if isinstance(actual, ActionResult) else observation
-        value, record = self._case._signal(signal)
-        if observation is not None and (type(actual) is not type(value) or actual != value):
-            raise ScriptAbort('actual 与真实观察不一致', reason_code='observation_value_mismatch', status='blocked')
-        passed = type(value) is type(expected) and value == expected
-        self._case._assert('equal', 'pass' if passed else 'fail', expected=expected, actual=value,
-                           observation_id=record['observation_id'], app=record['app'], message=message, _observed_object=record.get('object'))
-        if not passed:
-            raise self._case._latched_error
-
-    def fact(self, actual: Any, expected: Any, message: str = "", *, observation: ActionResult | None = None) -> None:
-        if actual is None:
-            raise ScriptAbort('没有可核对的真实事实', reason_code='fact_unavailable', status='blocked')
-        return self.assert_equal(actual, expected, message or '界面外事实不符', observation=observation)
-
-    def note(self, *messages: str, **fields: Any) -> None:
-        from mino_scout.server_comm.callbacks import note
-
-        return note(self._case, *messages, **fields)
-
-    def blocked(self, message: str, *, reason_code: str = "prerequisite_unavailable",
-                details: dict | None = None) -> None:
-        """前置不成立时显式中止：结果是 blocked，不是 pass，也不是 fail。"""
-        if self._case._debug_write_error or self._case._latched_error:
-            raise self._case._debug_write_error or self._case._latched_error
-        self._case._guard()
-        error = ScriptAbort(
-            str(message or "前置条件不成立"),
-            reason_code=str(reason_code or "prerequisite_unavailable"),
-            status="blocked",
-            details=details,
-        )
-        self._case._latched_error = self._case._latched_error or error
-        raise self._case._latched_error
-
-    def inconclusive(self, message: str, *, details: dict | None = None) -> None:
-        case = self._case
-        if case._debug_write_error or case._latched_error:
-            raise case._debug_write_error or case._latched_error
-        case._guard()
-        if case._role == "check":
-            error = ScriptAbort("断言不能降级为 inconclusive", reason_code="assertion_downgrade_denied", status="blocked")
-            case._latched_error = error
-            raise error
-        from mino_scout.runtime.note_payload import note_payload
-        from mino_scout.runtime.records import scrub
-        fields = note_payload(str(message)[:500], details or {})["fields"]
-        if len(case._inconclusive_steps) >= 100:
-            raise ScriptAbort("软失败记录超过上限", reason_code="inconclusive", status="blocked")
-        item = scrub({"step_id": case._step_id, "source_ref": case._source_ref,
-                      "role": case._role, "message": str(message)[:500], "details": fields})
-        case._inconclusive_steps.append(item)
-        if case._recorder:
-            case._recorder.append("step/inconclusive", item)
-        if not case.authoring:
-            error = ScriptAbort(str(message), reason_code="inconclusive", status="blocked", details=fields)
-            case._latched_error = error
-            raise error
-
-    def fail(self, message: str) -> None:
-        from mino_scout.platform.scout.run import fail
-
-        return fail(self._case, message)
+    return script_lifecycle._run_locked(core, payload, root, deadline=deadline, stop=stop, case_factory=Case)
 
 
 class Case:
@@ -1045,6 +197,7 @@ class Case:
 
     def __init__(self, core, payload, root: Path, *, deadline: float, stop, debug_source: str | None = None):
         self.core = core
+        self._driver = script_device.ScriptDevice(core)
         self.workspace = root
         self.output_dir = Path.cwd()
         self._debug = debug_source is not None
@@ -1202,64 +355,13 @@ class Case:
                 "missing": sorted(set(self._source_clauses) - self._covered)}
 
     def _observed_result(self, result, path):
-        if id(result) not in self._result_observations or self._result_observations[id(result)]['result'] is not result:
-            raise ScriptAbort('只能从本次真实读取的 ActionResult 提取事实', reason_code='observation_required', status='blocked')
-        record = self._result_observations[id(result)]
-        current = deepcopy(record['data'])
-        for part in str(path).split('.'):
-            if isinstance(current, dict) and part in current:
-                current = current[part]
-            elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
-                current = current[int(part)]
-            else:
-                raise ScriptAbort('真实读取缺该字段', reason_code='fact_unavailable', status='blocked')
-        signal = ActionResult(ok=True, status='pass', summary='已绑定真实观察字段', data={'value': current, 'known': current is not None})
-        obj = deepcopy(record.get('object'))
-        if obj and path != 'value':
-            obj['field'] = str(path)
-        self._result_observations[id(signal)] = {**record, 'result': signal, 'data': deepcopy(signal.data), 'object': obj}
-        return signal
+        return script_assertions.observed_result(self, result, path)
 
     def _signal(self, signal):
-        record = self._result_observations.get(id(signal))
-        if not record or record['result'] is not signal:
-            raise ScriptAbort('业务断言必须绑定 app.observe 或 nexus.observed 的真实观察', reason_code='observation_required', status='blocked')
-        obs = self._observations.get(record['observation_id'])
-        if not obs or not obs['valid']:
-            raise ScriptAbort('观察已经过期，写操作后重新读取', reason_code='observation_stale', status='blocked')
-        if record['data'].get('known') is not True:
-            raise ScriptAbort('观察不足，不能判通过', reason_code='observation_insufficient', status='blocked')
-        return deepcopy(record['data'].get('value')), record
+        return script_assertions.resolve_signal(self, signal)
 
     def _assert(self, checker: str, status: str, **evidence):
-        observation = self._observations.get(evidence.get('observation_id', ''))
-        if status in {'pass', 'accepted', 'fail'} and (not observation or not observation['valid']
-                or evidence.get('app') and observation['app'] != evidence['app']):
-            raise ScriptAbort('断言缺有效的本次应用观察', reason_code='observation_required', status='blocked')
-        obligations = self._obligations.get(self._source_ref, [])
-        obligation = self._obligation or (obligations[0]['id'] if len(obligations) == 1 else '')
-        if self._source_roles.get(self._source_ref) == 'check' and checker != 'on_page' and not obligation:
-            raise ScriptAbort('复合预期必须逐项声明 check(..., obligation=...)', reason_code='obligation_required', status='blocked')
-        from mino_scout.runtime.verification_plan import bind_assertion
-        binding = bind_assertion(self, obligation, observation, checker, evidence)
-        evidence.pop('_observed_object', None)
-        row = {"assertion_id": "assert_" + uuid.uuid4().hex, "checker": checker, "status": status,
-               "source_ref": self._source_ref, "source_hash": self._source_hash, "step_id": self._step_id,
-               "title": str(self._step or ""), "role": self._role,
-               "assertion_kind": "page_identity" if checker == "on_page" else "business", "obligation": obligation,
-               "knowledge_refs": self._knowledge_mapping.get(self._source_ref, []),
-               **self._active_identity, **evidence, **binding}
-        if status in {'pass', 'fail'} and checker != 'on_page' and binding:
-            self._knowledge_used.update(binding['knowledge_refs'])
-        if status == 'pass' and checker != 'on_page' and obligation:
-            self._obligations_covered.add(obligation)
-        self._assertions.append(row)
-        if self._recorder:
-            self._recorder.append("assertion/result", row)
-        if status not in {"pass", "accepted"}:
-            self._latched_error = self._latched_error or ScriptAbort(str(evidence.get("message") or "断言未通过"),
-                reason_code=str(evidence.get("reason_code") or "assertion_failed"), status="blocked" if status == "unknown" else "fail")
-        return row
+        return script_assertions.record_assertion(self, checker, status, evidence)
 
     def repo_otp_code(self) -> str:
         """本次运行应用在 config.yaml 里的固定验证码；没有则空串。"""
@@ -1363,64 +465,7 @@ class Case:
 
     def _report(self, capability: str, result: ActionResult, executor: str, elapsed: int, image=None,
                 app: str = "", extra: dict[str, Any] | None = None) -> None:
-        self._event_serial += 1
-        body = {
-            "capability_id": capability,
-            "status": result.status,
-            "summary": result.summary[:300],
-            "error": "" if result.ok else result.summary[:300],
-            "executor_used": executor,
-            "elapsed_ms": int(elapsed),
-            "action_seq": self._seq, "source_ref": self._source_ref, "source_hash": self._source_hash,
-            "step_id": self._step_id, "data": result.data,
-        }
-        execution = result.data.get("execution") if isinstance(result.data.get("execution"), dict) else {}
-        body["reason_code"] = str(execution.get("reason_code") or result.data.get("reason_code") or "")
-        if app:
-            body["app"] = app
-        if extra:
-            body.update(extra)
-        if self._step is not None:
-            body["case_step"] = self._step
-            body["role"] = self._role
-        if image is not None:
-            if self._recorder:
-                body.update(self._recorder.image(str(getattr(image, "image_base64", "") or ""), str(getattr(image, "image_mime", "") or "image/png")))
-            else:
-                body["image_base64"] = str(getattr(image, "image_base64", "") or "")
-                body["image_mime"] = str(getattr(image, "image_mime", "") or "")
-            body["width"] = int(getattr(image, "width", 0) or 0)
-            body["height"] = int(getattr(image, "height", 0) or 0)
-        writing = False
-        if app:
-            from mino_scout.runtime.execution_boundary import ui_write
-            writing = ui_write(capability)
-            reads = {'hierarchy', 'screenshot', 'ocr', 'control_observe', 'business_observe', 'get_app_version',
-                     'read_url', 'read_clipboard', 'assert_clipboard', 'check_focused', 'read_focused',
-                     'read_web_auth', 'read_web_environment', 'read_browser_errors', 'network_expect_wait'}
-            clipboard = result.data.get('clipboard')
-            clipboard_actual = clipboard.get('actual') if isinstance(clipboard, dict) else None
-            has_clipboard_fact = (isinstance(clipboard_actual, dict)
-                and type(clipboard_actual.get('length')) is int and clipboard_actual['length'] >= 0
-                and isinstance(clipboard_actual.get('sha256'), str) and len(clipboard_actual['sha256']) == 64
-                and all(c in '0123456789abcdef' for c in clipboard_actual['sha256']))
-            failed_fact = (result.status == 'fail' and (
-                capability == 'check_focused' and type(result.data.get('focused')) is bool
-                or capability == 'assert_clipboard' and has_clipboard_fact))
-            if (result.ok or failed_fact) and capability in reads:
-                observation_id = str(body.get('observation_id') or 'obs_' + uuid.uuid4().hex)
-                body['observation_id'] = observation_id
-                self._observations[observation_id] = {'app': app, 'valid': True, 'transient': capability != 'network_expect_wait', 'identity': deepcopy(self._active_identity), 'serial': self._event_serial, 'source_ref': self._source_ref, 'object': deepcopy(body.get('observed_object'))}
-                self._result_observations[id(result)] = {'result': result, 'observation_id': observation_id, 'app': app, 'data': deepcopy(result.data), 'object': deepcopy(body.get('observed_object'))}
-                if app in self._apps:
-                    self._apps[app]._observation_id = observation_id
-            if result.ok and writing:
-                self._successful_actions.append({'capability': capability, 'app': app, 'source_ref': self._source_ref, 'serial': self._event_serial, 'identity': deepcopy(self._active_identity), 'control': body.get('action_control', '')})
-        if self._recorder:
-            self._recorder.append("tool/result", body)
-        else:
-            self._callback("script.session", {"op": "tool_result", "event_type": "tool/result", "event": body}, 20)
-        return body
+        return script_evidence.record_result(self, capability, result, executor, elapsed, image, app, extra)
 
     def _callback(self, capability: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
         if self._recorder and capability == "script.callback" and params.get("op") in {"step", "note", "fail"}:
@@ -2023,7 +1068,6 @@ class App:
                    screenshot_params: Optional[dict[str, Any]] = None) -> ActionResult:
         self._guard()
         self._require_channel()
-        from mino_scout import screen as SCREEN
         params = dict(screenshot_params or {})
         if self._platform == "web":
             # Web 默认截取完整文档；调用方仍可用 full_page=False 只截当前视口。
@@ -2033,13 +1077,7 @@ class App:
         ratio = float(params.pop("compress_ratio", 2.0))
         self._begin_action("screenshot", params)
         self.touched = True
-        shot = SCREEN.capture(
-            self._device_ref(),
-            timeout_sec=15,
-            compress_ratio=ratio,
-            screenshot_params=params,
-        )
-        try:
+        with script_device.capture(self._device_ref(), ratio, params) as shot:
             self._shot = shot
             self._observation_id = "obs_" + uuid.uuid4().hex
             ok = bool(shot.has_image())
@@ -2052,8 +1090,6 @@ class App:
             if not ok:
                 raise ScriptAbort(result.summary or "没有截到图", reason_code="script_failed")
             return result
-        finally:
-            SCREEN.cleanup(shot)
 
     def sample(self, duration_ms: int, interval_ms: int = 300) -> dict[str, Any]:
         from mino_scout.platform.scout.run import sample
@@ -2076,7 +1112,7 @@ class App:
             hierarchy_params.update(related_to_css=str(related_to_css), relation=str(relation))
         self._begin_action("hierarchy", {})
         self.touched = True
-        status, fields = self.core._hierarchy_fields(
+        status, fields = self._case._driver.hierarchy(
             self._device_ref(),
             run_id=self.run_id,
             hierarchy_params=hierarchy_params or None,
@@ -2141,16 +1177,11 @@ class App:
         if self._platform not in {"mac", "win"}:
             raise ScriptAbort("原生弹窗必须显式选择 mac/win 应用，不从 Web 自动换路",
                               reason_code="native_dialog_platform_invalid", status="blocked")
-        from mino_scout.platform.native.dialogs import validate
-        from mino_scout.executors.desktop import DesktopUnavailable
         from mino_scout.runtime.secret_redaction import remember
         contract = {"owner_package": owner_package, "window_title": window_title,
                     "expected_texts": expected_texts, "button_label": button_label,
                     "button_role": button_role, "window_id": window_id, "timeout_ms": timeout_ms}
-        try:
-            validate(contract)
-        except DesktopUnavailable as exc:
-            raise ScriptAbort(str(exc), reason_code="data_binding_invalid", status="blocked") from exc
+        script_device.validate_dialog(contract)
         for text in expected_texts:
             remember(text)
         return self._device("tap_element", {"native_dialog": contract})
@@ -2348,134 +1379,8 @@ class App:
 
     def _device(self, capability: str, params: dict[str, Any], extra: dict[str, Any] | None = None, *,
                 allow_latched: bool = False, allow_failed: bool = False) -> ActionResult:
-        if not allow_latched:
-            self._guard()
-        else:
-            self._case._active_identity = self._web_identity()
-        required = _WEB_DEVICE_CAPABILITIES.get(capability)
-        if self._platform == "web" and capability == "launch_app" and (params.get("credential") or params.get("fresh_context")):
-            required = "auth_snapshot"
-        if self._platform == "web" and capability == "press_key":
-            key = str(params.get("key") or "").strip().lower()
-            if params.get("browser_back", True) is not False and key in {"back", "browser_back"}:
-                required = "navigation"
-        if required:
-            self._case._require_web_capability(required)
-        executor = self._require_channel()
-        if not executor.supports(capability):
-            raise ScriptAbort(f"{self._platform} 渠道不支持 {capability}", reason_code="declined")
-        from mino_scout.runtime.execution_boundary import ui_write
-        if ui_write(capability):
-            self._guard_write_connection()
-        self._begin_action(capability, params)
-        params.pop('_business_control', None)
-        if ui_write(capability):
-            self.touched = True
-        event_params = {**params, "_web_identity": self._web_identity()}
-        event = PlanEvent(seq=self._seq, capability_id=capability, event_kind=capability, params=event_params,
-                           executor_order=[_EXECUTOR[self._platform]], selected_impl={"executor": _EXECUTOR[self._platform]})
-        started = time.perf_counter()
-        router = getattr(self.core, "router", None)
-        def _save_stdout_artifact(full_text: str) -> dict[str, Any] | None:
-            recorder = self._case._recorder
-            if recorder is None or not isinstance(full_text, str):
-                return None
-            from mino_scout.runtime.secret_redaction import sanitize
-            redacted = str(sanitize(full_text))
-            encoded = redacted.encode("utf-8", errors="replace")
-            max_bytes = 4 * 1024 * 1024
-            capped = len(encoded) > max_bytes
-            if capped:
-                encoded = encoded[:max_bytes]
-            ref = dict(recorder.store.artifact(recorder.task_id, recorder.attempt_id, encoded, "text/plain; charset=utf-8"))
-            if capped:
-                ref["artifact_truncated"] = True
-                ref["artifact_max_bytes"] = max_bytes
-            return ref
-
-        shared = {"write_stopped": lambda: bool(self._case._latched_error or self._case._debug_write_error)
-                  or (getattr(self.core, "_record_connection_changed", None) is not None
-                      and self.core._record_connection_changed.is_set())
-                  or (getattr(self.core, "_record_connection", None) is not None
-                      and not self.core._record_connection.is_set()),
-                  "web_observer_sink": self._web_observer_sink,
-                  "network_guard": self._network_guard,
-                  "stdout_artifact_sink": _save_stdout_artifact}
-        if router is not None:
-            result = router.dispatch(event, self._device_ref(), run_id=self.run_id, step_idx=self._seq,
-                                     shared=shared)
-        else:
-            result = executor.execute(event, ExecutorContext(device=self._device_ref(), run_id=self.run_id, step_idx=self._seq,
-                                                             shared=shared))
-        elapsed = int((time.perf_counter() - started) * 1000)
-        status = str(getattr(result.status, "value", result.status) or "fail")
-        raw = dict(result.raw_response or {})
-        native_image = raw.pop("native_capture", None)
-        image = None
-        if native_image is not None and self._platform in {"mac", "win"}:
-            from mino_scout.schemas import CapturedScreen
-            try:
-                image = CapturedScreen(**native_image)
-                if not image.ok or not image.has_image():
-                    raise ValueError("missing native image")
-            except Exception:
-                status = "blocked"
-                raw["reason_code"] = "native_capture_invalid"
-                raw["execution_control"] = {"stop_run": True, "reason_code": "native_capture_invalid",
-                                            "resource_isolated": False, "stop_confirmed": False}
-                image = None
-            else:
-                self._observation_id = "obs_" + uuid.uuid4().hex
-                extra = {**dict(extra or {}), "observation_id": self._observation_id,
-                         "capture_id": raw.get("capture_id"), "snapshot_id": raw.get("snapshot_id"),
-                         "target": raw.get("target"), "capture_scope": "window"}
-        action = ActionResult(ok=status == "pass", summary=str(result.summary or ""), status=status, data=_public(raw))
-        control = raw.get("execution_control") if isinstance(raw.get("execution_control"), dict) else {}
-        if not action.ok and (not allow_failed or control.get("stop_run")):
-            execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
-            reason = str(raw.get("reason_code") or execution.get("reason_code") or "action_failed")
-            self._case._latched_error = self._case._latched_error or ScriptAbort(
-                action.summary or "设备动作失败", reason_code=reason, status=status,
-                details={**control, "phase": "device", "execution_started": execution.get("execution_started", "unknown")})
-        try:
-            report = self._report(capability, action, str(result.executor_used or _EXECUTOR[self._platform]), elapsed,
-                                  image=image, extra=extra)
-        except Exception as exc:
-            if ui_write(capability):
-                self._case._latched_error = self._case._latched_error or ScriptAbort(
-                    "动作结果记录失败，禁止继续写入", reason_code="action_report_failed", status="blocked",
-                    details={"execution_started": (raw.get("execution") if isinstance(raw.get("execution"), dict) else {}).get("execution_started", "unknown"),
-                             "stop_run": True, "report_failed": True})
-                raise self._case._latched_error from exc
-            raise
-        if image is not None:
-            self._shot = image
-            self._artifact_id = str((report or {}).get("artifact_id") or "")
-        if capability == "get_app_version" and action.ok:
-            raw = action.data if isinstance(action.data, dict) else {}
-            build = str(raw.get("version_name") or raw.get("version") or "").strip()
-            code = raw.get("version_code")
-            if build and code is not None and str(code).strip():
-                build = f"{build} ({code})"
-            primary = self.key == self._case.app_key or not self._case.app_key and self._app_id == self._case.app_id
-            if primary:
-                self._case._tested_build = build
-            recorder = self._case._recorder
-            if primary and build and recorder:
-                recorder.store.update_metadata(recorder.task_id, recorder.attempt_id, {"tested_build": build})
-        if not action.ok and not allow_failed:
-            raw = action.data
-            execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
-            control = raw.get("execution_control") if isinstance(raw.get("execution_control"), dict) else {}
-            reason = str(execution.get("reason_code") or raw.get("reason_code") or raw.get("error_kind") or "action_failed")
-            if reason in {"cancelled", "script_timeout"}:
-                raise ScriptHalt(action.summary or "网络等待已停止", reason_code=reason)
-            error = ScriptAbort(action.summary or "设备动作失败", reason_code=reason,
-                                status=status if status in {"fail", "blocked", "declined", "skipped"} else "fail",
-                                details={**control, "phase": "device", "execution_started": execution.get("execution_started", "unknown")})
-            self._case._latched_error = self._case._latched_error or error
-            raise error
-        return action
+        return script_actions.execute(self, capability, params, extra,
+                                      allow_latched=allow_latched, allow_failed=allow_failed)
 
     def _network_guard(self):
         # Convert the runtime's cancellation halt to an executor-readable exception.
@@ -2485,29 +1390,10 @@ class App:
             raise ScriptAbort(str(exc), reason_code=exc.reason_code, status="blocked") from None
 
     def _web_observer_sink(self, event_type: str, data: dict):
-        data = {**data, "phase": getattr(vars(self._case).get("flow"), "active", ""),
-                "source_ref": self._case._source_ref,
-                "debug_request_id": getattr(self._case, "_debug_request_id", "")}
-        if self._case._recorder:
-            self._case._recorder.append(event_type, {
-                "app": self.key, "action_seq": self._seq, "step_id": self._case._step_id,
-                "source_ref": self._case._source_ref, "source_hash": self._case._source_hash,
-                "association": "timing_only", **data,
-            })
+        return script_evidence.record_web_observation(self, event_type, data)
 
     def _guard_write_connection(self):
-        def check():
-            self._guard()
-            error = self._case._debug_write_error or self._case._latched_error
-            if error:
-                raise error
-
-        try:
-            guard_record_write(self.core, check, getattr(self._case, "deadline", 0))
-        except ScriptAbort as exc:
-            if exc.reason_code == "node_connection_revalidation_required":
-                self._case._latched_error = self._case._latched_error or exc
-            raise
+        return script_actions.guard_write_connection(self)
 
     def _ensure_build(self):
         case = self._case
@@ -2532,55 +1418,7 @@ class App:
             self._checking_build = False
 
     def _begin_action(self, capability: str, params: dict):
-        from mino_scout.runtime.execution_boundary import ui_write
-        self._seq += 1
-        writing = ui_write(capability)
-        if writing:
-            self._current_control = params.get('_business_control', '')
-        if writing and self._case._recipe_inspecting:
-            raise ScriptAbort('配方 inspect 不允许写操作', reason_code='recipe_inspection_wrote', status='blocked')
-        if writing:
-            if capability not in {'install_app', 'uninstall_app'} and not (self._platform == 'web' and capability == 'launch_app'):
-                self._ensure_build()
-            for observation in self._case._observations.values():
-                if observation['app'] == self.key and observation.get('transient', True):
-                    observation['valid'] = False
-            if self._case._debug_write_error:
-                raise self._case._debug_write_error
-            if self._case._latched_error:
-                raise self._case._latched_error
-            if self._case.authoring:
-                from mino_scout.runtime.investigation_progress import context_key
-                progress = getattr(self._case, '_investigation_progress_blocks', {}).get(context_key(self._case))
-                if progress:
-                    raise ScriptAbort('当前调查路径没有新事实，先执行只读观察或继续独立路径',
-                        reason_code='investigation_no_progress', status='blocked',
-                        details={'phase': 'admission', 'execution_started': 'no', 'investigation_progress': progress})
-            self._guard_write_connection()
-            self._shot = None
-            self._observation_id = ""
-            self._artifact_id = ""
-        safe_params = {
-            key: value
-            for key, value in params.items()
-            if key not in {"text", "expected_text", "script", "credential"}
-        }
-        if "credential" in params:
-            safe_params["credential_configured"] = True
-        if "text" in params:
-            safe_params["text_length"] = len(str(params["text"]))
-        if "expected_text" in params:
-            expected = str(params["expected_text"])
-            safe_params["expected_text_length"] = len(expected)
-            safe_params["expected_text_sha256"] = hashlib.sha256(expected.encode("utf-8")).hexdigest()
-        if "script" in params:
-            safe_params["script_sha256"] = hashlib.sha256(str(params["script"]).encode()).hexdigest()
-        if self._case._recorder:
-            self._case._recorder.append("tool/call", {"capability_id": capability, "params": safe_params,
-                "action_seq": self._seq, "effect_class": "write" if writing else "read", "app": self.key,
-                **self._web_identity(),
-                "source_ref": self._case._source_ref, "source_hash": self._case._source_hash,
-                "step_id": self._case._step_id, "role": self._case._role})
+        return script_actions.begin_action(self, capability, params)
 
     def _web(self, kind: str, params: dict[str, Any], text: str = "") -> ActionResult:
         from mino_scout.platform.web.script import act
@@ -2705,34 +1543,14 @@ class App:
         return self._page_key, text
 
     def _require_channel(self):
-        executor = self.core.executors.get(_EXECUTOR.get(self._platform, ""))
-        if executor is None:
-            raise ScriptAbort(f"缺 {_ITEM.get(self._platform, '渠道')}", reason_code="channel_missing")
-        return executor
+        return self._case._driver.require_channel(self._platform)
 
     def _device_ref(self) -> DeviceRef:
-        hint = dict(self._hint)
-        extra = {key: value for key, value in hint.items() if key not in {"password", "adb_serial", "udid", "model"}}
-        extra["run_id"] = self.run_id
-        if self._package:
-            extra["target_package"] = self._package
-        if self._url:
-            extra["url"] = self._url
-        extra["web_resolution"] = self._web_resolution
-        if self._platform == "web":
-            extra.update(self._web_identity())
-            if self._web_options:
-                extra["web_options"] = dict(self._web_options)
-        serial = str(hint.get("adb_serial") or "")
-        udid = str(hint.get("udid") or "")
-        if self._platform == "android":
-            from mino_scout.platform.android.script import device_serial
-            serial = device_serial(self._sn, hint)
-        elif self._platform == "ios":
-            from mino_scout.platform.ios.script import device_udid
-            udid = device_udid(self._sn, hint)
-        return DeviceRef(sn=self._sn, platform=self._platform, adb_serial=serial,
-                         udid=udid, model=str(hint.get("model") or ""), extra=extra)
+        return script_device.device_ref(
+            sn=self._sn, platform=self._platform, hint=self._hint, run_id=self.run_id,
+            package=self._package, url=self._url, web_resolution=self._web_resolution,
+            identity=self._web_identity() if self._platform == "web" else {}, web_options=self._web_options,
+        )
 
     def _report(self, capability: str, result: ActionResult, executor: str, elapsed: int, image=None,
                 extra: dict[str, Any] | None = None) -> None:
@@ -2748,396 +1566,3 @@ class App:
     def _guard(self) -> None:
         self._case._active_identity = self._web_identity()
         self._case._guard()
-
-
-def _load_hook(path: Path, name: str, module_name: str, loaded: list[str]) -> Callable | None:
-    if not path.is_file() or not _has_function(path, name):
-        return None
-    module = _load(path, module_name, loaded)
-    fn = getattr(module, name, None)
-    return fn if callable(fn) else None
-
-
-def _has_function(path: Path, name: str) -> bool:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body)
-
-
-def _load(path: Path, module_name: str, loaded: list[str]):
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ScriptAbort("脚本无法加载", reason_code="script_failed")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    loaded.append(module_name)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_pages(root: Path) -> dict[str, dict[str, dict]]:
-    """pages/<APP_KEY>/<page>.yaml → {APP_KEY: {page_key: 文档}}。"""
-    pages: dict[str, dict[str, dict]] = {}
-    folder = root / "pages"
-    if not folder.is_dir():
-        return pages
-    for path in sorted(folder.rglob("*")):
-        if path.suffix.lower() not in {".yaml", ".yml"} or not path.is_file():
-            continue
-        parts = path.relative_to(folder).parts
-        if len(parts) < 2:
-            raise ScriptAbort(f"页面文件要放在 pages/<APP_KEY>/ 下：{path.name}", reason_code="script_failed")
-        document = parse_yaml(path.read_text(encoding="utf-8"))
-        if not isinstance(document, dict):
-            raise ScriptAbort(f"页面文件不是映射：{path.name}", reason_code="script_failed")
-        key = str(document.get("page_key") or path.stem)
-        pages.setdefault(parts[0], {})[key] = document
-    return pages
-
-
-def _visible_nodes(page: dict) -> list[dict[str, Any]]:
-    """这一屏的结构化节点；没有时返回空列表，调用方退回文字锚点。"""
-    nodes = page.get("_live_nodes") if isinstance(page.get("_live_nodes"), list) else []
-    return [n for n in nodes if isinstance(n, dict)]
-
-
-def _anchors_match(page: dict, text: str) -> bool:
-    """页面锚点命中判定。
-
-    states[].anchors 里的一组全部出现才算在这一页（老规则，保留）。
-    另外支持两种更具体的形式，缺参数时再用它们：
-      states[].any   —— 任一出现即可
-      states[].nodes —— [{kind, value}]，按界面节点精确比对
-    """
-    states = page.get("states") if isinstance(page.get("states"), list) else []
-    checked = False
-    for state in states:
-        if not isinstance(state, dict):
-            continue
-        nodes = state.get("nodes") if isinstance(state.get("nodes"), list) else []
-        if nodes:
-            checked = True
-            visible = _visible_nodes(page)
-            required = []
-            for row in nodes:
-                if not isinstance(row, dict):
-                    continue
-                kind = str(row.get("kind") or "")
-                value = str(row.get("value") or "").strip()
-                if not value:
-                    continue
-                key = {"resource_id": "resource_id", "text": "text", "content_desc": "content_desc", "class": "class"}.get(kind)
-                if not key:
-                    continue
-                required.append((key, value))
-            if required and all(any(value == str(node.get(key) or "") for node in visible) for key, value in required):
-                return True
-            if visible:
-                continue
-        anchors_any = [str(item) for item in (state.get("any") or []) if str(item).strip()]
-        if anchors_any:
-            checked = True
-            if any(anchor in text for anchor in anchors_any):
-                return True
-            continue
-        anchors = [str(item) for item in (state.get("anchors") or []) if str(item).strip()]
-        if not anchors:
-            continue
-        checked = True
-        if all(anchor in text for anchor in anchors):
-            return True
-    if not checked:
-        raise ScriptAbort("页面没有锚点", reason_code="page_mismatch")
-    return False
-
-
-_LOCATOR_KEYS = ("resource_id", "text", "content_desc", "class", "role", "clickable", "editable",
-                 "enabled", "visible", "attached", "in_viewport", "occluded", "receives_events", "readonly", "scrollable", "business_key", "expanded", "coordinate_space_known", "checked", "checked_known", "selected", "focused", "value", "sensitive",
-                 "frame_path", "frame_url", "cross_origin", "node_ref", "snapshot_id")
-
-def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
-    """界面树里写页面定位要用的字段。沿用本次 hierarchy 已经读到的节点，不另采一份。
-
-    没有文案的可点控件（图片按钮、贴图）也留下，带上 class 和 bounds。
-    """
-    raw = fields.get("nodes")
-    if not isinstance(raw, list):
-        extra = fields.get("extra") if isinstance(fields.get("extra"), dict) else {}
-        raw = extra.get("nodes")
-    if not isinstance(raw, list):
-        return []
-    nodes: list[dict[str, Any]] = []
-    framed: list[dict[str, Any]] = []
-    for node in raw:
-        if not isinstance(node, dict):
-            continue
-        row: dict[str, Any] = {}
-        for key in _LOCATOR_KEYS:
-            if key == "value" and (node.get("sensitive") or node.get("secret_value")):
-                continue
-            value = node.get(key)
-            if key == "value" and isinstance(value, str):
-                row[key] = value[:160]
-            elif isinstance(value, bool):
-                row[key] = value
-            elif isinstance(value, str) and value.strip():
-                row[key] = value.strip()[:160]
-            elif key == "value" and type(value) in {int, float}:
-                row[key] = value
-        if isinstance(node.get("related_targets"), list):
-            row["related_targets"] = node["related_targets"][:32]
-        if type(node.get("row_index")) is int:
-            row["row_index"] = node["row_index"]
-        selectors = node.get("frame_selectors")
-        if isinstance(selectors, (list, tuple)):
-            cleaned = [str(item).strip()[:200] for item in selectors if str(item).strip()]
-            if cleaned:
-                row["frame_selectors"] = cleaned[:8]
-        if isinstance(node.get("visible_bounds"), list):
-            row["visible_bounds"] = node["visible_bounds"]
-        bounds = node.get("bounds")
-        if isinstance(bounds, (list, tuple)) and len(bounds) == 4 and all(isinstance(n, (int, float)) for n in bounds):
-            row["bounds"] = [int(n) for n in bounds]
-        labeled = bool(row.get("resource_id") or row.get("text") or row.get("content_desc") or row.get("class"))
-        if not (labeled or row.get("clickable") or row.get("editable")):
-            continue
-        if row.get("frame_selectors"):
-            # iframe 内控件单独留额度，避免被主文档节点挤掉。
-            if len(framed) < 80:
-                framed.append(row)
-            continue
-        if len(nodes) < 160:
-            nodes.append(row)
-    nodes.extend(framed)
-    return nodes
-
-
-def _hierarchy_evidence(fields: dict, nodes: list[dict[str, Any]]) -> dict[str, Any]:
-    evidence: dict[str, Any] = {}
-    if nodes:
-        evidence["nodes"] = nodes
-        return evidence
-    raw = str(fields.get("hierarchy_text") or "")
-    if not raw:
-        extra = fields.get("extra") if isinstance(fields.get("extra"), dict) else {}
-        raw = str(extra.get("hierarchy_text") or "")
-    if raw.strip():
-        evidence["hierarchy_text"] = raw[:8000]
-    return evidence
-
-
-def _visible_text(fields: dict) -> str:
-    chunks = [str(fields.get("hierarchy_text") or fields.get("text") or "")]
-    nodes = fields.get("nodes")
-    if not isinstance(nodes, list):
-        extra = fields.get("extra") if isinstance(fields.get("extra"), dict) else {}
-        nodes = extra.get("nodes")
-    if isinstance(nodes, list):
-        for node in nodes:
-            if isinstance(node, dict):
-                chunks.extend(str(node.get(key) or "") for key in ("text", "content_desc", "label", "name"))
-            else:
-                chunks.append(str(node))
-    return "\n".join(bit for bit in chunks if bit)
-
-
-def _public(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {}
-    return {str(key): value for key, value in raw.items() if str(key) not in _HIDDEN}
-
-
-def parse_yaml(text: str) -> Any:
-    lines = []
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent_text = raw[:len(raw) - len(raw.lstrip(" "))]
-        if "\t" in indent_text:
-            raise ValueError("页面文件不能用 Tab 缩进")
-        lines.append((len(indent_text), stripped))
-    if not lines:
-        return {}
-    value, index = _read_block(lines, 0, lines[0][0])
-    if index != len(lines):
-        raise ValueError("页面文件没有解析完")
-    return value
-
-
-def _read_block(lines, index: int, indent: int):
-    if index >= len(lines):
-        return None, index
-    if lines[index][0] != indent:
-        raise ValueError("页面文件缩进不正确")
-    if lines[index][1].startswith("- "):
-        return _read_list(lines, index, indent)
-    return _read_map(lines, index, indent)
-
-
-def _read_map(lines, index: int, indent: int):
-    body: dict[str, Any] = {}
-    while index < len(lines) and lines[index][0] == indent and not lines[index][1].startswith("- "):
-        key, value_text = _split_key(lines[index][1])
-        index += 1
-        if value_text == "":
-            if index < len(lines) and lines[index][0] > indent:
-                body[key], index = _read_block(lines, index, lines[index][0])
-            else:
-                body[key] = None
-        else:
-            body[key] = _flow(value_text)
-    return body, index
-
-
-def _read_list(lines, index: int, indent: int):
-    body = []
-    while index < len(lines) and lines[index][0] == indent and lines[index][1].startswith("- "):
-        content = lines[index][1][2:].strip()
-        index += 1
-        if not content:
-            if index < len(lines) and lines[index][0] > indent:
-                item, index = _read_block(lines, index, lines[index][0])
-            else:
-                item = None
-        elif content.startswith(("{", "[", '"', "'")) or ": " not in content and not content.endswith(":"):
-            item = _flow(content)
-        else:
-            key, value_text = _split_key(content)
-            child: dict[str, Any] = {}
-            if value_text == "":
-                if index < len(lines) and lines[index][0] > indent:
-                    child[key], index = _read_block(lines, index, lines[index][0])
-                else:
-                    child[key] = None
-            else:
-                child[key] = _flow(value_text)
-            child_indent = indent + 2
-            while index < len(lines) and lines[index][0] == child_indent and not lines[index][1].startswith("- "):
-                nested_key, nested_value = _split_key(lines[index][1])
-                index += 1
-                if nested_value == "":
-                    if index < len(lines) and lines[index][0] > child_indent:
-                        child[nested_key], index = _read_block(lines, index, lines[index][0])
-                    else:
-                        child[nested_key] = None
-                else:
-                    child[nested_key] = _flow(nested_value)
-            item = child
-        body.append(item)
-    return body, index
-
-
-def _split_key(text: str) -> tuple[str, str]:
-    if text.startswith('"') or text.startswith("'"):
-        value, offset = _quoted(text, 0)
-        rest = text[offset:].strip()
-        if not rest.startswith(":"):
-            raise ValueError("页面文件的键不正确")
-        return str(value), rest[1:].strip()
-    key, _, rest = text.partition(":")
-    return key.strip(), rest.strip()
-
-
-def _flow(text: str) -> Any:
-    value, offset = _flow_value(text.strip(), 0)
-    if offset != len(text.strip()):
-        raise ValueError("页面文件的值不正确")
-    return value
-
-
-def _flow_value(text: str, index: int):
-    if index >= len(text):
-        return None, index
-    mark = text[index]
-    if mark == "[":
-        return _flow_list(text, index + 1)
-    if mark == "{":
-        return _flow_map(text, index + 1)
-    if mark in {'"', "'"}:
-        return _quoted(text, index)
-    end = index
-    while end < len(text) and text[end] not in ",}]":
-        end += 1
-    return _scalar(text[index:end].strip()), end
-
-
-def _flow_list(text: str, index: int):
-    body = []
-    while index < len(text):
-        index = _skip(text, index)
-        if index < len(text) and text[index] == "]":
-            return body, index + 1
-        value, index = _flow_value(text, index)
-        body.append(value)
-        index = _skip(text, index)
-        if index < len(text) and text[index] == ",":
-            index += 1
-            continue
-        if index < len(text) and text[index] == "]":
-            return body, index + 1
-        raise ValueError("页面文件的列表不正确")
-    raise ValueError("页面文件的列表没有结束")
-
-
-def _flow_map(text: str, index: int):
-    body: dict[str, Any] = {}
-    while index < len(text):
-        index = _skip(text, index)
-        if index < len(text) and text[index] == "}":
-            return body, index + 1
-        if text[index] in {'"', "'"}:
-            key, index = _quoted(text, index)
-            key = str(key)
-        else:
-            end = index
-            while end < len(text) and text[end] not in ":}":
-                end += 1
-            key = text[index:end].strip()
-            index = end
-        index = _skip(text, index)
-        if index >= len(text) or text[index] != ":":
-            raise ValueError("页面文件的映射不正确")
-        value, index = _flow_value(text, _skip(text, index + 1))
-        body[key] = value
-        index = _skip(text, index)
-        if index < len(text) and text[index] == ",":
-            index += 1
-            continue
-        if index < len(text) and text[index] == "}":
-            return body, index + 1
-        raise ValueError("页面文件的映射不正确")
-    raise ValueError("页面文件的映射没有结束")
-
-
-def _quoted(text: str, index: int):
-    quote = text[index]
-    end = index + 1
-    chars = []
-    while end < len(text):
-        if text[end] == "\\" and end + 1 < len(text):
-            chars.append(text[end + 1])
-            end += 2
-            continue
-        if text[end] == quote:
-            return "".join(chars), end + 1
-        chars.append(text[end])
-        end += 1
-    raise ValueError("页面文件的引号没有结束")
-
-
-def _skip(text: str, index: int) -> int:
-    while index < len(text) and text[index] in " \t":
-        index += 1
-    return index
-
-
-def _scalar(text: str) -> Any:
-    if text in {"true", "True"}:
-        return True
-    if text in {"false", "False"}:
-        return False
-    if text in {"null", "Null", "~", ""}:
-        return None
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
-        return text[1:-1]
-    return text

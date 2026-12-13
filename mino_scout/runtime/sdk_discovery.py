@@ -5,7 +5,7 @@ import ast
 
 
 def namespace_findings(tree):
-    from mino_scout.runtime.script_exec import _Nexus, _Scout
+    from mino_scout.runtime.script_sdk import _Nexus, _Scout
     from mino_scout.runtime.flow_progress import CaseFlow
     methods = {key: {name for name, member in vars(cls).items()
                      if not name.startswith('_') and callable(member)}

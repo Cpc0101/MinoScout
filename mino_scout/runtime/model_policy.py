@@ -70,7 +70,7 @@ class ModelGate:
         self.by_rule = {}
 
     def begin(self, kind, purpose):
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
         case = self.case
         case._guard()
         if case._latched_error:

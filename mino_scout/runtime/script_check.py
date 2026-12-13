@@ -10,7 +10,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from mino_scout.runtime.script_exec import _BANNED, parse_yaml
+from mino_scout.runtime.script_contract import _BANNED
+from mino_scout.runtime.script_yaml import parse_yaml
 
 _NO_CONCURRENCY = {"threading", "multiprocessing", "asyncio", "signal", "concurrent"}
 _REUSE = {

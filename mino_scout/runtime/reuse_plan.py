@@ -28,14 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from mino_scout.runtime.fixture_trace import trace_repository
+from mino_scout.runtime.script_config import _load_apps as load_apps, app_identity_missing, resolve_app_env
 
 _SOURCE_ATTRS = {"kind", "source_read_id", "requirement_id", "content_sha256", "case_id", "range", "url", "sheet_id"}
 _HASH = re.compile(r"[0-9a-f]{64}")
 
 
 def _load_apps(root: Path) -> tuple[dict[str, Any], str]:
-    from mino_scout.runtime.script_exec import _load_apps as load
-    apps, problem = load(root)
+    apps, problem = load_apps(root)
     return (apps or {}), problem
 
 
@@ -57,8 +57,6 @@ def _scripts(root: Path, requirement: str | None) -> dict[str, list[Path]]:
 
 def _resolve_env(apps: dict[str, Any], app_key: str, env: str) -> tuple[dict | None, dict]:
     """应用级配置为默认值，envs.<env> 只覆盖差异；缺 env 块直接继承。"""
-    from mino_scout.runtime.script_exec import resolve_app_env
-
     row = apps.get(app_key)
     if not isinstance(row, dict):
         return None, {}
@@ -138,7 +136,6 @@ def _parse_selected(values: list[str] | None) -> list[str]:
 def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: str = "full",
                source_receipt: dict | None = None, selected: list[str] | None = None) -> dict[str, Any]:
     from mino_scout.runtime.requirement_scope import validate_requirement_scope
-    from mino_scout.runtime.script_exec import app_identity_missing
     from mino_scout.runtime.script_source import source_binding
 
     if scope not in {"full", "smoke", "environment", "batch"}:

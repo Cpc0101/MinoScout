@@ -115,7 +115,7 @@ def _account_rejection(reply, run_id):
 
 def call(case, capability: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
     from mino_scout.server_comm import protocol as P
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     account_call = capability == "case.account" or (capability == "script.callback" and params.get("op") == "account")
     recorder = getattr(case, "_recorder", None)

@@ -5,7 +5,7 @@ import time
 
 
 def control_selector(app, control):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     cell = app._control_cell(control)
     selector = cell.get("selector") or {}
     if not app.case.authoring and (selector.get("name_regex") or cell.get("selectors")):
@@ -16,7 +16,7 @@ def control_selector(app, control):
 
 
 def control_nodes(app, control, nodes):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     selector = control_selector(app, control)
     key = {"text": "text", "resource_id": "resource_id", "content_desc": "content_desc", "class": "class",
            "name": "content_desc", "accessibility_id": "content_desc", "label": "text", "title": "text", "role": "role"}.get(selector.get("kind"))
@@ -31,7 +31,7 @@ def control_nodes(app, control, nodes):
 
 
 def read_condition(app, kind, subject, control, ocr, region):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     if ocr:
         if kind != "text" or control:
             raise ScriptAbort("OCR 只验证指定区域的文字，不验证原生控件状态", reason_code="observation_insufficient", status="blocked")
@@ -98,7 +98,7 @@ def read_condition(app, kind, subject, control, ocr, region):
 
 def observe(app, control, field, text):
     """Read a business signal without declaring an expectation or adding an assertion."""
-    from mino_scout.runtime.script_exec import ActionResult, ScriptAbort
+    from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     fields = {"visible", "enabled", "checked", "selected", "focused", "value", "text", "count", "text_present",
               "texts", "values", "class_name", "placeholder", "client_height", "scroll_height", "rendered_lines", "line_clamp", "overflow", "text_overflow"}
     if field not in fields or not control and field != "text_present" or field == "text_present" and not text:
@@ -131,7 +131,7 @@ def loose_text(expected, observed):
 
 
 def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=False, region=None, strict=False):
-    from mino_scout.runtime.script_exec import ActionResult, ScriptAbort
+    from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     if type(timeout_ms) is not int or not 0 <= timeout_ms <= 60000:
         raise ScriptAbort("timeout_ms 必须是 0..60000", reason_code="assertion_invalid", status="blocked")
     if kind == "state" and (not control or subject not in {"visible", "enabled", "checked", "selected", "focused"}):
@@ -175,7 +175,7 @@ def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=Fal
 def verify_observation(app, observation, expected, *, operator="equal"):
     """Compare a registered fresh observation with a fixed, typed operation."""
     import math
-    from mino_scout.runtime.script_exec import ActionResult, ScriptAbort
+    from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     app._guard()
     value, record = app.case._signal(observation)
     if record["app"] != app.key:

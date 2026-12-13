@@ -8,7 +8,7 @@ from mino_scout.server_comm.protocol import execution_digest, expectation_obliga
 
 
 def reject(message, reason):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     raise ScriptAbort(message, reason_code=reason, status='blocked', details={'phase': 'admission', 'execution_started': 'no'})
 
 

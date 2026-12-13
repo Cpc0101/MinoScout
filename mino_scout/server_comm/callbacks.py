@@ -9,7 +9,7 @@ _DEFAULT_ACCOUNT_SLOT = "default"
 
 
 def _account_slot(value) -> str:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     if value is None:
         return _DEFAULT_ACCOUNT_SLOT
@@ -37,7 +37,7 @@ def account(
 ):
     from types import SimpleNamespace
 
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     case._guard()
     wanted_slot = _account_slot(slot)
@@ -145,7 +145,7 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
     from mino_scout.plugins.mail_otp import MailOtpError
     from mino_scout.server_comm.mail_requests import consume, finish, wait_code
     from mino_scout.server_comm.otp_progress import Progress
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.runtime.secret_redaction import remember_otp
 
     case._guard()
@@ -207,7 +207,7 @@ def _record_gmail_wait(case, started: float, wait_ms: int, diagnostics: dict, pr
     report = getattr(case, "_report", None)
     if not callable(report):
         return
-    from mino_scout.runtime.script_exec import ActionResult
+    from mino_scout.runtime.script_contract import ActionResult
     from mino_scout.server_comm.otp_progress import _ERRORS, _PHASES
 
     error = error if not error or error in _ERRORS else "otp_wait_failed"
@@ -239,7 +239,7 @@ def _otp_source(case, account):
     Nexus 策略支持固定码、邮箱收信和人工。脚本仓 otp.code 只保留为旧仓库兼容兜底，
     新项目应在 Nexus 项目环境配置 login_policies，不把验证码策略写进脚本仓。
     """
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     case._guard()
     code = str(getattr(account, "otp", "") or "").strip()
@@ -307,7 +307,7 @@ def otp_mail(case, *, slot="default", request=None) -> str:
     if account_obj is not None:
         return otp(case, account_obj, request=request)
     if wanted_slot != _DEFAULT_ACCOUNT_SLOT or accounts:
-        from mino_scout.runtime.script_exec import ScriptAbort
+        from mino_scout.runtime.script_contract import ScriptAbort
 
         raise ScriptAbort(
             f"账号 slot={wanted_slot} 尚未租用，请先调用 case.nexus.account(slot=...)",
@@ -336,7 +336,7 @@ def vlm(case, prompt: str, verdict: str = "") -> str:
 
 
 def _visual_assertion(app, prompt, verdict, see, index=None):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     evidence = {"expected": prompt, "app": app.key, "observation_id": app._observation_id,
                 "artifact_id": app._artifact_id, "frame_index": index}
     try:
@@ -354,7 +354,7 @@ def _visual_assertion(app, prompt, verdict, see, index=None):
 
 
 def vlm_frame(case, index: int, prompt: str, verdict: str = "") -> str:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.server_comm.model_call import see
 
     case._guard()
@@ -369,7 +369,7 @@ def vlm_frame(case, index: int, prompt: str, verdict: str = "") -> str:
 
 
 def note(case, *messages: str, **fields: Any) -> None:
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
     from mino_scout.runtime.note_payload import note_payload
     from mino_scout.runtime.records import scrub
 

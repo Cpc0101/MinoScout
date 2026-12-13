@@ -9,7 +9,7 @@ from mino_scout.runtime.network_expectations import ResponseConditionsMixin
 
 
 def _abort(message: str, reason_code: str, *, status: str = "fail", app=None):
-    from mino_scout.runtime.script_exec import ScriptAbort
+    from mino_scout.runtime.script_contract import ScriptAbort
 
     error = ScriptAbort(message, reason_code=reason_code, status=status)
     if app is not None and status != "pass":

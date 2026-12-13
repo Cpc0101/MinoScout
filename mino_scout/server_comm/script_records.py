@@ -325,7 +325,7 @@ class ScriptRecords:
 
     def prepare_debug(self, params):
         from mino_scout.runtime.workspaces import authoring_workspace, source_snapshot
-        from mino_scout.runtime.script_exec import _load_apps, _Config
+        from mino_scout.runtime.script_config import _Config, _load_apps
         root = authoring_workspace(params.get("workspace", ""), self.store.root)
         apps, problem = _load_apps(root)
         key = str(params.get("app_key") or "")
