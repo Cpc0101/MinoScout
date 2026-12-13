@@ -1673,3 +1673,8 @@ Nexus 在调用分配逻辑前为 inner ID 持久保留 unknown 回执，分配�
 `drain_request_id`（排空时必填）和连接内递增的正整数 `state_seq`。只有 Nexus 应用状态并在 PASS 的
 data 中回显上述六项，才是该次状态的回执。旧连接、乱序请求、同序号冲突、实例不符及机态失效未完成时的
 online 确认均拒绝；一旦启用确认，该连接后续普通心跳不覆盖已确认状态。托管连接首次注册或重连后，收到本连接的就绪确认前仅允许在途收尾与查询，不按普通心跳开放新派单；未托管连接不要求此确认。单个回执不证明工作进程或记录同步已结束。
+
+### native_playwright_ts_v1（可选）
+仅 case.execution 声明该能力的 Web Scout 经记录 API 接收 execution_kind=native。
+固定完整 Git SHA、native/{case_id}.spec.ts、inputs={base_url,lock_sha256,source_id,source_sha256}，不接受 workspace、调试来源、正式合同或额外参数。
+密封摘要 native_result 保留框架状态、断言步骤、错误及附件引用；不是正式用例判定。旧节点不得降级为 script.run。

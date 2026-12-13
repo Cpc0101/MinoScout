@@ -34,6 +34,8 @@ def accept(core, req: P.Execute, stop: threading.Event | None = None):
     device_unknown = False
     try:
         payload = _payload(req)
+        if payload.execution_kind == "native":
+            raise ValueError("native_requires_record_api")
         if payload.platform == "android":
             target = android_device_serial(payload.sn, req.device_hint or {}).strip()
             device_claim = android_device_activity.claim(target)

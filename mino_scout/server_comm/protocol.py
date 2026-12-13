@@ -606,15 +606,15 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
         value = getattr(body, key)
         if not isinstance(value, str) or len(value) > 160 or any(ord(char) < 32 for char in value):
             raise ValueError("execution_identity_invalid")
-    if body.execution_kind not in {"case", "debug"}:
+    if body.execution_kind not in {"case", "debug", "native"}:
         raise ValueError("execution_kind_invalid")
     if not isinstance(body.workspace, str) or len(body.workspace) > 4096 or any(ord(c) < 32 for c in body.workspace):
         raise ValueError("workspace_invalid")
     if body.execution_kind == "debug" and (not body.workspace or body.repo_url or body.branch or body.revision):
         raise ValueError("debug_workspace_required")
-    if body.execution_kind == "case" and body.workspace:
+    if body.execution_kind != "debug" and body.workspace:
         raise ValueError("formal_workspace_managed")
-    for key in ("run_id", "session_id", "case_id", "sn", "platform") + (("repo_url",) if body.execution_kind == "case" else ()):
+    for key in ("run_id", "session_id", "case_id", "sn", "platform") + (("repo_url",) if body.execution_kind != "debug" else ()):
         value = getattr(body, key)
         if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
             raise ValueError("script_run_incomplete")
@@ -632,7 +632,7 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     body.script_path = body.script_path.replace("\\", "/")
     if body.script_path and (body.script_path.startswith(("/", "~")) or ":" in body.script_path
                             or ".." in PurePosixPath(body.script_path).parts
-                            or any(ord(c) < 32 for c in body.script_path) or not body.script_path.endswith(".py")):
+                            or any(ord(c) < 32 for c in body.script_path) or not body.script_path.endswith(".spec.ts" if body.execution_kind == "native" else ".py")):
         raise ValueError("script_run_path_invalid")
     for key in ("task_id", "attempt_id", "owner_user_id"):
         if not isinstance(getattr(body, key), str):
@@ -649,6 +649,18 @@ def load_script_run(raw: dict[str, Any]) -> ScriptRun:
     body.debug_origin = validate_debug_origin(body.debug_origin)
     body.web_capabilities = validate_web_capabilities(body.web_capabilities)
     body.execution_contract = validate_case_execution_contract(body.execution_contract)
+    if body.execution_kind == "native":
+        import re
+        if (body.platform != "web" or not re.fullmatch(r"[a-f0-9]{40}", body.revision)
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", body.case_id)
+                or body.script_path != f"native/{body.case_id}.spec.ts"
+                or body.execution_contract or body.debug_origin or body.source_context
+                or set(body.inputs) != {"base_url", "lock_sha256", "source_id", "source_sha256"}
+                or not re.fullmatch(r"[a-f0-9]{64}", str(body.inputs["source_sha256"]))
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", str(body.inputs["source_id"]))
+                or not re.fullmatch(r"[a-f0-9]{64}", str(body.inputs["lock_sha256"]))
+                or not re.fullmatch(r"https?://[a-zA-Z0-9.-]+(:[0-9]+)?", str(body.inputs["base_url"]))):
+            raise ValueError("native_binding_invalid")
     body.phase_budgets = validate_phase_budgets(body.phase_budgets)
     if not isinstance(body.expected_build, str) or len(body.expected_build) > 200:
         raise ValueError("expected_build_invalid")

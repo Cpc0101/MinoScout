@@ -475,7 +475,7 @@ class ScriptRecords:
             if is_draining():
                 raise ValueError("node_draining")
             asleep = getattr(self.core, "_asleep", False)
-            if (not asleep and payload.platform == "web" and payload.execution_kind == "case"
+            if (not asleep and payload.platform == "web" and payload.execution_kind in {"case", "native"}
                     and (req.device_hint or {}).get(P.SCRIPT_ADMISSION_KEY) is True):
                 return self._submit_deferred_web(req, payload, timeout, metadata, digest, store_id)
             if payload.execution_kind == "debug" and ime_admitted:
@@ -882,6 +882,8 @@ class ScriptRecords:
             tree_confirmed = tree_stopped(stop_proof)
             if not tree_confirmed:
                 outcome["resource_isolated"] = True
+                if job.get("execution_kind") == "native":
+                    outcome["browser_closed"] = False
             if (u2_closed := job.get("u2_closed")) is not None:
                 u2_closed.set()
             u2_active, u2_uncertain = android_u2.attempt_state(job.get("android_serial"), job["attempt_id"])
@@ -1104,8 +1106,7 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
             finally:
                 os._exit(70)  # No parent remains to reap or persist a stop proof.
     threading.Thread(target=watch_parent, daemon=True, name="scout-parent-watch").start()
-    from mino_scout.cli import build_core
-    from mino_scout.runtime import script_repo, script_exec
+    from mino_scout.runtime import script_repo
     from mino_scout.server_comm.script_dispatch import _lease, _missing
     store = RecordStore(Path(store_root), legacy_root=Path(legacy_root) if legacy_root is not None else None)
     payload = P.ScriptRun(**payload_raw)
@@ -1122,7 +1123,12 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
         if store.status(payload.task_id, payload.attempt_id)["cancel_requested"] or stop.is_set():
             outcome = {"status": "cancelled", "reason_code": "cancelled", "summary": "开始前已取消", "execution_started": "no"}
             return
-        core = build_core()
+        if payload.execution_kind == "native":
+            from types import SimpleNamespace
+            core = SimpleNamespace(node_id=store.metadata(payload.task_id, payload.attempt_id)["node_id"])
+        else:
+            from mino_scout.cli import build_core
+            core = build_core()
         core._recording = Recorder(store, payload.task_id, payload.attempt_id)
         core._record_connection = connected
         core._record_connection_changed = connection_changed
@@ -1144,7 +1150,7 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
 
         core._record_revalidate = revalidate
         _lease(core, payload)
-        missing = _missing(payload.platform)
+        missing = None if payload.execution_kind == "native" else _missing(payload.platform)
         if missing:
             outcome = {"status": "declined", "reason_code": "channel_missing", "summary": f"缺 {missing}",
                        "execution_started": "no", "failure_stage": "admission"}
@@ -1166,9 +1172,14 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
         store.update_metadata(payload.task_id, payload.attempt_id,
                               {"execution_workspace": str(work), "output_workspace": str(output), "revision": payload.revision,
                                "scratch_checkout": {"workspace_id": scratch.path.name, "phase": "execution"}})
+        if payload.execution_kind == "native":
+            from mino_scout.runtime.native_web import run
+            outcome = run(payload, root, output, store, stop, connection_interrupted)
+            return
         payload.script_path = script_repo.locate_script(root, payload.case_id, payload.script_path)
         payload.device_hint = dict(req.device_hint or {})
         entered_execution = True
+        from mino_scout.runtime import script_exec
         outcome = script_exec.run(core, payload, root, deadline=time.monotonic() + payload.execution_timeout_sec, stop=stop)
     except BaseException as exc:
         outcome = {"status": str(getattr(exc, "status", "declined" if isinstance(exc, ValueError) else "fail")),
@@ -1181,7 +1192,7 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
         if payload.platform == "ios":
             from mino_scout.platform.ios.wda_reach import stop_iproxy
             stop_iproxy()
-        if payload.platform == "web":
+        if payload.platform == "web" and payload.execution_kind != "native":
             try:
                 from mino_scout.platform.web.playwright_hub import get_hub
                 closed = get_hub().shutdown_thread()

@@ -332,7 +332,7 @@ class RecordStore:
                 "detail_availability": "available", "failure_stage": meta.get("failure_stage", ""),
                 "elapsed_ms": int(max(0, (row["finished_at"] or time.time()) - row["started_at"]) * 1000) if row["started_at"] else 0,
                 "run_purpose": meta.get("run_purpose", "unclassified"),
-                **{k: meta[k] for k in ("execution_kind", "workspace", "execution_workspace", "source_workspace", "output_workspace", "debug_state", "debug_last_command", "workspace_hash", "debug_origin", "debug_origin_matched", "first_unknown_write") if k in meta},
+                **{k: meta[k] for k in ("native_result", "execution_kind", "workspace", "execution_workspace", "source_workspace", "output_workspace", "debug_state", "debug_last_command", "workspace_hash", "debug_origin", "debug_origin_matched", "first_unknown_write") if k in meta},
                 "execution_started": meta.get("execution_started", "unknown" if meta.get("execution_kind") == "debug" else "no"),
                 **{key: meta[key] for key in ("execution_stopped", "browser_closed", "scout_process_generation", "dynamic_account_proof") if key in meta},
                 **({"record_store_id": meta["record_store_id"]} if meta.get("record_store_id") else {}),
@@ -518,14 +518,14 @@ class RecordStore:
 
     def finish(self, task_id, attempt_id, outcome):
         summary = self._finish(task_id, attempt_id, outcome)
-        if summary.get("sealed") and summary.get("execution_kind") != "debug":
+        if summary.get("sealed") and summary.get("execution_kind") not in {"debug", "native"}:
             try:
                 from mino_scout.runtime.allure_reports import AllureReports
                 AllureReports(summary["owner_user_id"]).source(self, task_id, attempt_id)
             except Exception as exc:
                 from mino_scout.runtime.postrun_errors import save
                 save(summary["owner_user_id"], task_id, attempt_id, "allure_source", type(exc).__name__)
-        if summary.get("sealed") and summary.get("execution_kind") != "debug":
+        if summary.get("sealed") and summary.get("execution_kind") not in {"debug", "native"}:
             try:
                 from mino_scout.runtime.defect_writeback import enqueue_attempt
                 enqueue_attempt(self, summary["owner_user_id"], task_id, attempt_id)
@@ -558,7 +558,10 @@ class RecordStore:
                 if proof["external_write"] != "none":
                     outcome["resource_isolated"] = True
                     metadata["execution_started"] = "unknown"
-            metadata["test_report"] = scrub(build_report(metadata, outcome, events))
+            if metadata.get("execution_kind") == "native":
+                metadata["native_result"] = scrub(outcome.get("native_result") or {})
+            else:
+                metadata["test_report"] = scrub(build_report(metadata, outcome, events))
             db.execute("UPDATE attempts SET metadata=? WHERE attempt_id=?", (_json(metadata), attempt_id))
             self._append(db, attempt_id, "run/finished", outcome)
             db.execute("UPDATE attempts SET state=?,reason_code=?,summary=?,finished_at=?,resource_isolated=? WHERE attempt_id=?",
