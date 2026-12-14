@@ -1,13 +1,3 @@
-"""最小可用的二进制 `AndroidManifest.xml` 解析。
-
-只读取安装前做校验需要的四个字段：包名、versionName、versionCode、compileSdk。
-不依赖 aapt / aapt2 / androguard —— Scout 的冻结包里没有 Android SDK，装个 APK
-不该要求宿主机先装一套构建工具。
-
-格式（AXML）：ResChunk_header(8) + 字符串池 + 资源表 + 若干 XML chunk。
-属性值里 `TYPE_STRING` 直接取字符串池，`TYPE_INT_DEC` / `TYPE_INT_HEX` 取原始
-32 位整数 —— 刚好覆盖 versionCode 与 compileSdkVersion。
-"""
 from __future__ import annotations
 
 import struct
@@ -39,7 +29,6 @@ class ManifestError(ValueError):
 
 
 def manifest_identity(raw: bytes) -> dict[str, Any]:
-    """→ {package, version_name, version_code, label, compile_sdk, min_sdk}。"""
     text = _parse(raw)
     manifest = text["manifest"]
     attrs = manifest["attrs"]
@@ -85,7 +74,7 @@ def _parse(raw: bytes) -> dict[str, Any]:
         body = raw[offset + chsize: offset + csize]
         if ctype == _RES_STRING_POOL:
             strings = _string_pool(raw, offset, chsize, csize)
-        elif ctype == 0x0180:  # RES_XML_RESOURCE_MAP
+        elif ctype == 0x0180:
             resources = list(struct.unpack_from(f"<{len(body) // 4}I", body, 0))
         elif ctype == _RES_XML_START_NAMESPACE:
             prefix, uri = _namespace(body, strings)
@@ -103,10 +92,6 @@ def _parse(raw: bytes) -> dict[str, Any]:
 
 
 def _string_pool(raw: bytes, offset: int, header_size: int, size: int) -> list[str]:
-    """字符串池：`stringCount/styleCount/flags/stringsStart` 在通用头之后，偏移从 chunk 起点算。
-
-    不能像 XML 节点那样跳过 headerSize —— 那 20 字节正是这里要读的字段。
-    """
     chunk = raw[offset: offset + size]
     if len(chunk) < 28:
         return []
@@ -133,7 +118,6 @@ def _string_pool(raw: bytes, offset: int, header_size: int, size: int) -> list[s
 
 def _read_string(body: bytes, start: int, utf8: bool) -> str:
     if utf8:
-        # 先是 UTF-16 长度（1 或 2 字节），再是 UTF-8 字节长度（同规则）
         cursor = start
         cursor = _skip_len(body, cursor)
         length, cursor = _read_len(body, cursor)
@@ -175,14 +159,7 @@ def _string(strings: list[str], index: int) -> str:
 
 
 def _start_element(body: bytes, strings: list[str], resources: list[int]) -> tuple[str, dict[str, Any]]:
-    """START_ELEMENT。`body` 已跳过 16 字节 chunk 头（8 通用 + line/comment）。
-
-    相对 body：0 ns · 4 name · 8 attributeStart(2) · 10 attributeSize(2) ·
-    12 attributeCount(2) · 14 idIndex(2) · 16 classIndex(2) · 18 styleIndex(2)，
-    即 20 字节固定头，随后是 attributeCount 个 20 字节属性：
-    0 ns · 4 name · 8 rawValue · 12 size(2) · 14 res0(1) · 15 dataType(1) · 16 data
-    """
-    del resources  # 属性名直接来自字符串池，不需要资源 id 反查
+    del resources
     if len(body) < 20:
         return "", {}
     name_idx = struct.unpack_from("<I", body, 4)[0]
@@ -216,6 +193,5 @@ def _attr_value(value_type: int, data: int, strings: list[str], raw_idx: int) ->
     if value_type == _TYPE_INT_BOOLEAN:
         return bool(data)
     if value_type == _TYPE_REFERENCE:
-        # 引用型属性（如 label 指向 @string/xxx）只在字符串池里有名字时才有意义。
         return _string(strings, raw_idx) if raw_idx != _NO_INDEX else None
     return _string(strings, raw_idx) if raw_idx != _NO_INDEX else None

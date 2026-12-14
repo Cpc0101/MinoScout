@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Bind a native staging update before dispatch; join the original MCP and live process receipts."""
 from __future__ import annotations
 
 import argparse
@@ -172,7 +171,6 @@ def finish(args):
                 and crash.get("service_owner") == old["service"] and type(crash.get("pid")) is int
                 and crash["pid"] > 1 and binding["started"] - 1.1 <= crash.get("created_at", 0) <= crash.get("observed_at", 0)
                 <= current["registered_at"], "no confirmed candidate process exit before automatic rollback")
-        # The operation-owned replaced tree is the candidate which actually failed.
         failed = list((home / "updates" / opid).glob("recovery-bin-*/app/mino_scout/BUILD.json"))
         require(len(failed) == 1, "replaced candidate tree unavailable/ambiguous")
         identity = json.loads(failed[0].read_text())

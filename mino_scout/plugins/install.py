@@ -1,4 +1,3 @@
-"""Shared component/configuration locks; no third-party CLI installer."""
 import threading
 
 _locks_guard = threading.Lock()

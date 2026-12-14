@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline native source binding, runtime and debug regression; no provider IO."""
 from copy import deepcopy
 import ast
 from pathlib import Path
@@ -33,7 +32,6 @@ def main():
         root=Path(tmp)/'repo'; prepare(root); store=RecordStore(Path(tmp)/'records')
         native=binding();script_source.validate_binding(native)
         path=root/'tests/REQ/C1.py';path.write_text(header(native)+GOOD)
-        # Static source checking does not import the script or contact providers.
         findings=validate_sources(root,{path:ast.parse(path.read_text())},require_cases=True)
         assert not [f for f in findings if f[-1]=='error'], findings
         debug=script_source.load_source(path,'offline')
@@ -73,7 +71,6 @@ def main():
         case._bind_source(path)
         assert case._source_snapshot['source']['text']==SOURCE
         assert case._source_roles=={'P1':'prep','S1':'do','E1':'check'}
-        # The captured source bytes, not later edits, determine a debug fragment.
         captured=path.read_text();path.write_text(header(binding({**SOURCE,'steps':'S1: Changed action'}))+GOOD)
         case._bind_source(path,source=captured)
         assert case._source_snapshot['source']['text']==SOURCE

@@ -1,4 +1,3 @@
-"""Private-pipe Scout report peer with real HTTP assertions and immutable legacy sources."""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -49,7 +48,6 @@ def serve(root, node, renderer):
     try: response.expect.json_field('number', 8)
     except ScriptAbort as exc: assert exc.reason_code == 'assertion_failed'
     else: raise AssertionError('real HTTP assertion mismatch did not fail')
-    # A >256KiB source forces actual transfer across multiple bounded RPC chunks.
     store.artifact(payload.task_id, payload.attempt_id, os.urandom(300000), 'application/octet-stream')
     summary = store.finish(payload.task_id, payload.attempt_id, {'status': 'fail', 'reason_code': 'assertion_failed',
         'execution_started': 'yes', 'summary': 'real HTTP field mismatch'})
@@ -72,7 +70,6 @@ def serve(root, node, renderer):
     old_manifest = {**source, 'report_id': old_id, 'sha256': _sha(old_bytes), 'size_bytes': len(old_bytes)}
     old_manifest.pop('source_contract_version', None)
     (legacy / 'manifest.json').write_bytes(_json(old_manifest))
-    # Regeneration reads the original record, never edits the legacy ZIP or guesses a unit.
     import shutil
     shutil.rmtree(reports._path(source['report_id']))
     regenerated = reports.source(store, payload.task_id, payload.attempt_id)

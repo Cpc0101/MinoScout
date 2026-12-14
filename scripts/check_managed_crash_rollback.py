@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise crash stop, retained-tree restore and restart under an isolated real service label.
-
-This supervisor gate does not substitute a successful registration or claim a real node.update.
-Run on a macOS GUI session or in a disposable Linux systemd container.
-"""
 from __future__ import annotations
 
 import json
@@ -68,7 +63,6 @@ def check(root):
                 payload = service._launch_agent_payload()
                 assert payload["AbandonProcessGroup"] is True and payload["KeepAlive"] == {"SuccessfulExit": False}
                 payload.update(Label=label, ProgramArguments=[str(root / "bin/mino-scout")])
-                # Disable output files: no managed user paths or package dirs are used.
                 for key in ("StandardOutPath", "StandardErrorPath"):
                     payload.pop(key)
                 plist.write_bytes(plistlib.dumps(payload))

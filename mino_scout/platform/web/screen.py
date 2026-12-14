@@ -1,4 +1,3 @@
-"""Web 截图。"""
 from __future__ import annotations
 
 import base64

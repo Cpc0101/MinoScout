@@ -1,19 +1,3 @@
-"""Pre-dispatch reuse plan for one requirement directory and one environment.
-
-The same requirement scripts run in every environment; only config.yaml changes.
-This command answers, before a node is leased or a device action happens:
-
-* whether the requirement source is locked to the authoritative
-  ``case_source_read`` receipt (hash + full expected unit list);
-* which CASE_SOURCE identity/hash every script in the requirement declares;
-* whether every fixture the scripts need resolves for the target env, including
-  fixture names that come through repo helper functions;
-* whether scripts fork the requirement into another directory or branch on env;
-* whether every expected source unit has exactly one case implementation.
-
-It reads configuration, a receipt file and ASTs only. It never reads Feishu,
-never touches a device, and never claims a case passed.
-"""
 from __future__ import annotations
 
 import ast
@@ -56,7 +40,6 @@ def _scripts(root: Path, requirement: str | None) -> dict[str, list[Path]]:
 
 
 def _resolve_env(apps: dict[str, Any], app_key: str, env: str) -> tuple[dict | None, dict]:
-    """应用级配置为默认值，envs.<env> 只覆盖差异；缺 env 块直接继承。"""
     row = apps.get(app_key)
     if not isinstance(row, dict):
         return None, {}
@@ -73,19 +56,6 @@ def _range_rows(cell_range: str) -> int | None:
 
 
 def normalize_receipt(value: Any) -> dict[str, Any]:
-    """Normalize a ``case_source_read`` receipt or workflow source snapshot.
-
-    Accepted shapes:
-    * the receipt itself: ``{"read_id", "content_hash", "units", ...}``
-    * a tool envelope: ``{"data": {...}}``
-    * ``agent_workflow_get`` source state: ``{"read_id", "content_hash", "units"}``
-      or ``{"source": {"content_hash": ...}}``.
-
-    The hash is the authoritative identity Nexus compares against
-    ``workflow_reuse_plan.source.content_sha256``. It is a different domain from
-    ``CASE_SOURCE.content_sha256`` (that one hashes the raw Feishu table), so
-    this plan never substitutes one for the other.
-    """
     if not isinstance(value, dict):
         raise ValueError("source_receipt must be a JSON object")
     data = value
@@ -208,16 +178,10 @@ def build_plan(root: Path, env: str, *, requirement: str | None = None, scope: s
                 declared.setdefault(attr, set()).add(str(binding.get(attr) or ""))
 
     if scope in {"environment", "batch"}:
-        # Source metadata remains a full-requirement identity; only executable
-        # roots are filtered. Referenced helpers are still traced recursively.
         cases = {cid: path for cid, path in cases.items() if cid in selected_units}
         selected_paths = {root / path for path in cases.values()}
         requirement_trees = {path: tree for path, tree in requirement_trees.items() if path in selected_paths}
 
-    # Helper functions resolve fixtures through config.fixture(name); trace the
-    # whole repo so a script that names only "product_fdm" as an argument is
-    # still checked against the target environment. ``trace.users`` keeps the
-    # exact scripts per fixture so a blocker points at real call sites.
     trace = trace_repository(root, requirement_trees)
     referenced_apps |= trace.apps
     for (app_key, name), paths in trace.users.items():

@@ -1,4 +1,3 @@
-"""Export bundled, immutable test-build SDK sources for agent integration into app code."""
 from __future__ import annotations
 import hashlib
 import os
@@ -27,7 +26,6 @@ def export(platform: str, destination: str) -> dict:
             try:
                 with os.fdopen(fd, 'wb') as stream:
                     stream.write(raw); stream.flush(); os.fsync(stream.fileno())
-                # Link does not overwrite a concurrent edit; temp and destination share a filesystem.
                 try:
                     os.link(temporary, target)
                 except FileExistsError:

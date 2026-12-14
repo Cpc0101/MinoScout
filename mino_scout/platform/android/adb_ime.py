@@ -1,8 +1,3 @@
-"""Android 默认输入法：ADB Keyboard（com.android.adbkeyboard）。
-
-Scout 重启时自检；未安装时可从网络下载 APK 并 adb install（缓存到本机）。
-Nexus 经 EXECUTE capability `set_input_method` 触发切换。
-"""
 from __future__ import annotations
 
 import os
@@ -170,7 +165,6 @@ def restore_system_input_method(
     *,
     shell: ShellRunner | None = None,
 ) -> dict[str, Any]:
-    """关闭 ADB Keyboard：切到其它已启用 IME，并 disable ADB Keyboard。"""
     sid = str(serial or "").strip()
     if not sid:
         return {"ok": False, "error": "缺少 adb serial", "serial": sid}
@@ -226,7 +220,6 @@ def ensure_adb_keyboard(
     shell: ShellRunner | None = None,
     auto_install: bool | None = None,
 ) -> dict[str, Any]:
-    """启用并设为默认输入法。已是目标则跳过 set。"""
     sid = str(serial or "").strip()
     if not sid:
         return {"ok": False, "error": "缺少 adb serial", "serial": sid}

@@ -1,8 +1,3 @@
-"""Fixed release updates with durable receipts and a separate stable helper.
-
-Never execute downloaded installer scripts. Keep the full old bin tree and
-configuration; only validated release payloads enter the staged installation.
-"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -135,8 +130,6 @@ def status(opid, running=None):
     data = read(opid)
     if not data:
         return {"operation_id": opid, "state": "not_found"}
-    # Only the helper's actual child can certify its loaded build. CLI reads
-    # remain read-only; the helper also observes the registered process sidecar.
     if running:
         with lock():
             data = read(opid)
@@ -150,17 +143,11 @@ def status(opid, running=None):
 
 def matches_submit(old, params):
     if old.get("phase") == "unstarted_fenced" and "params" not in old:
-        # Legacy tombstones recorded only the build. They are permanent vetoes.
         return old.get("build_id") == params.get("build_id")
     return old.get("params") == params
 
 
 def fence_unstarted(opid, build_id, *, running=None, original_params=None):
-    """Write a terminal tombstone when proving an operation never started on this node.
-
-    Must execute under install.lock. If the operation directory already exists,
-    never overwrite it — return the real persisted receipt instead.
-    """
     if not BUILD.fullmatch(build_id) or build_id.lower() == "latest":
         raise ValueError("必须指定有效的固定 build_id")
     if original_params is not None and (not isinstance(original_params, dict)
@@ -189,8 +176,6 @@ def fence_unstarted(opid, build_id, *, running=None, original_params=None):
             if any(installed_build.get(key) != current_build.get(key) for key in ("build_id", "source_commit", "dirty")):
                 raise RuntimeError("磁盘安装与当前进程身份不一致，拒绝签发未开始围栏")
         directory = op_path(opid)
-        # A path without an operation receipt is ambiguous, not proof that
-        # no helper was ever staged. Do not adopt or overwrite it.
         directory.mkdir(mode=0o700)
         _sync_dir(directory.parent)
         now = time.time()
@@ -224,8 +209,6 @@ def _confirm_build(data, running):
             or (commit and running.get("source_commit") != commit)):
         return False
     if data.get("phase") == "awaiting_control_plane":
-        # Restore the actual swap/rollback phase for release verification; do
-        # not invent historical rollback evidence for an older receipt.
         before_wait = data.pop("before_control_plane_wait", {})
         data.pop("phase", None)
         data.pop("reason", None)
@@ -239,7 +222,6 @@ def _confirm_build(data, running):
 
 
 def registration_matches(side, *, pid, created, now):
-    """A receipt must describe this process and a fresh registered connection."""
     if not isinstance(side, dict) or side.get("pid") != pid:
         return False
     connection = side.get("connection") or {}
@@ -255,8 +237,6 @@ def registration_matches(side, *, pid, created, now):
 
 
 def _candidate_locally_healthy(data, pid, created, *, rollback: bool) -> bool:
-    """True when the candidate process is alive with the exact target build and
-    actively retrying connection (not registration_rejected) while Nexus is down."""
     from mino_scout.tools.keep_alive.runtime_sidecar import read_runtime_sidecar
     try:
         proc = psutil.Process(pid)
@@ -303,7 +283,6 @@ def _confirm_registered_process(opid, pid, created):
 
 
 def _confirm_registered_child(opid, child):
-    """Confirm only the helper's live child, never a disk build or old receipt."""
     if child.poll() is not None:
         return False
     try:
@@ -313,12 +292,6 @@ def _confirm_registered_child(opid, child):
 
 
 def _resume_live_verification(data):
-    """Observe a surviving child before trying to acquire its run lock.
-
-    None means no matching live child remains. A live but unverified child
-    keeps the original verification state; explicit recovery may query again.
-    Never replace bin, launch a duplicate child or terminate an unknown process.
-    """
     if data.get("state") not in {"verifying", "rollback_verifying"}:
         return None
     pid, created = data.get("child_pid"), data.get("child_created")
@@ -408,8 +381,6 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
             data["service_owner"] = service.kind
         write(data)
         try:
-            # The helper runtime/app must outlive replacement of bin. Browser payload
-            # is unnecessary for the helper; configuration is never copied.
             helper = directory / "helper-bin"
             shutil.copytree(current, helper, symlinks=True, ignore=shutil.ignore_patterns("ms-playwright"))
             args = [str(helper / exe.name), "update-helper", opid]
@@ -426,8 +397,6 @@ def submit(opid, build_id, *, release_tag, action="update", rollback_of="", pare
                 kwargs["start_new_session"] = True
                 subprocess.Popen(args, **kwargs)
         except Exception as exc:
-            # Even a helper accepted before a systemd-run timeout must re-read
-            # this terminal fence under our install.lock before touching the node.
             write(data, state="failed", phase="helper_launch_fenced", execution_started="no",
                   reason="独立助手启动失败：" + type(exc).__name__,
                   retention={"owner": "mino-scout.fixed-update.v1", "closed": True, "ended_at": time.time()})
@@ -522,7 +491,6 @@ def prepare(data):
             if not expected or incoming.get(name) != expected or not (payload / name).is_dir():
                 raise ValueError("包内层指纹与固定 manifest 不匹配")
             if name == "runtime":
-                # Remove only candidate runtime entries, preserve app/browser.
                 for child in list(candidate.iterdir()):
                     if child.name not in {"app", "ms-playwright", "layers.txt"}:
                         remove_staged(child)
@@ -546,7 +514,6 @@ def prepare(data):
 
 
 def remove_staged(path):
-    # Only our new candidate/payload trees call this helper, never user configuration.
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.is_dir():
@@ -573,7 +540,6 @@ def _wait_parent(data):
 
 
 def _checked_install(directory, expected, commit=None):
-    # Validate before moving any existing installation, including recovery.
     if directory.is_symlink() or not directory.is_dir():
         raise RuntimeError("安装目录缺失或为符号链接")
     build = json.loads((directory / "app/mino_scout/BUILD.json").read_text())
@@ -588,7 +554,6 @@ def _checked_install(directory, expected, commit=None):
 
 
 def _restore_previous(data):
-    """Caller owns run/install locks; retain replaced files for diagnosis."""
     current = config_dir() / "bin"
     previous = op_path(data["operation_id"]) / "previous-bin"
     source = previous if previous.exists() or previous.is_symlink() else current
@@ -607,8 +572,6 @@ def _startup_failure(opid, reason, rollback):
 
 
 def _verification_timeout(opid, *, rollback, healthy, candidate_exit=None):
-    # status() confirms the candidate under this same lock. Claim the stop
-    # decision before issuing it so a late status cannot certify a dying child.
     verifying = "rollback_verifying" if rollback else "verifying"
     terminal = "rolled_back" if rollback else "succeeded"
     with lock(wait_sec=5):
@@ -648,7 +611,6 @@ def _start_and_verify(data, rollback=False):
     try:
         child = subprocess.Popen([str(exe), "run"], **kwargs)
     except OSError as exc:
-        # No process exists, so the caller can safely restore the retained bin.
         _startup_failure(data["operation_id"], "启动失败：" + type(exc).__name__ + ": " + str(exc), rollback)
         return False
     try:
@@ -680,7 +642,7 @@ def _start_and_verify(data, rollback=False):
             request_local_stop(child.pid)
         except psutil.NoSuchProcess:
             pass
-        child.wait(timeout=30)  # no force kill; failure retains maintenance state
+        child.wait(timeout=30)
     _startup_failure(data["operation_id"], "未完成运行版本核验；子进程退出码：" + str(child.returncode), rollback)
     return False
 
@@ -692,8 +654,6 @@ def _start_managed_and_verify(data, service, *, rollback):
     opid = data["operation_id"]
     if stop_requested_for(data["parent_pid"], data["parent_created"]):
         raise RuntimeError("Scout 已收到本机停止请求，未自动重启服务")
-    # A rapid crash loop can exhaust systemd's StartLimitBurst. The same
-    # service must be rearmed before starting the verified previous binary.
     if rollback and service.systemd:
         subprocess.run(service.command("reset-failed"), check=False, capture_output=True, timeout=15)
     start_error = None
@@ -720,9 +680,6 @@ def _start_managed_and_verify(data, service, *, rollback):
                     process = psutil.Process(pid)
                     created = process.create_time()
                     old = (pid, created) == (data["parent_pid"], data["parent_created"])
-                    # Linux /proc/stat btime (psutil.create_time's origin) is
-                    # integer seconds. Ownership and original parent identity
-                    # are checked separately from this rounded start bound.
                     slack = 1.05 if service.systemd else .05
                     if not old and created >= requested_at - slack and service.owns(pid):
                         candidate = (process, created)
@@ -752,7 +709,6 @@ def _start_managed_and_verify(data, service, *, rollback):
     outcome = _verification_timeout(opid, rollback=rollback, healthy=healthy, candidate_exit=exited)
     if outcome:
         return outcome
-    # Disable KeepAlive / Restart=on-failure before touching the installed bin.
     stopped_res = subprocess.run(service.command("stop"), check=False, capture_output=True, timeout=30)
     if stopped_res.returncode != 0 and (service.systemd or not service.unloaded()):
         if start_error is None:
@@ -782,7 +738,7 @@ def _helper(opid, *, recover=False):
     if data["state"] in FINAL:
         return 0
     if data.get("helper_started") and not recover:
-        return 1  # explicit recovery only; never replay a partially installed op
+        return 1
     with lock(wait_sec=15):
         data = read(opid)
         if data["state"] in FINAL:
@@ -809,8 +765,6 @@ def _helper(opid, *, recover=False):
                 try:
                     candidate = prepare(data)
                 except Exception as exc:
-                    # prepare only writes operation-owned staging, never bin.
-                    # Re-open the existing installation after releasing run_lock.
                     with lock():
                         write(data, phase="prepare_failed", preparation_error=type(exc).__name__ + ": " + str(exc)[:500],
                               reason=type(exc).__name__ + ": " + str(exc)[:500])
@@ -855,8 +809,6 @@ def _helper(opid, *, recover=False):
         raise RuntimeError("兼容旧版未能重新连接")
     except Exception as exc:
         with lock():
-            # A child/verification attempt may have added diagnostics since our
-            # original snapshot; never overwrite them with stale helper data.
             data = read(opid)
             if data["state"] in FINAL:
                 return 0 if data["state"] in {"succeeded", "rolled_back"} else 1

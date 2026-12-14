@@ -1,4 +1,3 @@
-"""Explicit auxiliary code is executable in debug, never a formal case verdict."""
 import ast
 
 

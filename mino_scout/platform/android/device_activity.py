@@ -1,4 +1,3 @@
-"""Parent-owned per-device exclusion; diagnostics never turn an unknown write into success."""
 from __future__ import annotations
 
 from threading import Lock
@@ -22,7 +21,6 @@ class DeviceActivity:
                 previous.observing = True
                 claim = DeviceClaim(self, serial)
                 claim.previous = previous
-                # Proof must precede the observation, not merely its completion.
                 claim.can_recover = previous.stopped and previous.done and not previous.backend_state()[0]
                 return claim
             if not serial or len(self._claims) >= self._capacity or (self._ime and not ime_activity.begin_use(serial)):

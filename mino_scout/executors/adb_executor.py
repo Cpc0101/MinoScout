@@ -1,13 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""ADB 执行通道：通过 subprocess 调 adb 直接操作真机。
-
-支持的 capability：
-  - launch_app / close_app / press_key / uninstall_app
-  - swipe_direction / install_apk / read_device_data / set_clipboard
-  - get_app_version / get_foreground_app
-  - tap_element / input_text（定位参数由 Nexus 或脚本 pages 给出，本通道不猜元素）
-"""
 from __future__ import annotations
 
 import re
@@ -50,7 +41,6 @@ def _probe_adb_version() -> tuple[bool, str]:
 
 
 _INSTALL_FLAG_WORDS = {"1", "true", "yes", "on"}
-# `adb install` 明确按第一段输出判定成败；`Success` / `Performing Streamed Install` 混合出现。
 _ADB_INSTALL_FAIL_WORDS = ("Failure", "failed", "Exception", "INSTALL_FAILED", "Error")
 
 
@@ -63,7 +53,6 @@ def _install_timeout(params: dict) -> float:
 
 
 def _install_flags(params: dict) -> list[str]:
-    """`-r` 重装、`-t` 允许测试包；`-d` 允许降级、`-g` 授予全部运行时权限按需追加。"""
     flags = ["-r", "-t"]
     if str(params.get("allow_downgrade") or "").strip().lower() in _INSTALL_FLAG_WORDS:
         flags.append("-d")
@@ -73,9 +62,6 @@ def _install_flags(params: dict) -> list[str]:
 
 
 def _adb_install_ok(rc: int, out: str, err: str = "") -> bool:
-    """成败只看 stdout 的 `Success`，但同时扫 stderr 的失败词：
-    `adb` 会把 `Failure [INSTALL_FAILED_…]` 写 stderr、把 `Performing Streamed Install`
-    写 stdout，只看一边会判错。"""
     if rc != 0:
         return False
     text = f"{out or ''}\n{err or ''}"
@@ -86,11 +72,6 @@ def _adb_install_ok(rc: int, out: str, err: str = "") -> bool:
 
 
 def _adb_install_error(rc: int, out: str, err: str) -> str:
-    """把 adb 的原文压缩成一句能看懂的失败原因。
-
-    `adb install` 把 `Performing Streamed Install` 写 stdout、把真正的
-    `Failure [...]` 写 stderr；只读 stdout 会得到一句「安装失败」的空话。
-    """
     stdout = str(out or "").strip()
     stderr = str(err or "").strip()
     detail = "\n".join(part for part in (stdout, stderr) if part)
@@ -107,13 +88,6 @@ def _adb_install_error(rc: int, out: str, err: str) -> str:
 
 
 def _split_apks(source, params: dict):
-    """装 split APK。
-
-    显式给了 `splits` / `split_files` 时，**基包 `path` 一起装**；
-    `.apks` / `.xapk` / `.apkm` 是压缩的拆分包，解开后整体安装。
-
-    → (要装的文件列表, 需要清理的解包目录)。普通 `.apk` 返回 `([], None)`。
-    """
     from pathlib import Path
 
     path = Path(source)
@@ -144,7 +118,6 @@ _WM_TTL_SEC = 30.0
 
 
 def parse_wm_size(out: str) -> tuple[int, int]:
-    """input 坐标空间：有 Override size 时优先用它，否则 Physical size。"""
     override: Optional[tuple[int, int]] = None
     physical: Optional[tuple[int, int]] = None
     leftover: Optional[tuple[int, int]] = None
@@ -166,7 +139,6 @@ def parse_wm_size(out: str) -> tuple[int, int]:
 def scale_to_display(
     x: int, y: int, *, shot: tuple[int, int], display: tuple[int, int]
 ) -> tuple[int, int]:
-    """截图像素 → wm 坐标。尺寸一致则原样返回。"""
     sw, sh = shot
     dw, dh = display
     if sw > 0 and sh > 0 and dw > 0 and dh > 0 and (sw, sh) != (dw, dh):
@@ -193,7 +165,6 @@ def milli_to_shot_pixels(
     shot: tuple[int, int],
     display: tuple[int, int] = (0, 0),
 ) -> tuple[int, int]:
-    """EXECUTE 协议 0–1000 千分比 → 截图像素（对齐 PlaywrightExecutor._xy）。"""
     if not _looks_like_milli(x, y):
         return x, y
     sw, sh = shot
@@ -207,11 +178,9 @@ def milli_to_shot_pixels(
 def map_protocol_xy_to_display(
     x: int, y: int, *, shot: tuple[int, int], display: tuple[int, int]
 ) -> tuple[int, int]:
-    """千分比或截图像素 → wm/input 坐标。"""
     px, py = milli_to_shot_pixels(x, y, shot=shot, display=display)
     return scale_to_display(px, py, shot=shot, display=display)
 
-# capability_id → 内部处理方法（有专属 Python 实现的）
 _SUPPORTED_CAPS: set[str] = {
     "launch_app",
     "close_app",
@@ -235,18 +204,6 @@ _SUPPORTED_CAPS: set[str] = {
 
 
 def _runnable_low_level(low_level: Optional[dict[str, Any]]) -> bool:
-    """Nexus 是否给了一段可执行的 low_level 声明。
-
-    port(scout) 语义改动：上游同名逻辑叫 `_declares_adb_low_level(capability_id)`，
-    它通过 `plugin_registry.get_capability()` **回查能力目录**，判断"这条 cap 虽然
-    没有 Python 分支，但它的 adb 实现声明了 low_level，所以我支持"。
-
-    Scout 不读能力目录（CLAUDE.md §1 约束 3），所以改成由 Nexus 把 low_level 段
-    直接塞进 EXECUTE 载荷、经 `supports(cap, low_level)` 传进来。
-
-    保留这条通路是必须的 —— 它是「加 YAML 就多一个能力」的支撑
-    （见 docs/EXECUTORS.md §3）。丢了它就退化成"每个能力都要改 Python"。
-    """
     low = low_level if isinstance(low_level, dict) else {}
     kind = str(low.get("kind") or ("shell" if low.get("shell") else "")).strip().lower()
     if kind == "shell":
@@ -263,17 +220,10 @@ def _runnable_low_level(low_level: Optional[dict[str, Any]]) -> bool:
 
 
 def _same_input_field(node, recorded) -> bool:
-    """点击时记录的输入框与此刻的是否同一个。
-
-    右/下边界允许漂移：验证码框右侧的倒计时（60s→59s…）会让输入框宽度变化
-    （cr-a278a45ce22c、cr-58678f28acd7），要求 bounds 全等会误判失效。
-    身份用 package + resource_id + 左上角（±8px）。
-    """
     pkg, rid, bounds = recorded
     if node.package != pkg or node.resource_id != rid:
         return False
     return abs(node.bounds[0] - bounds[0]) <= 8 and abs(node.bounds[1] - bounds[1]) <= 8
-
 
 
 def _write_is_live(ctx):
@@ -284,7 +234,6 @@ def _write_is_live(ctx):
 
 
 def _select_focused_input(nodes, *, point=None, expect=None):
-    """只接受一个符合点击记录的可写焦点；候选冲突时不猜测。"""
     matches = []
     for node in nodes:
         if not node.focused or not node.enabled or "EditText" not in node.cls:
@@ -313,8 +262,6 @@ class AdbExecutor:
         serial: str, *, point: tuple[int, int] | None = None,
         expect: tuple[str, str, tuple[int, int, int, int]] | None = None,
     ):
-        """expect=(package, resource_id, bounds)：多个 EditText 同时报 focused 时（旧框焦点残留），
-        优先取与点击时记录一致的那个，而不是树里的第一个。"""
         from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
         dump = dump_ui_nodes(serial, force_fresh=True, for_write=True)
@@ -324,7 +271,6 @@ class AdbExecutor:
 
     @staticmethod
     def _input_target_before_tap(serial: str, point: tuple[int, int]):
-        """点击前按设备坐标绑定唯一可写框，不能用键盘出现后的 bounds 反查旧点击。"""
         from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
         try:
@@ -349,7 +295,6 @@ class AdbExecutor:
             raise UiAutomationFault("android_uiautomation_invalid_dump") from exc
 
     def _record_focus_after_tap(self, event, ctx, serial: str, target) -> None:
-        """只记录点击前已绑定且点击后确有焦点的同一输入框；标识冲突仍不发引用。"""
         from mino_scout.platform.android.hierarchy import dump_ui_nodes
 
         if not ctx.run_id or target is None:
@@ -372,7 +317,6 @@ class AdbExecutor:
             node = candidates[0]
             key = (str(ctx.device.sn or ""), str(ctx.run_id))
             with self._focus_lock:
-                # Failing closed on a forgotten focus ref requires a new observation/tap.
                 self._focus_actions.pop(key, None)
                 while len(self._focus_actions) >= 256:
                     self._focus_actions.pop(next(iter(self._focus_actions)))
@@ -380,18 +324,12 @@ class AdbExecutor:
         except Exception as exc:  # noqa: BLE001 — 不重放已执行点击，缺引用交给原有恢复。
             SLog.w(TAG, f"input focus capture failed: {type(exc).__name__}")
 
-    # 上报给 Nexus 的执行能力：与 Nexus 能力目录同词表（同一批具体事件 id）。
-    # 每个渠道（adb / playwright / 原生 mac·win）用同一套字段，只声明"我能执行哪些事件"，
-    # 这样跨渠道配置可以直接逐字段对比，排查时不必在两套词汇之间翻译。
-    # 观察类事件（screenshot / hierarchy / probe_device_state）也由 adb 提供。
     provides = tuple(sorted(_SUPPORTED_CAPS | {'mobile_network_read', 'mobile_network_control'} | {
         "clear_app_cache", "screenshot", "hierarchy", "probe_device_state",
-        # 系统级恢复能力：走 low_level 兜底执行（wake 用 keyevent，解锁用 swipe/keyevent）。
         "wake_screen", "dismiss_keyguard",
     }))
 
     def probe(self) -> tuple[bool, str]:
-        """adb 二进制在不在。具体设备的连通性在 devices[].channels 里报。"""
         global _VERSION_PROBE_CACHE
         with _VERSION_PROBE_LOCK:
             if _VERSION_PROBE_CACHE is not None and time.monotonic() < _VERSION_PROBE_CACHE[0]:
@@ -418,16 +356,12 @@ class AdbExecutor:
         if cap == "install_apk":
             cap = "install"
         focus_key = (str(ctx.device.sn or ""), str(ctx.run_id or ""))
-        # 只读取证不改变焦点，不能清掉点击留下的焦点引用：
-        # Nexus 在 tap 与 input_text 之间会按 run_id 多次下发 probe_device_state（recovery_evidence）。
         if cap not in (
             "tap_element", "input_text", "get_foreground_app",
             "probe_device_state", "read_device_data", "get_app_version",
         ):
             with self._focus_lock:
                 self._focus_actions.pop(focus_key, None)
-        # 上游是 ctx.run_context.adb["serial"]（RunContext 查库 + 跑 connectivity_probe
-        # 得来）。Scout 不查库，serial 由 Nexus 在 EXECUTE.device_hint 里注入。
         from mino_scout.runtime.slot import resolve_adb_serial
         serial = resolve_adb_serial(str(ctx.device.adb_serial or "").strip())
         try:
@@ -494,7 +428,6 @@ class AdbExecutor:
                             or node is None or not _same_input_field(node, focus[1:])):
                         with self._focus_lock:
                             self._focus_actions.pop(focus_key, None)
-                        # summary/error 必须保持原句（Nexus 按整句识别）；诊断只放 raw_response。
                         return make_event_result(
                             event, status=EventStatus.FAIL, executor_used=self.id, started_at=started_at,
                             elapsed_ms=int((time.time() - t0) * 1000),
@@ -513,8 +446,6 @@ class AdbExecutor:
                 return self._exec_script(event, ctx, serial, started_at, t0)
             if cap == "set_input_method":
                 return self._set_input_method(event, ctx, serial, started_at, t0)
-            # 兜底：capability 未写 Python 分支时，按 yaml 里的 low_level 声明执行。
-            # 这条分支让"只加 yaml 就多一个能力"成真（见 docs/plan-skill-packs-and-console.md §3.1）。
             return self._run_declared_low_level(event, ctx, serial, started_at, t0)
         except UiAutomationFault as exc:
             with self._focus_lock:
@@ -532,7 +463,6 @@ class AdbExecutor:
             SLog.e(TAG, f"execute exception cap={cap} sn={ctx.device.sn}: {e}")
             return self._fail(event, started_at, t0, f"exception: {e}")
 
-    # ---------- 通用 shell helper ----------
 
     def _adb_shell(self, serial: str, *args: str, timeout_sec: float = 30.0) -> tuple[int, str, str]:
         try:
@@ -547,17 +477,6 @@ class AdbExecutor:
             return -2, "", "adb not in PATH"
 
     def _adb_sh_script(self, serial: str, script: str, *, timeout_sec: float = 30.0):
-        """在设备上跑一段**复合 shell 脚本**（含管道 / 分号 / 括号）。
-
-        为什么不能直接 `_adb_shell(serial, "sh", "-c", script)`：
-        `adb shell` 会把 argv 拼成一行发到设备，**设备侧的 shell 再解析一次词**，
-        于是 `sh -c` 只拿到脚本的第一个词（如 `(`），报
-        `/system/bin/sh: syntax error: unexpected '('`。
-
-        必须再引一层。这是上游 MiniOrangeServer 的一个真 bug ——
-        `get_foreground_app` / 任何带管道的 dumpsys 在真机上一直是坏的
-        （已在 vivo V2528A 上复现并验证修复）。
-        """
         return self._adb_shell(serial, "sh", "-c", shlex.quote(script), timeout_sec=timeout_sec)
 
     def _adb(self, serial: str, *args: str, timeout_sec: float = 60.0) -> tuple[int, str, str]:
@@ -572,7 +491,6 @@ class AdbExecutor:
         except FileNotFoundError:
             return -2, "", "adb not in PATH"
 
-    # ---------- handlers ----------
 
     def _launch_app(self, event, ctx, serial, started_at, t0):
         pkg = (event.params or {}).get("package") or ""
@@ -712,7 +630,6 @@ class AdbExecutor:
         )
 
     def _swipe_element_to_element(self, event, ctx, serial, started_at, t0):
-        # 需要 vlm 子流程：from/to 两次 locate；这里假设上层已塞 coords
         params = event.params or {}
         x1 = params.get("from_x"); y1 = params.get("from_y")
         x2 = params.get("to_x"); y2 = params.get("to_y")
@@ -737,7 +654,6 @@ class AdbExecutor:
         )
 
     def _install_apk(self, event, ctx, serial, started_at, t0):
-        """装 APK/APKS/XAPK。找不到包时**在启动 adb 之前**就返回，不让空路径落到 adb 参数位。"""
         from mino_scout.tools import app_package
 
         params = event.params or {}
@@ -802,7 +718,6 @@ class AdbExecutor:
                          timeout_sec=timeout)
 
     def _verify_android_installed(self, serial: str, package: dict, params: dict) -> dict:
-        """装完回读 `dumpsys package`：确认包在设备上，并比对 versionName。"""
         from mino_scout.platform.android.app_query import parse_package_version, version_dump_shell
 
         target = str(params.get("package") or package.get("bundle_id") or "").strip()
@@ -821,7 +736,6 @@ class AdbExecutor:
                 "version_matches": (found == expected) if expected and found else None}
 
     def _exec_script(self, event, ctx, serial, started_at, t0):
-        """adb 版 EXEC_SCRIPT：委托 adb_script（dsl/shell；js→not_supported）。"""
         from mino_scout.platform.android.adb_script import run_adb_script
 
         res = run_adb_script(serial, event.params or {})
@@ -986,8 +900,6 @@ class AdbExecutor:
         parsed = parse_package_version(out)
         name = str(parsed.get("version_name") or "").strip()
         if rc == 0 and name:
-            # 上游这里调 stamp_app_version(ctx, name) 把版本写回 RunContext。
-            # RunContext 归 Nexus，Scout 只把版本放进 raw_response，由 Nexus 落账。
             code = parsed.get("version_code")
             extra = f" ({code})" if code is not None else ""
             return make_event_result(
@@ -1030,11 +942,9 @@ class AdbExecutor:
         text = (event.params or {}).get("text") or ""
         if not text:
             return self._fail(event, started_at, t0, "set_clipboard 缺 params.text")
-        # Android 没有原生 adb shell 写剪贴板的口子，用 broadcast 或 input text 兜底
         rc, out, err = self._adb_shell(serial, "service", "call", "clipboard", "1")
         elapsed = int((time.time() - t0) * 1000)
         if rc != 0:
-            # 退而求其次：写到剪贴板 helper app 是另一回事；这里 stub
             return make_event_result(
                 event, status=EventStatus.SKIPPED, executor_used=self.id, started_at=started_at,
                 elapsed_ms=elapsed, summary="set_clipboard adb 通路无原生支持，建议改 remote",
@@ -1060,7 +970,6 @@ class AdbExecutor:
         )
 
     def _tap_element(self, event, ctx, serial, started_at, t0):
-        # 节点策略只接受本次层级解析；坐标策略使用显式坐标。
         x, y, audit, how = self._point_for(event, serial)
         if x is None or y is None:
             policy = str((event.params or {}).get("point_policy") or "")
@@ -1090,7 +999,6 @@ class AdbExecutor:
         )
 
     def _point_label(self, how: str, audit: dict, x: int, y: int) -> str:
-        """人可读的落点说明：锚点命中时说清点的是哪个元素。"""
         if how == "anchor":
             a = audit.get("anchor") or {}
             name = a.get("text") or a.get("content_desc") or a.get("resource_id") or "?"
@@ -1104,7 +1012,6 @@ class AdbExecutor:
         return f"({x},{y})"
 
     def _invalidate_hierarchy(self, serial: str) -> None:
-        """动作后屏幕会变，主动失效层级缓存，避免下一步拿到旧快照。"""
         try:
             from mino_scout.platform.android import hierarchy as H
 
@@ -1121,7 +1028,6 @@ class AdbExecutor:
         duration = int(params.get("duration_ms") or 1000)
         if how in ("xy", "fallback_xy"):
             x, y = self._map_to_display(serial, x, y)
-        # 长按 = swipe 自己到自己
         rc, out, err = self._adb_shell(serial, "input", "swipe", str(x), str(y), str(x), str(y), str(duration))
         elapsed = int((time.time() - t0) * 1000)
         label = self._point_label(how, audit, x, y)
@@ -1208,7 +1114,6 @@ class AdbExecutor:
                          observation=audit.pop("_u2_observation", ""))
         if not _write_is_live(ctx):
             raise UiAutomationFault("android_uiautomation_input_interrupted", "unknown")
-        # adb input text 不支持中文 / 空格；空格转 %s
         safe_text = str(text).replace(" ", "%s")
         rc, out, err = self._adb_shell(serial, "input", "text", safe_text)
         elapsed = int((time.time() - t0) * 1000)
@@ -1224,16 +1129,8 @@ class AdbExecutor:
             error=err or out, raw_response=audit,
         )
 
-    # ---------- 内部 ----------
-
-    # ---------- 语义锚点解析（S0b） ----------
 
     def _resolve_anchor_xy(self, event, serial: str) -> tuple[Optional[int], Optional[int], dict]:
-        """params.target 有语义锚点时，用 UI 层级解析成精确坐标。
-
-        返回 (x, y, audit)。未命中时 x/y 为 None，不使用旧坐标。
-        audit 会进 raw_response，便于回放时看清"这一下点的到底是哪个元素"。
-        """
         from mino_scout.platform.android import hierarchy as H
 
         params = H.lift_text_anchor(event.params or {})
@@ -1276,7 +1173,6 @@ class AdbExecutor:
         return x, y, {**audit, "_u2_observation": dump.observation}
 
     def _point_for(self, event, serial: str) -> tuple[Optional[int], Optional[int], dict, str]:
-        """点只有两种。node 只用锚点。其余只用 x,y，不按文案改点，也不吸附。"""
         raw = event.params or {}
         policy = str(raw.get("point_policy") or "").strip().lower()
         if policy == "node":
@@ -1328,7 +1224,6 @@ class AdbExecutor:
 
     def _inject_tap(self, serial: str, x: int, y: int, *, ctx: ExecutorContext, scale: bool,
                     observation: str = "") -> dict[str, Any]:
-        """Dispatch exactly one tap. An inconclusive acknowledgement is not a retry."""
         from mino_scout.platform.android import hierarchy as H
 
         if scale:
@@ -1340,14 +1235,10 @@ class AdbExecutor:
         time.sleep(_TAP_SETTLE_SEC)
         return extra
 
-    # ---------- 通用 low_level 兜底 ----------
 
     def _run_declared_low_level(self, event, ctx, serial, started_at, t0):
-        """按 capability yaml 的 low_level 声明执行（无 Python 分支时的通路）。"""
         from mino_scout.platform.android.low_level import run_low_level
 
-        # 上游只从 ctx.selected_impl 取（router 从能力目录塞进去的）。
-        # 拆分后 Nexus 把 low_level 直接放在 EXECUTE 载荷里，优先用它。
         low = dict(event.low_level or {})
         if not low:
             low = dict((ctx.selected_impl or {}).get("low_level") or {})
@@ -1359,7 +1250,6 @@ class AdbExecutor:
             )
 
         def _shell(cmd: str) -> tuple[int, str, str]:
-            # 整串交给 adb shell（命令已过白名单，不含重定向/管道到 sh）
             return self._adb_shell(serial, cmd)
 
         from mino_scout.runtime.execution_boundary import READS
@@ -1380,7 +1270,6 @@ class AdbExecutor:
         )
 
     def _focus_mismatch_diag(self, serial: str, event, focus) -> dict[str, Any]:
-        """焦点引用失配时留证：记录的目标 vs 此刻所有 focused/全部 EditText，一次定位原因。"""
         diag: dict[str, Any] = {
             "focus_diag": True,
             "ref_sent": str((event.params or {}).get("focus_ref") or ""),

@@ -1,4 +1,3 @@
-"""Versioned authoring milestones backed by the existing Scout evidence ledger."""
 from __future__ import annotations
 
 import ast
@@ -30,7 +29,6 @@ def save(store, task, attempt, command, files, hashes, workspace_hash, work):
         if run is None or not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                                  and n.func.attr == "check" for n in ast.walk(run)):
             raise ValueError("checkpoint_complete_case_required")
-        # Static checks see the exact captured version, not files being edited.
         with tempfile.TemporaryDirectory(prefix="checkpoint-", dir=work) as directory:
             snapshot = Path(directory)
             for name, data in selected.items():

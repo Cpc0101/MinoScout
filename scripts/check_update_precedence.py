@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline update precedence and no-install gates on a disposable prefix."""
 from pathlib import Path
 import sys
 import tempfile

@@ -1,4 +1,3 @@
-"""Contract regressions for the cross-machine handoff of durable execution records."""
 import json
 import re
 import shutil

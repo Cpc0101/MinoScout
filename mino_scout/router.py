@@ -1,4 +1,3 @@
-"""执行 Nexus 明确选择的唯一执行器；任何结果均返回，不降级换路。"""
 from __future__ import annotations
 
 import time
@@ -19,28 +18,18 @@ from mino_scout.schemas import EventResult, PlanEvent
 TAG = "Router"
 
 
-
-
 class Router:
-    """Scout 侧的动作分发。
-
-    与上游 `CapabilityRouter` 的关键区别：**不做选路决策**。
-    `executor_order` 由 Nexus 算好塞进 `EXECUTE` 载荷（CLAUDE.md §1 约束 3），
-    Router 只执行唯一指定项，不自行改序、不自行追加或降级。
-    """
 
     def __init__(self, executors: dict[str, Executor]):
         self.executors = executors
 
     def _canonical_executor(self, ex: str) -> str:
-        """`desktop` 是 mac/win 的旧 executor id，只做入站兼容。"""
         if str(ex or "") == "desktop":
             for candidate in ("mac", "win"):
                 if candidate in self.executors:
                     return candidate
         return str(ex or "")
 
-    # ---------- 对外 ----------
 
     def dispatch(
         self,
@@ -101,13 +90,11 @@ class Router:
             result.attempts = []
             return result
 
-        executor = self.executors[ex_id]  # _resolve_order 已保证存在且 supports
+        executor = self.executors[ex_id]
         a_t0 = time.time()
         try:
             result = executor.execute(event, ctx)
         except Exception as exc:
-            # executor 契约是「永不抛」。真抛了说明它有 bug —— 兜住，
-            # 缺少写边界证明时由 normalize_ui_result 收口为 blocked。
             SLog.e(TAG, f"executor {ex_id} 违反契约抛了异常 cap={event.capability_id}: {exc!r}")
             result = make_event_result(
                 event,
@@ -122,7 +109,6 @@ class Router:
         elapsed = result.elapsed_ms or int((time.time() - t0) * 1000)
         result = normalize_ui_result(result, capability_id=event.capability_id,
             run_id=run_id, step_idx=step_idx)
-        # 唯一一次尝试。attempts 保留为单元素，供 Nexus 的 trace 字段兼容。
         result.attempts = [{
             "executor": ex_id,
             "status": _status_value(result.status),
@@ -132,14 +118,8 @@ class Router:
         result.elapsed_ms = elapsed
         return result
 
-    # ---------- 内部 ----------
 
     def _resolve_order(self, event: PlanEvent) -> list[str]:
-        """过滤出「本机确实注册了、且 supports 这条 cap」的 executor。
-
-        Scout 只接受唯一执行器；这里保留列表形态只为把「未注册 / 不支持」
-        与「设备类型不匹配」区分成不同的失败原因。**不排序、不补充。**
-        """
         out: list[str] = []
         for ex_id in event.executor_order or []:
             if ex_id in out:
@@ -149,18 +129,15 @@ class Router:
                 SLog.w(TAG, f"Nexus 指定了本机没有的 executor: {ex_id}")
                 continue
             try:
-                # low_level 一起传进去：没有 Python 分支但 Nexus 给了可执行的
-                # low_level 声明时，executor 也应答"支持"（见 base.Executor.supports）
                 if not executor.supports(event.capability_id, event.low_level or None):
                     continue
-            except Exception as exc:  # supports() 也不该抛
+            except Exception as exc:
                 SLog.e(TAG, f"{ex_id}.supports() 抛异常: {exc!r}")
                 continue
             out.append(ex_id)
         return out
 
     def _no_route_reason(self, event: PlanEvent) -> str:
-        """把「无路可走」的原因说清楚 —— 这是排查 Nexus/Scout 不同步的第一现场。"""
         want = list(event.executor_order or [])
         if not want:
             return (

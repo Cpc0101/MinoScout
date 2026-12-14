@@ -1,11 +1,3 @@
-"""Requirement-level source identity and environment-reuse checks.
-
-CASE_SOURCE identifies one requirement row. A requirement may have many rows
-(spread across modules), but every implementation of that requirement must read
-the same sheet, the same full-table content hash, and the same requirement ID.
-Environment differences belong in config.yaml (envs/fixtures), never in a forked
-copy of the scripts.
-"""
 from __future__ import annotations
 
 import ast
@@ -23,7 +15,6 @@ def _rel(root: Path, path: Path) -> str:
 
 
 def _env_compare(tree: ast.Module) -> list[int]:
-    """Return lines comparing an environment expression with a literal env name."""
     lines: list[int] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Compare):
@@ -44,12 +35,6 @@ def _env_compare(tree: ast.Module) -> list[int]:
 
 def validate_requirement_scope(root: Path, trees: dict[Path, ast.Module], *,
                                requirement: str | None = None) -> list[Finding]:
-    """Check one requirement directory, or the whole repo when ``requirement`` is None.
-
-    Cross-directory problems (``requirement_env_fork``, ``case_duplicate_implementation``)
-    are reported only when this requirement is one of the parties involved, so an
-    unrelated historical fork elsewhere cannot block a clean requirement.
-    """
     from mino_scout.runtime.script_source import source_binding
 
     findings: list[Finding] = []
@@ -78,7 +63,7 @@ def validate_requirement_scope(root: Path, trees: dict[Path, ast.Module], *,
         try:
             binding = source_binding(tree)
         except ValueError:
-            continue  # reported by the per-file source check
+            continue
         if binding is None:
             continue
         cases.append((path, rel.parts[1], binding))

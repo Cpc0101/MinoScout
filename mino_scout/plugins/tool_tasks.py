@@ -1,4 +1,3 @@
-"""Durable, account-scoped CLI installation receipts. Never replay on restart."""
 from __future__ import annotations
 
 import json
@@ -120,7 +119,6 @@ def submit(node_id: str, task_id: str, tool_id: str, action: str):
                 message = install(node_id, tool_id, action, lock)
                 final = dict(state='succeeded', label=message or ('更新完成' if action == 'update' else '安装完成'), error='')
             except Exception as exc:
-                # Do not persist subprocess output, URLs or credentials in public receipts.
                 from mino_scout.tools.keep_alive.log import SLog
                 SLog.e('ToolTask', f'{task_id}: {exc}')
                 with _GATE, _db(root) as failed_db:

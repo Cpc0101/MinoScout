@@ -1,4 +1,3 @@
-"""Offline DesktopRuntime lane, write-stop and re-observation checks."""
 from __future__ import annotations
 
 import asyncio
@@ -147,7 +146,7 @@ def check_write_timeout(pool, *, upstream):
             future = pool.submit(refusal, lambda: runtime.action("tap_xy", {"slow": True}, before, "run",
                                                                  write_stopped=stopped.is_set), code, "unknown")
             assert entered.wait(3)
-            assert runtime.state()["state"] == "ready"  # Healthy action should not queue a probe.
+            assert runtime.state()["state"] == "ready"
             refusal(lambda: runtime.action("tap_xy", {}, before, "run"), "desktop_lane_busy")
             if upstream:
                 stopped.set()

@@ -1,4 +1,3 @@
-"""Static checks for public SDK namespaces; no user code is imported."""
 from __future__ import annotations
 
 import ast
@@ -103,7 +102,6 @@ def namespace_findings(tree):
             self.bindings = old
 
         def visit_uncertain_block(self, node):
-            # Branch/loop assignments are not definite namespace aliases.
             assigned = {part.id for part in ast.walk(node)
                         if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del))}
             for name in assigned:

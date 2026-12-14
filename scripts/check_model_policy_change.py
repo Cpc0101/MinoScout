@@ -1,4 +1,3 @@
-"""Bounded quota policy migration over a real SQLite WAL and leftover empty DB."""
 import asyncio
 from pathlib import Path
 import sqlite3

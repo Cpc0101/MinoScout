@@ -1,4 +1,3 @@
-"""Offline slot-control race checks with disposable files, bounded barriers and simulated WS closure."""
 import asyncio
 import os
 from pathlib import Path
@@ -71,7 +70,7 @@ def scan_failure():
         try:
             t._write_slot_status(**fields)
         except OSError:
-            pass  # The heartbeat loop catches telemetry I/O errors.
+            pass
         r = slot.wait_for_drain(timeout_sec=0, drain_request_id="d1")
         assert not r["ok"], f"reused zero after failed scan: {r}"
         manager.store.handoff_blockers = lambda: (0, 0)
@@ -92,7 +91,6 @@ def receipt_write_failure():
 def superseded_snapshot():
     with fixture() as (slot, _, t, _, fields):
         t._write_slot_status(**fields)
-        # request_drain takes the first control lock, wait_for_drain commits under the second.
         acquire = slot._control_lock
         count = 0
         @contextmanager

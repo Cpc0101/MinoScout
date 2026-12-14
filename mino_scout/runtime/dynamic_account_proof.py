@@ -1,7 +1,3 @@
-"""A stopped worker's sealed evidence for a Nexus-marked dynamic account miss."""
-
-# Unknown evidence types are not proof of no effects. In particular, network
-# requests, callback intents, cleanup gaps, and UI write intents are excluded.
 _LOCAL = frozenset({"run/accepted", "run/started", "run/snapshot", "run/admission", "case/body_enter",
                    "node/enter", "node/leave", "script/note", "assertion/result", "locator/result",
                    "step/inconclusive", "flow/phase", "browser/observation"})
@@ -17,7 +13,6 @@ _UNTRACKED = frozenset({"open", "exec", "eval", "compile", "__import__", "getatt
 
 
 def audited_source(files):
-    """Certify only reviewed source/dependencies whose external effects use Scout APIs."""
     import ast
     from pathlib import PurePosixPath
 

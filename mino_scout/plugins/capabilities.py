@@ -1,4 +1,3 @@
-"""Finite implemented plugin surface; schemas contain no configured values."""
 from copy import deepcopy
 import math
 

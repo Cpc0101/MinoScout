@@ -1,4 +1,3 @@
-"""Offline record-index crash, version, pagination and read-only checks."""
 from __future__ import annotations
 
 import base64
@@ -79,7 +78,6 @@ def crash_and_race(root):
         store.append("task", "attempt", "fixture/event", {})
         sent = store.pending()[0]["summary_version"]
         reached, release = threading.Event(), threading.Event()
-        # Pause either just after ACK commit or while pruning holds BEGIN IMMEDIATE.
         target, name = ((store._pending_index, "remove") if inside_prune_lock else (store, "_prune_pending"))
         real = getattr(target, name)
 
@@ -152,7 +150,6 @@ def legacy_and_rebuild(root):
         finally:
             manager.close()
 
-    # Simulate writing the old durable outbox while rolled back to the legacy binary.
     with patch.object(current._pending_index, "mark"):
         current.create("rollback", "old-outbox", OWNER, "hash")
         current._finish("rollback", "old-outbox", {"status": "pass"})

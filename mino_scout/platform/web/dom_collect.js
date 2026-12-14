@@ -1,4 +1,3 @@
-// Compact current-viewport observation. DOM handles stay inside this page; no HTML is transmitted.
 (options) => {
   const root=options?.root || document;
   const MAX = 320, MAX_DEPTH = 4;
@@ -112,7 +111,6 @@
       if (el.shadowRoot) walk(el.shadowRoot,depth+1,offset,clip,path);
       else if(el.tagName.includes('-')) missing.add('opaque_custom_element');
       if (!['IFRAME','FRAME'].includes(el.tagName)) continue;
-      // Each document is collected in its own Frame so refs and selectors share a root.
       missing.add('frame_pending');frameCount++;
     }
   }
@@ -152,7 +150,6 @@
     }
     if(related.length) node.related_targets=related;
   }
-  // Independent scope facts: compact-tree absence is never proof of form absence.
   const credentialForms = Array.from(document.forms).filter(f =>
     f.querySelector('input[type="email"],input[type="tel"],input[type="password"],input[autocomplete="one-time-code"]') &&
     f.querySelector('button[type="submit"],input[type="submit"],button:not([type])'));
@@ -167,8 +164,6 @@
       document.readyState==='complete' && getComputedStyle(form).visibility==='visible' &&
       Array.from(state.elements.values()).some(v => form.contains(v.el) && v.el.matches('input[type="email"],input[type="tel"],input[type="password"],input[autocomplete="one-time-code"]')) && !opaque && !truncated && missing.size===0),
     checkable_count:document.querySelectorAll('input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="radio"],[role="switch"]').length};
-  // A visible form/dialog is only a candidate scope. Nexus must independently
-  // confirm login purpose and visual absence; these facts never imply consent.
   const isVisible = e => {
     if(e.closest('defs,clipPath,mask,pattern,symbol')) return false;
     const r=e.getBoundingClientRect();
@@ -186,10 +181,6 @@
   let scopes=candidates.filter(e => !candidates.some(other => other!==e && e.contains(other)));
   let scopeKind='semantic';
   if (scopes.length===0) {
-    // Custom dialogs often have neither <form> nor ARIA role. Use the outer
-    // bounded container, not an input's nearest wrapper (terms may be siblings).
-    // Geometry only nominates a scope; the independent image observer must
-    // confirm exactly one complete login form before absence can be accepted.
     const anchors=Array.from(document.querySelectorAll('input[type="email"],input[type="tel"],input[type="password"],input[autocomplete="email"],input[autocomplete="username"],input[autocomplete="one-time-code"]')).filter(isVisible);
     const custom=new Set();
     for (const anchor of anchors) {

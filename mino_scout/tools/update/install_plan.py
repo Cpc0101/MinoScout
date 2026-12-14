@@ -1,4 +1,3 @@
-"""分层更新计划（与 MinoStudio electron/scoutLayers.cjs 对齐，并加固 browser/runtime）。"""
 from __future__ import annotations
 
 import os
@@ -128,7 +127,6 @@ def _refine_browser_steps(
     installed: dict[str, str],
     bin_dir: Path,
 ) -> list[dict[str, Any]]:
-    """按实际文件补装 browser；仅补装缺失或不匹配的 runtime。"""
     manifest_browser = manifest_layers.get("browser") if isinstance(manifest_layers, dict) else None
     if not isinstance(manifest_browser, dict) or not manifest_browser.get("url"):
         return steps
@@ -148,7 +146,7 @@ def _refine_browser_steps(
             if installed.get("runtime") != str(manifest_runtime.get("key") or ""):
                 steps.insert(0, _layer_step("runtime", manifest_runtime))
         else:
-            return steps  # 无法安全只更 browser
+            return steps
 
     return steps
 

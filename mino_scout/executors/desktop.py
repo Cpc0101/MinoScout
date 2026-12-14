@@ -1,8 +1,3 @@
-"""One logical console slot, one persistent Cua SDK runtime, fail-closed readiness.
-
-No window, monitor or browser creates another device. Cua owns platform health,
-window capture, input delivery and immutable capture admission.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -24,7 +19,6 @@ from typing import Any
 from mino_scout.server_comm import protocol as P
 
 SDK_VERSION = "0.34.1"
-# 装包/卸载不依赖图形桌面：不需要 Cua 会话、截图或独占租约。
 _INSTALL_CAPS = frozenset({"install", "install_apk", "install_app", "uninstall_app"})
 INSTALL_CAPS = _INSTALL_CAPS
 _READ_ACTIONS = frozenset({"get_foreground_app", "hierarchy"})
@@ -34,7 +28,6 @@ _LAUNCH_TIMEOUT = 25
 
 
 def host_os(ctx) -> str:
-    """macos / windows，取自设备平台，不再重新探测宿主。"""
     return "macos" if str(getattr(getattr(ctx, "device", None), "platform", "")) == "mac" else "windows"
 def host_caps() -> tuple[str, ...]:
     if platform.system() == "Windows":
@@ -121,7 +114,6 @@ def action_evidence(result: Any) -> dict[str, Any]:
     record = record.get("action", record)
     if not isinstance(record, dict):
         return {}
-    # Retain the evidence type, omit free-form details that can echo field contents.
     evidence = record.get("evidence")
     out = {"evidence": [{"kind": str(row.get("kind") or "")[:80], "detail_omitted": bool(row.get("detail"))}
                         for row in evidence[:16] if isinstance(row, dict)]} if isinstance(evidence, list) else {}
@@ -144,7 +136,6 @@ def tool_payload(result: Any) -> dict[str, Any]:
 
 
 def public_record(value: Any) -> Any:
-    """Only SDK action evidence; callers must not include input text in diagnostics."""
     from enum import Enum
     if isinstance(value, Enum):
         return value.name.lower()
@@ -319,7 +310,6 @@ class DesktopRuntime:
     def _drained(self, call):
         with self._lock:
             if self._active_call is call:
-                # Work from the old epoch may have finished updating local caches.
                 self._clear_admission()
                 self._last_state = self._health_cache = None
                 self._active_call = None
@@ -494,7 +484,6 @@ class DesktopRuntime:
         ranked = [window for window in eligible if isinstance(window.get("z_index"), int)
                   and not isinstance(window["z_index"], bool)]
         if ranked and len(ranked) == len(eligible):
-            # Cua's z_index increases towards the front; missing ranks are ambiguous.
             first = max(window["z_index"] for window in ranked)
             frontmost = [window for window in ranked if window["z_index"] == first]
             if len(frontmost) == 1:
@@ -860,14 +849,11 @@ class DesktopRuntime:
             self._clear_focus(run_id)
         if getattr(result, "is_error", False):
             evidence["effect"] = "refused"
-        # This receipt is emitted only after the actual driver call returned.
-        # Timeout/exception paths retain unknown; an aggregate PASS never invents it.
         return {"execution": {"execution_started": "yes", "phase": "completed", "source": "desktop.cua.v1"},
                 "cua_action": evidence, "capture_id": obs["capture_id"], "snapshot_id": obs["snapshot_id"],
                 "session_generation": hint["session_generation"], "target": dict(bound), "capture_scope": "window"}
 
     def cancel(self, run_id: str):
-        # Cancellation prevents any newly admitted input, including delayed retries.
         with self._lock:
             for rid in list(self._observations):
                 if rid == run_id or rid.startswith(run_id + "::"):
@@ -905,7 +891,7 @@ class DesktopRuntime:
         try:
             closing.result(timeout=5)
         except Exception:
-            pass  # A stuck native lane is never restarted or reused.
+            pass
         finally:
             self._pool.shutdown(wait=False)
 
@@ -932,13 +918,6 @@ def get_desktop_runtime() -> DesktopRuntime:
 
 
 class DesktopExecutor:
-    """macOS / Windows 原生执行器。会话在本模块，动作在各自的 platform 里。
-
-    `id` 就是宿主平台（`mac` / `win`），不再是历史名 `desktop`。
-
-    装包不需要图形桌面——不需要 Cua 会话、截图或独占租约。所以桌面未就绪时
-    这条通道仍然可用，只是 `provides` 收窄到装包/卸载/读版本。
-    """
 
     def __init__(self):
         import platform as _system
@@ -954,7 +933,6 @@ class DesktopExecutor:
         return sorted(caps)
 
     def probe(self):
-        """宿主在就等于可用；桌面健康只收窄 provides，不否决装包。"""
         state = get_desktop_runtime().state()
         self._desktop_ready = state["state"] == "ready"
         if self._desktop_ready:
@@ -1016,7 +994,6 @@ class DesktopExecutor:
                                  summary=summary if status is EventStatus.PASS else (error or summary),
                                  error=error, raw_response=data)
 
-    # ------------------------------------------------------------ 装包 / 卸载
 
     def _package(self, event, ctx) -> dict[str, Any]:
         from mino_scout.tools import app_package

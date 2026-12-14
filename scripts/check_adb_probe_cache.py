@@ -1,4 +1,3 @@
-"""Offline ADB version and device snapshot smoke: no actual ADB subprocesses."""
 from __future__ import annotations
 
 import subprocess
@@ -51,7 +50,7 @@ def version_probe():
             futures = [workers.submit(probe) for _ in range(10)]
             try:
                 assert entered.wait(4)
-                clock.now += 2  # TTL starts when the shared subprocess finishes.
+                clock.now += 2
             finally:
                 release.set()
             assert [f.result(4) for f in futures] == [(True, "")] * 10
@@ -100,7 +99,7 @@ def device_snapshots():
     ):
         first = discover(sample)
         assert manifests(first) == expected and first[0].model == "Pixel_8"
-        first[0].channels["adb"] = "disconnected"  # Snapshots cannot be changed by a consumer.
+        first[0].channels["adb"] = "disconnected"
         clock.now = 12
         for broken in (
             HEADER,
@@ -148,7 +147,6 @@ def device_snapshots():
             previous = worker.submit(core._discover_adb_devices)
             try:
                 assert entered.wait(4)
-                # Same monotonic timestamp, different admission order.
                 newer = discover(HEADER + "new\tdevice transport_id:20\n\n")
                 assert manifests(newer) == [("new", "connected")]
             finally:

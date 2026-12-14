@@ -1,4 +1,3 @@
-"""Identify the service that owns Scout without relying on the child's PID alone."""
 from __future__ import annotations
 
 import os
@@ -74,7 +73,6 @@ class Supervisor:
         return self.main_pid() in process_ancestors(pid)
 
     def bootstrap(self) -> float:
-        """Re-register the exact launchd job after rollback's bootout."""
         plist = (Path.home() / "Library/LaunchAgents" if self.kind == "launchd_gui" else
                  Path("/Library/LaunchDaemons")) / f"{_LABEL}.plist"
         requested_at = time.time()
@@ -83,8 +81,6 @@ class Supervisor:
         return requested_at
 
     def start(self) -> float:
-        # launchctl kickstart without -k would otherwise accept a still-running
-        # wrapper without creating a new Scout child.
         deadline = time.monotonic() + 12
         while self.main_pid():
             if time.monotonic() >= deadline:
@@ -98,8 +94,6 @@ class Supervisor:
         if self.systemd:
             cmd = ["systemd-run", "--user"] if self.kind == "systemd_user" else ["systemd-run"]
             unit = "mino-scout-maintenance-" + unit_suffix
-            # A new service unit owns a separate cgroup; setsid alone would
-            # leave the helper in the Scout unit's stop/cleanup cgroup.
             subprocess.run(
                 [*cmd, "--no-ask-password", "--collect", "--property=Type=exec", f"--unit={unit}",
                  f"--working-directory={cwd}",

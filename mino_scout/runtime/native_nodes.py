@@ -1,4 +1,3 @@
-"""Normalize device-provided iOS XML and desktop accessibility facts."""
 from __future__ import annotations
 
 import json

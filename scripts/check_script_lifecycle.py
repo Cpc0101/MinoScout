@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline lifecycle smoke; real temporary scripts, synthetic device and disposable records."""
 from __future__ import annotations
 
 import os
@@ -49,7 +48,6 @@ def check_hooks(runtime, root: Path):
         assert before == (sys.path, sys.meta_path)
         assert not {"mino_project_pretest", "mino_project_posttest", "mino_case_run"} & sys.modules.keys()
 
-    # This local sentinel must never execute, even when the user module is a captured snapshot.
     (root / "facebook_wda.py").write_text("raise AssertionError('loaded blocked module')", encoding="utf-8")
     with patch.dict(sys.modules):
         sys.modules.pop("facebook_wda", None)

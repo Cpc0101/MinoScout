@@ -1,4 +1,3 @@
-"""Two Scout-local outboxes compete while the real HTTP search index lags."""
 from __future__ import annotations
 from dataclasses import asdict
 import http.server
@@ -88,7 +87,6 @@ def main():
             for thread in threads:thread.start()
             for thread in threads:thread.join(10);assert not thread.is_alive()
             assert state['creates']==1
-            # The HTTP search still returns nothing. The published claim supplies the actual issue receipt.
             for box,node in [(a,'nodea'),(b,'nodeb')]:due(box);flush(box,node)
             assert state['creates']==1 and len(state['comments'])==len(state['attachments'])==2
             assert all(box.list('task')[0]['state']=='synced' for box in [a,b])
@@ -102,7 +100,6 @@ def main():
             state.update(fault=False,visible=True)
             due(b);flush(b,'nodeb');due(a);flush(a,'nodea')
             assert state['creates']==2 and all(box.list('task')[0]['state']=='synced' for box in [a,b])
-            # Production callback rejects missing acknowledgement before any provider create.
             c=create_box('nodec','c'*64)
             manager=ScriptRecords.__new__(ScriptRecords); manager.origin='http://127.0.0.1:50101';manager.core=SimpleNamespace(nexus_call=lambda *_:None)
             c.flush({'jira':profile},coordinate=manager._coordinate_defect)

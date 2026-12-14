@@ -1,4 +1,3 @@
-"""Step scopes and case.scout / case.nexus; discovery inspects the same classes scripts use."""
 from __future__ import annotations
 
 import difflib
@@ -13,7 +12,6 @@ if TYPE_CHECKING:
 
 
 def _public_names(obj: Any) -> list[str]:
-    """这个对象上能用的公开方法名，报错时给出来。"""
     names: list[str] = []
     for name in dir(type(obj)):
         if name.startswith("_") or name in {"core", "nexus", "scout"}:
@@ -25,7 +23,6 @@ def _public_names(obj: Any) -> list[str]:
 
 
 def _unknown(owner: str, name: str, available: list[str], hint: str = "") -> ScriptAbort:
-    """写错属性名时给出相近的名字和可用列表，而不是干巴巴一句报错。"""
     close = difflib.get_close_matches(str(name or ""), list(available or []), n=3, cutoff=0.4)
     bits = [f"{owner} 上没有 {name}"]
     if close:
@@ -129,7 +126,6 @@ class _Scope:
 
 
 class _Scout:
-    """本机能力。不绑定设备，不需要实例化。"""
 
     def __init__(self, case: "Case"):
         self._case = case
@@ -144,19 +140,16 @@ class _Scout:
         return wait(self._case, ms)
 
     def otp_request(self, account=None):
-        """发码前捕获邮箱边界；固定验证码无需邮箱，返回 None。"""
         from mino_scout.server_comm.callbacks import otp_request
 
         return otp_request(self._case, account)
 
     def otp_status(self, *, request=None) -> dict:
-        """只读已有请求进度；不准备新请求、不访问邮箱、不消费验证码。"""
         from mino_scout.server_comm.callbacks import otp_status
 
         return otp_status(self._case, request=request)
 
     def otp(self, account, *, request=None) -> str:
-        """取验证码：账号自带码 → Nexus 登录策略 → 旧脚本仓固定码 → 人工。"""
         from mino_scout.server_comm.callbacks import otp
 
         return otp(self._case, account, request=request)
@@ -173,7 +166,6 @@ class _Scout:
 
 
 class _Nexus:
-    """写入 Nexus 的能力。不绑定设备，不需要实例化。"""
 
     def __init__(self, case: "Case"):
         self._case = case
@@ -252,7 +244,6 @@ class _Nexus:
 
     def blocked(self, message: str, *, reason_code: str = "prerequisite_unavailable",
                 details: dict | None = None) -> None:
-        """前置不成立时显式中止：结果是 blocked，不是 pass，也不是 fail。"""
         if self._case._debug_write_error or self._case._latched_error:
             raise self._case._debug_write_error or self._case._latched_error
         self._case._guard()

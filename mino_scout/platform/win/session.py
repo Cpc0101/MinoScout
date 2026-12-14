@@ -1,4 +1,3 @@
-"""Read Windows session and process identity without changing the desktop."""
 from __future__ import annotations
 
 import ctypes

@@ -1,4 +1,3 @@
-"""Bounded file-exchange contract shared by mobile instrumentation adapters."""
 import json
 import math
 import re

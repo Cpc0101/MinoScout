@@ -1,4 +1,3 @@
-"""Character pages of one complete CLI document response, bound to its hash."""
 import hashlib
 import json
 

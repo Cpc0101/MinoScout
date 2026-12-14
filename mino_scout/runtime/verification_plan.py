@@ -1,4 +1,3 @@
-"""Match frozen expectations to registered Scout observations and earlier actions."""
 from copy import deepcopy
 from mino_scout.server_comm.protocol import execution_digest
 

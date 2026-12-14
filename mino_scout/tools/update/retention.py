@@ -1,4 +1,3 @@
-"""Receipt-driven reclamation; legacy and unrecognised trees are never adopted."""
 from __future__ import annotations
 
 import json
@@ -20,18 +19,11 @@ def _json(path):
 
 
 def _plain_tree(path):
-    # Junctions and links are not evidence of component ownership.
     return not any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)()
                    for p in [path, *path.rglob('*')])
 
 
 def prune_locked(home: Path, *, current_build: str, keep: int = KEEP):
-    """Caller holds fixed_update.install.lock; keep receipts for idempotency.
-
-    Only newly stamped, terminal operations with released helper locks qualify.
-    Current-build predecessors and every rollback reference are pinned. Small
-    operation receipts remain at their original paths; only bulky payloads expire.
-    """
     from mino_scout.tools.update.fixed_update import FINAL, ID, lock, save
     if type(keep) is not int or keep < 1:
         raise ValueError('keep must be positive')
@@ -52,13 +44,13 @@ def prune_locked(home: Path, *, current_build: str, keep: int = KEEP):
                     continue
                 return []
             if not ID.fullmatch(directory.name) or not _plain_tree(directory):
-                return []  # Unknown entries can contain references; fail closed.
+                return []
             data = _json(directory / 'operation.json')
             if data.get('operation_id') != directory.name:
                 return []
             params = data.get('params')
             if params is None and data.get('phase') == 'unstarted_fenced' and data.get('state') == 'failed':
-                params = {}  # Original v1 tombstones have neither payloads nor rollback references.
+                params = {}
             if not isinstance(params, dict):
                 return []
             ref = params.get('rollback_of')
@@ -84,7 +76,6 @@ def prune_locked(home: Path, *, current_build: str, keep: int = KEEP):
         candidates.append((ended, directory, data))
     removed = []
     for _, directory, data in sorted(candidates, key=lambda row: (row[0], row[1].name), reverse=True)[keep:]:
-        # The helper holds this lock until it exits, including after final receipt.
         try:
             with lock(directory.name + '/helper.lock'):
                 allowed = {'operation.json', 'helper.lock', 'helper-bin', 'previous-bin', 'next-bin', 'manifest.json'}

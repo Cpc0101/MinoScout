@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only Scout process-tree sampling; JSONL is streamed, never buffered in memory."""
 from __future__ import annotations
 
 import argparse
@@ -63,7 +62,6 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     known, roles = {}, {}
     cpu_total, cpu_samples, samples = 0.0, 0, 0
-    # RSS statistics keep three scalars regardless of the recording duration.
     first_rss = last_rss = peak_rss = None
     start = time.monotonic()
     with args.output.open('x', encoding='utf-8') as stream:

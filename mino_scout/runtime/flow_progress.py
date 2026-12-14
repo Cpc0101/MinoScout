@@ -1,4 +1,3 @@
-"""Phase checkpoints are evidence, not substitute assertions or automatic write retries."""
 from contextlib import AbstractContextManager
 from copy import deepcopy
 import hashlib
@@ -126,7 +125,6 @@ class CaseFlow:
         return deepcopy(self.inputs)
 
     def progress(self, name, observation, *, max_no_progress=2):
-        """Consume a fresh registered read and count unchanged semantic facts."""
         self._name(name)
         case = self.case
         case._guard()
@@ -159,7 +157,6 @@ class CaseFlow:
         return {'new_fact': streak == 0, 'remaining': max_no_progress - streak}
 
     def calibration_context(self, observation, *, path_id, uncertainty, role, tenant, locale, feature_flags):
-        """Bind condition readbacks without changing the business observation's value."""
         case = self.case
         case._guard()
         if case._debug_write_error or case._latched_error:
@@ -203,7 +200,6 @@ class CaseFlow:
         return observation
 
     def require(self, name, probe, *, expected=True, shared=False):
-        """Cache only observed blockers, scoped to this task, target and account."""
         self._name(name)
         recorder = self.case._recorder
         key = digest([self.identity(shared=shared), name, expected])
@@ -253,11 +249,6 @@ class CaseFlow:
         label: str = "wait",
         on_progress=None,
     ):
-        """Poll a read-only predicate with automatic throttled script/note heartbeats.
-
-        Respects case stop/deadline guards, never collides with the reserved ``phase``
-        note keyword, and returns ``(matched: bool, last_value)`` without inventing PASS.
-        """
         if not callable(predicate):
             raise ValueError("wait_predicate_not_callable")
         if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or not 0 < timeout_sec <= 3600:
@@ -379,7 +370,6 @@ class Phase(AbstractContextManager):
         return deepcopy(outputs)
 
     def reconcile(self, probe, *, expected):
-        """Use old IDs only after a fresh read; never rerun their write operation."""
         if not self.previous:
             return None
         evidence = self.flow.probe(probe, deepcopy(self.previous.get('outputs') or {}))
@@ -415,6 +405,5 @@ class Phase(AbstractContextManager):
         except Exception:
             if error is None:
                 raise
-            # Preserve the original business/write-unknown exception.
 
         return False

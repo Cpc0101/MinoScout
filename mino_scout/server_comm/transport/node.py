@@ -1,13 +1,3 @@
-"""node daemon transport：反向 dial Nexus 的 WebSocket 客户端。
-
-协议见 docs/PROTOCOL.md。这一层只做四件事：
-  1. 连接与重连（指数退避）、REGISTER / HEARTBEAT（心跳重探设备，报 device_delta）
-  2. 收帧 → 解码 → 交给 ScoutCore → 编码 → 回帧
-  3. 超时/异常兜底：**任何情况下都要回一条 RESULT**，不能让 Nexus 干等
-  4. 未知消息类型按协议 §7 记 warn 并忽略（不可关连接）
-
-**业务逻辑一律不在这里。** core 不知道网络存在（CLAUDE.md §2.2）。
-"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -36,12 +26,8 @@ _SLOT_RECEIPT_LOCK = threading.Lock()
 
 _BACKOFF_START = 1.0
 _BACKOFF_MAX = 30.0
-# 定时全量重发设备表：心跳只带增量，一旦某条增量帧在 Nexus 侧丢失/部分应用，
-# 设备表会一直停在旧状态。定期把「当前设备 + 已消失设备的墓碑」整体重发一次，
-# 让 Nexus 自愈，而不需要重连。
 _DEVICE_FULL_SYNC_MIN_SEC = 300.0
 _DEVICE_TOMBSTONE_MAX = 64
-# 单帧上限（协议 §1）。超了要降质重发而不是分片 —— 这里只负责拦住并报错。
 _MAX_FRAME_BYTES = 32 * 1024 * 1024
 _WAIT_CAPABILITIES = frozenset({"record.wait", "debug.wait"})
 _CONTROL_CAPABILITIES = frozenset({
@@ -55,7 +41,7 @@ _RECORD_SYNC_CONCURRENCY = 4
 
 
 class _HeartbeatSendTimeout(asyncio.TimeoutError):
-    """心跳发不出去且连接已被主动断开：必须重连，不能带着半开连接继续跑。"""
+    pass
 
 
 def _now_iso() -> str:
@@ -68,14 +54,12 @@ def _announce_host(
     *,
     mode: str = "running",
 ) -> dict[str, Any]:
-    """HEARTBEAT/REGISTER.host：本机功耗采样 + 桌面就绪状态。"""
     from mino_scout.executors.desktop import get_desktop_runtime
     from mino_scout.tools.keep_alive.host_sample import sample_host
 
     host = sample_host(mode=mode)
     desktop = next((d for d in devices or [] if d.platform in {"mac", "win"}), None)
     host.update(get_desktop_runtime().host(node_id, desktop))
-    # 空采样字段不要编码出去，免得 Hub 用 null 覆盖掉上一次有效的 CPU/内存数字。
     return {key: value for key, value in host.items() if value is not None}
 
 
@@ -83,7 +67,6 @@ _seq = 0
 
 
 def _msg_id() -> str:
-    """单调递增 + 时间戳。不引 ulid 依赖，够唯一即可。"""
     global _seq
     _seq += 1
     return f"{int(time.time() * 1000):013d}{_seq:06d}"
@@ -121,11 +104,6 @@ def _apply_registered_credentials(reg: P.Registered, core: ScoutCore, transport:
 def changed_devices(
     prev: dict[str, P.DeviceManifest], now: list[P.DeviceManifest],
 ) -> list[P.DeviceManifest]:
-    """对照上一轮发现结果，只返回变化的设备（协议 §4.3 device_delta）。
-
-    新出现 / 通道变化用当前 manifest；消失的设备把通道标成 disconnected，
-    这样 node.device_lost 丢了也能靠心跳把 Nexus 缓存改过来。
-    """
     current = {d.sn: d for d in now}
     out: list[P.DeviceManifest] = []
     for sn, old in prev.items():
@@ -165,32 +143,20 @@ class NodeTransport:
         self._slot_status_task: Optional[asyncio.Task] = None
         self._seen_register = False
         self._last_devices: dict[str, P.DeviceManifest] = {}
-        # 心跳先发缓存。正常只占用一个探针线程，第二个仅供看门狗恢复；
-        # 两个都未返回时不再提交，否则超时只会把工作堆积在线程池队列里。
         self._device_refresh_task: Optional[asyncio.Task] = None
         self._device_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scout-device-probe")
         self._device_probe_inflight: asyncio.Future | None = None
         self._overdue_device_probe: asyncio.Future | None = None
         self._device_probe_started_at = 0.0
-        # 还没确认送达的设备变化。心跳发送成功后清空，失败就留到下一拍重发。
         self._pending_device_delta: list[P.DeviceManifest] = []
         self._delta_generation = 0
         self._pending_delta_is_full = False
-        # 消失的设备保留成 disconnected 墓碑，全量同步时一起发，Nexus 才能把它
-        # 标成离线而不是一直显示 connected。
         self._device_tombstones: dict[str, P.DeviceManifest] = {}
         self._next_full_sync_at = 0.0
-        # 心跳与后台重探都可能发设备状态；串行化发送，避免较早的快照晚到后
-        # 把 Nexus 的设备表覆盖回旧状态。
         self._heartbeat_send_lock = asyncio.Lock()
-        # 收据重传是网络请求，不能占着心跳节拍。
         self._record_sync_task: Optional[asyncio.Task] = None
-        # msg_id -> 等待应答的 future
         self._waiters: dict[str, asyncio.Future] = {}
-        # 在途的请求处理任务。必须持强引用，否则会被 GC（见 _on_frame）
         self._inflight: set[asyncio.Task] = set()
-        # Long synchronous execution wrappers must not consume heartbeat,
-        # source-identity and stop-watch workers in asyncio's default pool.
         self._execution_pool = ThreadPoolExecutor(
             max_workers=min(32, (os.cpu_count() or 1) + 4),
             thread_name_prefix="scout-request",
@@ -200,7 +166,6 @@ class NodeTransport:
         self._wait_inflight = 0
         self._build_identity = dict(getattr(core, "_loaded_build", None) or process_build_identity())
 
-    # ---------------- 生命周期 ----------------
 
     def _connection(self, state, **kwargs):
         try:
@@ -222,12 +187,10 @@ class NodeTransport:
                 pass
 
     async def run_forever(self) -> None:
-        """连不上就退避重连，无限重试（协议 §1）。"""
         current_node_id.set(self.core.node_id)
         from mino_scout.tools.keep_alive.power import HOLDER_NEXUS, get_guard
 
         guard = get_guard()
-        # 重连窗口也要压住：release 只在进程退出。绑 active_runs 会让待命时睡着。
         guard.acquire(HOLDER_NEXUS)
         loop = asyncio.get_running_loop()
         self._loop = loop
@@ -269,7 +232,7 @@ class NodeTransport:
                 self._connection_registered = False
                 try:
                     await self._connect_once()
-                    backoff = _BACKOFF_START  # 成功连过一次就重置
+                    backoff = _BACKOFF_START
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -287,7 +250,6 @@ class NodeTransport:
                     backoff = _BACKOFF_START
                 if self._stop.is_set():
                     break
-                # 加抖动，避免多节点同时重连打爆 Nexus；退避等待期间保持响应本地 drain 请求
                 wait = min(backoff, _BACKOFF_MAX) * (0.8 + 0.4 * random.random())
                 SLog.i(TAG, f"{wait:.1f}s 后重连 {self.nexus_url}")
                 reconnect_deadline = loop.time() + wait
@@ -342,7 +304,6 @@ class NodeTransport:
             guard.release(HOLDER_NEXUS)
 
     def _start_slot_status(self, hb, devices):
-        # At most one in-flight scan per daemon, including across reconnects.
         if self._slot_status_task is not None and not self._slot_status_task.done():
             return
         self._slot_status_task = asyncio.create_task(self._confirmed_slot_status(hb, devices))
@@ -403,7 +364,6 @@ class NodeTransport:
         if state == "draining" and registered and mgr is not None:
             from mino_scout.plugins import tool_tasks
             try:
-                # Read jobs after the admission fence, not just from the earlier heartbeat.
                 with mgr.lock:
                     pending_admissions = len(mgr._admitting) + mgr._entering_submissions
                     active_runs = sorted(set(active_runs) | {job["run_id"] for job in mgr.jobs.values()})
@@ -417,8 +377,6 @@ class NodeTransport:
             except Exception as exc:
                 pending_admissions = pending_record_sync = -1
                 SLog.w(TAG, f"槽位排空计数未知: {type(exc).__name__}")
-        # Serialize publishers, never scans or the socket/command admission path.
-        # A late registered writer either precedes disconnect or sees the retired epoch.
         guard = self.core.binding_guard
         with _SLOT_RECEIPT_LOCK:
             if registered and (not node_connection_generation or node_connection_generation != guard.connection_generation):
@@ -432,7 +390,6 @@ class NodeTransport:
             )
 
     def _keep_power(self) -> None:
-        """休眠时不要把 caffeinate 拉回来。"""
         if self.core.host_mode() == "asleep":
             return
         from mino_scout.tools.keep_alive.power import get_guard
@@ -443,7 +400,6 @@ class NodeTransport:
         self.request_shutdown()
 
     def request_shutdown(self) -> None:
-        """人主动停（SIGTERM / `mino-scout stop`）。断线重连不要走这条。"""
         loop = self._loop
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(self._request_shutdown)
@@ -471,7 +427,6 @@ class NodeTransport:
 
     @staticmethod
     def _abort_transport(ws: Any) -> None:
-        """websockets 的 close() 卡住时直接掐 TCP；recv 才会立刻醒来去重连。"""
         transport = getattr(ws, "transport", None)
         abort = getattr(transport, "abort", None)
         if callable(abort):
@@ -489,7 +444,6 @@ class NodeTransport:
 
         self._connection("connecting")
         SLog.i(TAG, f"dial {self.nexus_url}")
-        # Frozen macOS builds often lack a usable system CA store; pin certifi.
         connect_kw: dict[str, Any] = {"max_size": _MAX_FRAME_BYTES, "close_timeout": 2}
         if str(self.nexus_url or "").startswith("wss://"):
             connect_kw["ssl"] = ssl.create_default_context(cafile=certifi.where())
@@ -499,15 +453,12 @@ class NodeTransport:
         if slot_managed():
             class BoundOriginConnect(websockets.connect):
                 def process_redirect(self, exc):
-                    return exc  # The REGISTER credential is issued for the configured origin.
+                    return exc
             connector = BoundOriginConnect
         async with connector(self.nexus_url, **connect_kw) as ws:
             connected_at = time.monotonic()
             self._ws = ws
             self._connection("registering", connected=True)
-            # 顺序要紧：**先起接收循环，再 REGISTER**。
-            # REGISTER 要等 REGISTERED 应答，而应答只能由接收循环派发；
-            # 反过来写会死等到超时，且一条帧都处理不到。
             recv = asyncio.create_task(self._recv_loop(ws))
             register = asyncio.create_task(self._register())
             stopper = asyncio.create_task(self._stop.wait())
@@ -531,10 +482,8 @@ class NodeTransport:
                         pass
                     await ws.close()
                 elif hb in done:
-                    # Propagate heartbeat failures to the reconnect loop, too.
                     await hb
                     await ws.close()
-                # asyncio.wait does not retrieve exceptions from completed tasks.
                 await recv
             except ConnectionClosed as exc:
                 if getattr(exc.rcvd, "code", None) != 1012:
@@ -545,7 +494,6 @@ class NodeTransport:
                 for task in connection_tasks:
                     if not task.done():
                         task.cancel()
-                # Drain every task even when REGISTER, shutdown or recv failed.
                 await asyncio.gather(*connection_tasks, return_exceptions=True)
                 self._last_disconnect = {
                     "connected_seconds": round(time.monotonic() - connected_at, 3),
@@ -556,7 +504,6 @@ class NodeTransport:
                 if records:
                     records.connection(False)
                 self.core.binding_guard.set_connection("")
-                # Pending callbacks belong to this connection, not the next one.
                 from mino_scout.server_comm.nexus_link import NexusCallbackError
                 for waiter in list(self._waiters.values()):
                     if not waiter.done():
@@ -585,7 +532,6 @@ class NodeTransport:
         async for raw in ws:
             await self._on_frame(raw)
 
-    # ---------------- REGISTER / HEARTBEAT ----------------
 
     async def _register(self) -> None:
         import platform
@@ -605,9 +551,6 @@ class NodeTransport:
             self.request_shutdown()
             return
 
-        # manifest() 会跑连通性探测，里面有阻塞调用；playwright 的 sync API
-        # 更是**明确拒绝在事件循环里被调用**（"Please use the Async API instead"）。
-        # 必须丢线程池 —— 直接 await 会让 playwright 永远上报不可用。
         execs, devices = await asyncio.to_thread(self.core.manifest)
         from mino_scout.config import resolve_hostname, resolve_studio_id
 
@@ -621,7 +564,7 @@ class NodeTransport:
         payload = P.Register(
             node_id=self.core.node_id,
             token=self.token,
-            platform="",  # host.os is the only host system field
+            platform="",
             platform_contract_version=1,
             arch=platform.machine(),
             scout_version=report_scout_version(),
@@ -630,7 +573,7 @@ class NodeTransport:
             studio_id=resolve_studio_id(),
             executors=execs,
             devices=devices,
-            plugins=[],  # 首次注册不得携带未验证 owner 的旧插件配置。
+            plugins=[],
             plugins_ready=False,
             plugin_warning="正在核验插件账号归属",
             runtime_capabilities=runtime_caps,
@@ -665,7 +608,6 @@ class NodeTransport:
             if str(reg.reason or "").strip() == "slot_generation_stale":
                 SLog.w(TAG, f"当前槽位代次已落后于接管代次（{reg.reason}），停止重连并退出")
                 self.request_shutdown()
-            # 不要立刻重试 —— 退避由 run_forever 负责（协议 §4.2）
             raise RuntimeError(f"Nexus 拒绝注册: {reg.reason or '未给原因'}")
         if reg.platform_contract_version != 1 or type(reg.platform_contract_version) is not int:
             raise RuntimeError("Nexus 未确认平台合同 v1，请升级 Nexus")
@@ -727,8 +669,6 @@ class NodeTransport:
             await self._emit_device_delta(self._last_devices, devices)
         self._seen_register = True
         self._last_devices = {d.sn: d for d in devices}
-        # REGISTER 已带完整设备表；作废旧连接上未送达的增量，避免重连后把
-        # 注册快照又覆盖回旧状态。
         self._delta_generation += 1
         self._pending_device_delta = []
         self._pending_delta_is_full = False
@@ -740,7 +680,6 @@ class NodeTransport:
     async def _emit_device_delta(
         self, prev: dict[str, P.DeviceManifest], now: list[P.DeviceManifest],
     ) -> None:
-        """对照上一轮发现结果发 EXECUTE node.device_*。权威状态仍以 HEARTBEAT.device_delta 为准。"""
         current = {d.sn: d for d in now}
         for sn, old in prev.items():
             if sn not in current:
@@ -767,10 +706,7 @@ class NodeTransport:
         *,
         device_delta: Optional[list[P.DeviceManifest]] = None,
     ) -> P.Heartbeat:
-        """统一附带 host 采样与桌面状态，避免 REGISTER 后的瘦心跳把 Hub 上的指标冲掉。"""
         if self._build_identity.get("identity_kind") == "source":
-            # Recheck source diagnostics off the reply path; the process build
-            # does not change when the working tree is edited.
             self._build_identity = process_build_identity()
         hb = self.core.heartbeat()
         hb.host = _announce_host(self.core.node_id, devices, mode=self.core.host_mode())
@@ -837,14 +773,9 @@ class NodeTransport:
                 await self._tick_heartbeat()
                 last_draining = is_draining()
             except _HeartbeatSendTimeout:
-                # 发送通道已经停滞，继续每拍重试只会把节点拖着不发心跳；
-                # 交给连接循环重建 WebSocket。
                 raise
             except Exception as exc:
-                # 单次失败不能停掉整轮心跳，否则只会剩 REGISTER 后的瘦心跳，
-                # Hub 上的 CPU/内存采样永远写不进去。
                 SLog.w(TAG, f"心跳发送失败: {exc}")
-            # 固定节拍而非「上一轮结束后再等 15s」：单轮慢一点不会把周期越拖越长。
             period = max(1.0, float(self.heartbeat_sec))
             if last_draining:
                 period = min(period, 2.0)
@@ -853,12 +784,6 @@ class NodeTransport:
                 next_at = loop.time() + period
 
     async def _tick_heartbeat(self) -> None:
-        """先发缓存心跳，再后台重探设备。
-
-        设备发现（`adb devices` / `xcrun devicectl`）是同步阻塞调用，单次可达
-        20s+，曾经直接跑在这里，导致心跳间隔超过 Nexus 的存活窗口、节点被判离线。
-        现在心跳只发上一轮缓存，发现结果回来后再补一条带 device_delta 的心跳。
-        """
 
         def _reexec_if_stale() -> bool:
             from mino_scout.tools.update.stale_process import ensure_process_matches_app_layer
@@ -888,20 +813,15 @@ class NodeTransport:
         self._start_slot_status(hb, list(self._last_devices.values()))
         self._start_device_refresh()
         self._start_record_sync()
-        # _connection already persists the sidecar, including build diagnostics.
         await asyncio.to_thread(self._connection, "heartbeat", connected=True, registered=True)
 
     def _device_probe_timeout(self) -> float:
-        # adb 列表 10s + iOS 列表 10s + details 共享 12s，再加一点调度余量。
         return max(20.0, float(self.heartbeat_sec) * 3.0)
 
     def _device_probe_watchdog(self) -> float:
-        # 给 adb/devicectl 自身超时留出余量，再使用备用线程。
-        # 是否真卡死无法从等待时长判定；旧探针返回前仍占用一个槽位。
         return max(90.0, 4.0 * self._device_probe_timeout())
 
     def _heartbeat_send_timeout(self) -> float:
-        # 对端不读、TCP 半开时 ws.send 可能永久挂起，心跳循环会就此停摆。
         return max(5.0, float(self.heartbeat_sec))
 
     async def _send_heartbeat(self, hb: P.Heartbeat) -> None:
@@ -915,17 +835,10 @@ class NodeTransport:
                 try:
                     await asyncio.wait_for(self._abort_ws(ws), timeout=2.0)
                 except Exception:
-                    # close() 可能卡在同一张半开连接上；直接 abort 底层传输，
-                    # 否则 recv 等不到 EOF，连接循环永远不会重连。
                     self._abort_transport(ws)
             raise _HeartbeatSendTimeout(f"heartbeat send stalled > {timeout:.1f}s") from None
 
     def _queue_delta(self, delta: list[P.DeviceManifest]) -> int:
-        """把未送达的设备变化并入待发集合，返回本次发送代次。
-
-        复查期间设备可能连续插拔，不能直接用新 delta 覆盖上一帧未送达的状态；
-        按 SN 合并后，Nexus 只会看到这件事的最终状态。
-        """
         if not delta:
             return 0
         merged = {d.sn: d for d in self._pending_device_delta}
@@ -936,11 +849,6 @@ class NodeTransport:
         return self._delta_generation
 
     def _delta_to_send(self) -> tuple[int, Optional[list[P.DeviceManifest]]]:
-        """取本拍要捎带的设备状态：未送达增量优先，否则到点发一次全量。
-
-        返回 0 表示本拍只有普通心跳。全量快照只在发送成功后推进下一周期，
-        所以发送失败不会把自愈机会直接跳过一整个周期。
-        """
         if self._pending_device_delta:
             return self._delta_generation, list(self._pending_device_delta)
         if not self._last_devices and not self._device_tombstones:
@@ -957,7 +865,6 @@ class NodeTransport:
         return self._delta_generation, list(snapshot)
 
     def _mark_delta_sent(self, generation: int) -> None:
-        """只确认自己发出的那一代；期间并入的新变化留给下一拍。"""
         if not generation or generation != self._delta_generation:
             return
         was_full = self._pending_delta_is_full
@@ -970,7 +877,6 @@ class NodeTransport:
     def _note_tombstones(
         self, prev: dict[str, P.DeviceManifest], devices: list[P.DeviceManifest],
     ) -> None:
-        """记住消失的设备，供下一轮全量同步把 Nexus 的旧缓存纠正为 disconnected。"""
         current = {device.sn for device in devices}
         for sn, old in prev.items():
             if sn in current:
@@ -1004,13 +910,12 @@ class NodeTransport:
         task.add_done_callback(self._device_refresh_done)
 
     def _device_probe_done(self, probe: asyncio.Future) -> None:
-        # 超时或断线只取消等待；探针完成后按身份释放槽位，丢弃晚到结果。
         if probe is self._device_probe_inflight:
             self._device_probe_inflight = None
         elif probe is self._overdue_device_probe:
             self._overdue_device_probe = None
         if not probe.cancelled():
-            probe.exception()  # 等待已退出时也要取走晚到异常。
+            probe.exception()
 
     def _device_refresh_done(self, task: asyncio.Task) -> None:
         if self._device_refresh_task is task:
@@ -1065,7 +970,6 @@ class NodeTransport:
         await asyncio.gather(task, return_exceptions=True)
 
     async def _device_refresh(self) -> None:
-        """后台重探设备；超时只丢本轮结果，心跳照常发。"""
         loop = asyncio.get_running_loop()
         if self._device_probe_inflight is not None:
             return
@@ -1093,7 +997,6 @@ class NodeTransport:
         if delta:
             SLog.i(TAG, f"心跳设备变化 {[d.sn for d in delta]}")
             if self._ws is not None:
-                # 权威状态用心跳 delta，先发；框架事件要等 Nexus 回执，不能挡在前面。
                 async with self._heartbeat_send_lock:
                     generation = self._queue_delta(delta)
                     pending = list(self._pending_device_delta)
@@ -1101,7 +1004,6 @@ class NodeTransport:
                     try:
                         await self._send_heartbeat(hb)
                     except Exception as exc:
-                        # 不丢变化：留到下一拍心跳重发，避免一次网络抖动让 Nexus 永久停在旧表。
                         SLog.w(TAG, f"设备变化心跳发送失败，下一拍重试: {type(exc).__name__}: {exc}")
                     else:
                         self._mark_delta_sent(generation)
@@ -1111,7 +1013,6 @@ class NodeTransport:
                 await asyncio.wait_for(self._emit_device_delta(prev, devices), timeout=15.0)
             except Exception as exc:
                 SLog.w(TAG, f"设备变化事件发送失败（已由心跳 delta 兜底）: {type(exc).__name__}: {exc}")
-        # 这里只能只读检查：先于 EXECUTE 的 Nexus 设备租约无法在本地证明为空闲。
         from mino_scout.core import serials_adb_just_connected
 
         try:
@@ -1133,7 +1034,6 @@ class NodeTransport:
         except Exception as exc:
             SLog.w(TAG, f"后台输入法维护失败: {type(exc).__name__}: {exc}")
 
-    # ---------------- 收帧 ----------------
 
     async def _on_frame(self, raw: Any) -> None:
         if isinstance(raw, (bytes, bytearray)):
@@ -1155,14 +1055,12 @@ class NodeTransport:
                 await self._ws.close(code=1008, reason=str(exc))
             raise
         except P.UnknownMessageType as exc:
-            # 协议 §7：未知 type 记 warn 并忽略，不可关连接
             SLog.w(TAG, f"未知消息类型 {exc}，忽略（协议 §7）")
             return
         except Exception as exc:
             SLog.e(TAG, f"解码失败，忽略: {type(exc).__name__}: {exc}")
             return
 
-        # 应答类消息交给等待者
         if env.reply_to and env.reply_to in self._waiters:
             fut = self._waiters.pop(env.reply_to)
             if not fut.done():
@@ -1175,17 +1073,11 @@ class NodeTransport:
         if handler is None:
             SLog.w(TAG, f"收到不该由 Scout 处理的消息 {env.type.value}，忽略")
             return
-        # 每条请求独立处理，慢的那条不挡住后面的。
-        # 必须持引用：asyncio 只保弱引用，不留着会被 GC 掉，表现为"请求静默消失"。
         task = asyncio.create_task(self._guarded(handler, env))
         self._inflight.add(task)
         task.add_done_callback(self._inflight.discard)
 
     async def _guarded(self, handler, env: P.Envelope) -> None:
-        """兜底：handler 无论怎么炸，都要回一条 RESULT。
-
-        协议 §6 规定 Nexus 会等 RESULT；这里静默失败会让它干等到超时。
-        """
         request_connection = self._ws
         try:
             await handler(env)
@@ -1205,7 +1097,6 @@ class NodeTransport:
                 ),
             )
 
-    # ---------------- 请求处理 ----------------
 
     async def _on_execute(self, env: P.Envelope) -> None:
         await self._run_execute(env, env.payload)
@@ -1216,7 +1107,6 @@ class NodeTransport:
             future.exception()
 
     async def _run_execute(self, env: P.Envelope, req: P.Execute) -> None:
-        # core 是同步的（executor 全是阻塞 IO），丢线程池，别卡住事件循环
         received = time.perf_counter()
         request_connection = self._ws
         timing = {}
@@ -1264,20 +1154,17 @@ class NodeTransport:
                         f"reply_ms={(time.perf_counter() - reply_started) * 1000:.2f} "
                         f"total_ms={(time.perf_counter() - received) * 1000:.2f}")
         finally:
-            # The accepted helper waits for this process, not for WebSocket ACK.
             await self._apply_node_side_effects(result)
 
     async def _apply_node_side_effects(self, ev) -> None:
         extra = dict(getattr(ev, "raw_response", None) or {})
         if extra.get("_scout_reexec"):
-            # 热更 app 层后必须从磁盘加载本模块，不能 import 已缓存的旧 service.schedule_reexec
             from importlib import import_module
 
             await asyncio.to_thread(import_module("mino_scout.tools.update.reexec_spawn").schedule_reexec)
         if extra.get("_scout_shutdown"):
             self.request_shutdown()
 
-    # ---------------- 发送 ----------------
 
     async def _send(self, mtype: P.MsgType, payload: Any, *, reply_to: Optional[str] = None, msg_id: Optional[str] = None) -> str:
         if self._ws is None:
@@ -1291,7 +1178,6 @@ class NodeTransport:
         return env.msg_id
 
     async def _sync_records(self) -> None:
-        """Retry durable summaries with new envelopes; never replay a device command."""
         records = getattr(self.core, "_script_records", None)
         if records is None or self._ws is None:
             return
@@ -1359,7 +1245,6 @@ class NodeTransport:
             SLog.e(TAG, f"回 RESULT 失败（等待方按执行模式处理结果缺失）: {exc}")
 
     def ask_nexus(self, req: P.Execute, timeout: float | None = None):
-        """Send once from a worker; preserve transport failures without replay."""
         from mino_scout.server_comm.nexus_link import NexusCallbackError, callback_budget, validate_reply
         budget = callback_budget(timeout if timeout is not None else req.timeout_sec)
         from concurrent.futures import TimeoutError as FutureTimeout
@@ -1392,8 +1277,6 @@ class NodeTransport:
         msg_id = _msg_id()
         self._waiters[msg_id] = fut
         try:
-            # Register before send can yield; include transport backpressure in
-            # the original request budget, with no automatic resubmission.
             async with asyncio.timeout(timeout):
                 await self._send(mtype, payload, msg_id=msg_id)
                 return await fut
@@ -1434,10 +1317,6 @@ class NodeTransport:
         progress: dict | None = None,
         extra: dict | None = None,
     ) -> bool:
-        """S→N 框架事件，形状与能力调用相同。等 RESULT；丢了靠心跳收敛。
-
-        返回是否拿到了 RESULT（IM 入站用它决定要不要暂存）。
-        """
         event = capability_id.split(".", 1)[-1] if capability_id.startswith("node.") else capability_id
         params: dict[str, Any] = {
             "node_id": self.core.node_id,
@@ -1476,7 +1355,6 @@ _SKIP_EXTRA_KEYS = frozenset(
 
 
 def _result_from_event(req: P.Execute, ev) -> P.Result:
-    """EventResult → 协议的 Result。截图填现有 image_* 字段，同时放进 data。"""
     raw = dict(ev.raw_response or {})
     image_base64 = str(raw.get("image_base64") or "")
     image_mime = str(raw.get("image_mime") or "")

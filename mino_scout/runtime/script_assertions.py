@@ -1,4 +1,3 @@
-"""Resolve registered signals and bind business assertions to the current observation."""
 from __future__ import annotations
 
 from copy import deepcopy

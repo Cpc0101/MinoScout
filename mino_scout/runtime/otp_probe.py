@@ -1,4 +1,3 @@
-"""Isolated OTP wait contracts for CI and frozen worker-check; no network/device actions."""
 from __future__ import annotations
 
 
@@ -93,7 +92,6 @@ def run() -> int:
         serialized=json.dumps(c._recorder.store.events)
         check('no secret/OTP/address/UID/request in receipt',all(x not in serialized for x in ['654321','fixture-secret-no-print','example.invalid',token,'uid_validity','min_uid']))
         
-        # A guard's BaseException is preserved and reservations/heartbeat are cleaned up.
         for reason in ('cancelled','script_timeout'):
             c=case(); token=prepared(c)
             def halted(_case, **kwargs): raise ScriptHalt('fixture halt',reason_code=reason)
@@ -115,7 +113,6 @@ def run() -> int:
         check('invalid policy does not consume',token in c._otp_requests and not c._otp_active)
         account.otp_policy=policy
         
-        # Late mailbox results must not be accepted after deadline or cancellation.
         class Mail:
             sock=None
             closed=0
@@ -141,7 +138,6 @@ def run() -> int:
         public=tracker.snapshot()
         check('telemetry whitelist',public['phase']=='waiting' and 'messages' not in public and 'matched' not in public and 'error_code' not in public)
         check('no heartbeat leak',not any(t.name=='otp-progress' for t in threading.enumerate()))
-        # Re-preparation invalidates only pending requests, not a running fetch.
         c=case(); old=prepared(c); new=prepared(c)
         check('old receipt invalidated',callbacks.otp_status(c,request=old)['state']=='invalidated')
         check('new receipt preserved',callbacks.otp_status(c,request=new)['state']=='prepared')
@@ -161,7 +157,6 @@ def run() -> int:
             else:raise AssertionError('NO response not rejected')
         check('protocol failure closes connection',rejected_mail.closed==1)
         
-        # Real disposable SQLite proves progress survives the worker's in-memory state.
         import tempfile
         from pathlib import Path
         from mino_scout.runtime.records import RecordStore,Recorder

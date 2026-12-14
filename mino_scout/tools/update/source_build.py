@@ -1,4 +1,3 @@
-"""Process-lifetime source identity; source edits never relabel a running process."""
 from __future__ import annotations
 
 import hashlib

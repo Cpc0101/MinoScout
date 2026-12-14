@@ -1,8 +1,3 @@
-"""An explicit generation operation. The Agent/case decides when to call it.
-
-Copy this example into the application's script repository flows/ directory.
-Application-specific phases and output selectors come from current Scout evidence.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,11 +15,6 @@ class GenerationResult:
 def generate_object(app, scout, *, name: str, name_control: str, submit_control: str,
                     phases: Sequence[Phase], output_fields: Mapping[str, ObjectField],
                     target: str, failures: Sequence[str] = (), timeout_ms: int = 60000) -> GenerationResult:
-    """Submit exactly once, wait for declared business phases, and preserve observed output.
-
-    The calling case binds confirmed fields with case.data.bind and decides which original
-    expectation to check. A failed wait does not trigger another submission or a new account.
-    """
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Generation requires an explicit name for this run")
     if not name_control or not submit_control or not output_fields or len(output_fields) > 20:

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline Web interaction and routing contracts; no browser is launched."""
 from __future__ import annotations
 
 import sys
@@ -65,7 +64,7 @@ def check_drag_release() -> None:
             playwright_executor._mouse_drag(
                 page, (10, 20), (30, 40), duration_ms=0, steps=2 if failure else 0
             )
-        except BaseException as exc:  # cancellation intentionally covers BaseException cleanup
+        except BaseException as exc:
             caught = exc
         if failure is None:
             assert caught is None
@@ -382,7 +381,6 @@ def check_url_and_forward() -> None:
             self.listeners.remove((name, callback))
 
         def go_forward(self, **kwargs):
-            # A no-op is intentionally not a successful navigation.
             return None
 
     class Hub:

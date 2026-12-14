@@ -1,4 +1,3 @@
-"""Explicit runtime values and missing-input evidence. No recovery policy."""
 from __future__ import annotations
 import hashlib
 import random
@@ -63,16 +62,6 @@ class CaseData:
 
     def generate(self, kind, *, seed=0, version="v1", locale="zh-CN",
                  namespace="", unique=False, **options):
-        """Generate a replayable synthetic input without creating business data.
-
-        The same kind/version/seed/locale/namespace/unique call sequence produces
-        the same value for the same generator version and call order; values are
-        not promised to match across Python runtime versions. Unique mode binds
-        the first explicit namespace to this CaseData instance. Later unique calls
-        may omit the namespace, while a different namespace is blocked. Callers
-        must inject a run-unique namespace on the first unique call.
-        Evidence records metadata, length and SHA-256, never the generated value.
-        """
         self._case._guard()
         from mino_scout.runtime.script_contract import ScriptAbort
 

@@ -1,4 +1,3 @@
-"""Case-local OTP telemetry. Receipts contain no mailbox, credential, UID or code."""
 from __future__ import annotations
 
 import hashlib
@@ -28,7 +27,6 @@ def case_lock(case):
 
 
 def snapshot(case, request=None):
-    """Read the latest request without a guard, mailbox access or token consumption."""
     if request is not None and not isinstance(request, str):
         return {'state': 'unavailable'}
     with case_lock(case):
@@ -108,14 +106,11 @@ class Progress:
             try:
                 recorder.store.update_metadata(recorder.task_id, recorder.attempt_id, {'otp_wait': data})
             except Exception:
-                # Telemetry cannot mask cancellation or a sealed-record outcome.
                 pass
 
     def start(self):
         self.publish(True)
         def heartbeat():
-            # 心跳按上一次发布时刻计时；固定 1.0s 等待会在边界上被 publish 的
-            # 最小间隔丢弃，把首条进度推到 2s 之后。
             while True:
                 with self._lock:
                     wait = max(0.0, 1.0 - (time.monotonic() - self._last))

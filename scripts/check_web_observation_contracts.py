@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline event/correlation/record contracts; never launches a target or browser."""
 from __future__ import annotations
 
 import json
@@ -66,7 +65,7 @@ def check():
     context, page, obs, records = setup()
     old = request(context, page)
     exp = obs.register(method="POST", path="/api/orders", capture_fields=["code"])
-    response(context, old)  # An old in-flight request cannot satisfy a new action.
+    response(context, old)
     response(context, request(context, page, "https://example.test/api/orders-old"))
     foreign = Page(context)
     context.emit("page", foreign)
@@ -83,7 +82,7 @@ def check():
     page.rounds = [lambda: response(context, request(context, page)),
                    lambda: response(context, request(context, page), status=202)]
     data = obs.wait(exp.id, timeout_ms=100)
-    assert data["status"] == 202  # Matches survive separate event-loop rounds.
+    assert data["status"] == 202
     assert data["body"]["reason"] == "capture_fields_required"
 
     exp = obs.register(path="/api/orders")
@@ -145,8 +144,6 @@ def check():
     else:
         raise AssertionError("overflow was hidden")
     assert exp.id not in obs.expectations
-    # Exercise the actual executor boundary: runtime identity must not be sent
-    # as an unexpected keyword to the observer registration method.
     from mino_scout.executors import playwright_executor as executor_module
     from mino_scout.executors.base import DeviceRef, ExecutorContext
     from mino_scout.schemas import PlanEvent
@@ -169,7 +166,6 @@ def check():
     finally:
         executor_module.get_hub = original_hub
 
-    # Actual Scout persistence in an isolated temporary record store.
     from mino_scout.runtime.records import RecordStore, Recorder
     with tempfile.TemporaryDirectory() as folder:
         store = RecordStore(Path(folder))

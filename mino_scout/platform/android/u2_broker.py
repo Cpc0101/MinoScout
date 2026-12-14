@@ -1,4 +1,3 @@
-"""The Scout supervisor owns one UiAutomation lane and SDK session per ADB serial."""
 from __future__ import annotations
 
 import errno
@@ -67,7 +66,6 @@ def _owner_root():
 
 
 def _owner_lease(serial):
-    # Hold the fd until the owner process exits, including the SDK's atexit teardown.
     root = _owner_root()
     fd = None
     try:
@@ -110,7 +108,6 @@ class _Sdk:
         self._send_once = _jsonrpc_call
 
     def click_once(self, device, x, y, timeout):
-        # Device.click/Device.jsonrpc would transparently recover and replay on HTTPError.
         return self._send_once(device._dev, device._device_server_port, "click", [x, y], timeout, False)
 
 
@@ -147,7 +144,6 @@ class UiAutomationBroker:
         if not _is_live(live, deadline):
             raise UiAutomationFault(_STOPPED)
         with self._lock:
-            # Stop proof observes work under this lock after marking the job closed.
             if not _is_live(live, deadline):
                 raise UiAutomationFault(_STOPPED)
             lane = self._lanes.setdefault(serial, _Lane())
@@ -202,8 +198,6 @@ class UiAutomationBroker:
             error = UiAutomationFault(_UNKNOWN if work.started else "android_uiautomation_read_failed",
                                       "unknown" if work.started else "no")
             if not work.started:
-                # A second Device would register another atexit stop for the same serial.
-                # Explicit reads can recover through the original pinned SDK session.
                 lane.read_failed = lane.device is not None
                 lane.captures.clear()
         finally:
@@ -263,7 +257,6 @@ class UiAutomationBroker:
             return {"ok": True}
         xml = lane.device.dump_hierarchy(compressed=False)
         try:
-            # Validate the observation before it can lift a prior write fence.
             if (not isinstance(xml, str) or len(xml.encode("utf-8")) > MAX_XML_BYTES
                     or "<!DOCTYPE" in xml
                     or len(json.dumps(xml, ensure_ascii=False).encode()) > _MAX_REPLY_BYTES - 256):
@@ -304,7 +297,6 @@ class WorkerUiClient:
         self._next_request_id = 1
 
     def _read(self):
-        # A partially transferred XML frame must not keep the caller past its deadline.
         try:
             while True:
                 self._replies.put(json.loads(self.pipe.recv_bytes(_MAX_REPLY_BYTES)))
@@ -355,7 +347,7 @@ class WorkerUiClient:
                     break
             except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
                 pass
-            self._failed = True  # No second send on a possibly desynchronized pipe.
+            self._failed = True
             raise UiAutomationFault(_IPC, "unknown" if op == "click" else "no")
         finally:
             self._lock.release()

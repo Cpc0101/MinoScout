@@ -1,4 +1,3 @@
-"""Per-account wakeup keys; the task SQLite outbox owns payloads and ACKs."""
 from __future__ import annotations
 
 import sqlite3
@@ -53,7 +52,6 @@ class PendingIndex:
             select = "SELECT task_id,attempt_id FROM pending"
             if after is None:
                 return db.execute(select + order, (limit,)).fetchall()
-            # Read both halves from the same rotation snapshot, then release before opening any shard.
             db.execute("BEGIN")
             rows = db.execute(select + " WHERE (task_id,attempt_id)>(?,?)" + order, (*after, limit)).fetchall()
             if len(rows) < limit:

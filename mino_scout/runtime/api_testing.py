@@ -1,4 +1,3 @@
-"""Bounded HTTP execution with frozen response observations and no write retries."""
 from __future__ import annotations
 
 import hashlib
@@ -144,7 +143,6 @@ class ApiExpectation:
         from jsonschema.exceptions import SchemaError
         if not isinstance(schema, dict):
             _abort(self._response._api.case, 'api_schema_invalid', 'JSON Schema 必须是对象')
-        # Remote references would create unrecorded network traffic and leak response data.
         pending = [schema]
         while pending:
             item = pending.pop()
@@ -293,7 +291,7 @@ class CaseApi:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         try:
             data = __import__('json').loads(raw)
-            scrub(data)  # Register returned credential fields before later assertions/notes.
+            scrub(data)
         except (ValueError, UnicodeError):
             data = None
         fields = {path: {'found': found, 'value': scrub(value)} for path in capture_fields
@@ -343,5 +341,4 @@ def _network_event(case, kind, data):
     try:
         case._recorder.append(kind, data)
     except Exception:
-        # Evidence failures cannot turn a completed write into a retry.
         case._network_evidence_gaps = getattr(case, '_network_evidence_gaps', 0) + 1

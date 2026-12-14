@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Isolated local-library smoke. No object storage and no network."""
 import hashlib
 import sys
 import tempfile

@@ -1,4 +1,3 @@
-"""Offline Android ownership, transport, and executor checks."""
 from __future__ import annotations
 
 import json
@@ -314,7 +313,6 @@ def sdk_single_post():
             raise AssertionError("transport was expected to lose its acknowledgement")
     assert requests == [("POST", "/jsonrpc/0", {"jsonrpc": "2.0", "id": 1, "method": "click", "params": [3, 5]})]
 
-    # The same pinned SDK object may recover a read; the guarded click never calls this wrapper.
     sequence = []
     dev._debug = False
     dev.stop_uiautomator = lambda: sequence.append("stop")

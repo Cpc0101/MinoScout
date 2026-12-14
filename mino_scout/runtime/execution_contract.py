@@ -1,4 +1,3 @@
-"""Frozen admission and runtime evidence; input literals are never observations."""
 from __future__ import annotations
 
 import ast

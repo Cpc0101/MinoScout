@@ -1,13 +1,3 @@
-"""mino-scout 命令行。
-
-    mino-scout                                 服务在跑 → 公开 status；否则尝试拉起服务
-    mino-scout run                             常驻（launchd / systemd 用）
-    mino-scout probe                           只探测 manifest，不连 Nexus
-    mino-scout status | stop | start
-    mino-scout configure nexus-url <origin>    只改 Nexus 地址（token 由 Nexus REGISTER 下发）
-
-`probe` 子命令是部署新节点时的第一步（docs/DEVICE_SETUP.md §7）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -30,7 +20,6 @@ TAG = "CLI"
 
 def build_core() -> ScoutCore:
     from mino_scout.core import ScoutCore
-    """按本机实际情况装配 executor。"""
     from mino_scout.executors.api_executor import ApiExecutor
     executors: dict = {"api": ApiExecutor()}
 
@@ -108,8 +97,6 @@ def cmd_heavy_deps() -> int:
         return 1
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out.get("ok") else 1
-
-
 
 
 def cmd_update(argv: list[str]) -> int:
@@ -253,7 +240,6 @@ def _os_getpid() -> int:
 
 
 def cmd_check(argv: list[str]) -> int:
-    """Statically check source and dependencies; errors and actionable warnings return 1."""
     from pathlib import Path
 
     from mino_scout.runtime.script_check import check_repo
@@ -493,7 +479,6 @@ def main(argv: list[str] | None = None) -> int:
         from mino_scout.tools.keep_alive.process_control import run_argv
         from mino_scout.tools.update.fixed_update import startup_allowed
         if not startup_allowed():
-            # A managed crash-loop must not contend with the fixed helper.
             return 0
         code = supervise(run_argv(), config_dir() / "logs", capture_parent=True)
         return 0 if code == 3 and not startup_allowed() else code
@@ -507,7 +492,6 @@ def main(argv: list[str] | None = None) -> int:
     configure_proxy_bypass()
 
     raw = list(argv) if argv is not None else sys.argv[1:]
-    # Parse zero-argument commands before any lifecycle dispatch or environment gate.
     if raw and raw[0] in {'identity', 'status', 'stop', 'heavy-deps', 'run', 'start', 'probe', 'worker-check', 'service-run'}:
         parser = argparse.ArgumentParser(prog=f"mino-scout {raw[0]}")
         try:
@@ -637,7 +621,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _legacy_argparse_entry(argv: list[str] | None = None) -> int:
-    """保留 --help 文案。"""
     from mino_scout.config import config_path
 
     ap = argparse.ArgumentParser(

@@ -1,7 +1,3 @@
-"""Web 分辨率配置与输入规范化。
-
-对外只使用 canonical 值；尺寸只在这里解释，避免调用方各写一份字面量。
-"""
 from __future__ import annotations
 
 import re
@@ -39,7 +35,6 @@ _OPTIONS = "720P、1080P（兼容 1K）、2K、3K/4K，或尺寸 1280x720、1920
 
 
 def normalize_web_resolution(value: Any = "") -> str:
-    """把展示名、canonical 值或尺寸字符串归一化为 canonical 分辨率。"""
     raw = str(value or "").strip()
     if not raw:
         return DEFAULT_WEB_RESOLUTION

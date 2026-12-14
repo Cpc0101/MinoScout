@@ -1,4 +1,3 @@
-"""Strict browser URL and origin helpers shared by auth and execution."""
 from __future__ import annotations
 
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -16,7 +15,6 @@ def _validate_text(value: str, *, code: str = "web_uri_invalid") -> str:
 
 
 def parse_http_url(value: str, *, code: str = "web_uri_invalid"):
-    """Parse an HTTP(S) URL without user info; malformed ports are rejected too."""
     text = _validate_text(str(value or ""), code=code)
     try:
         parsed = urlsplit(text)
@@ -27,14 +25,12 @@ def parse_http_url(value: str, *, code: str = "web_uri_invalid"):
         raise ValueError(code)
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(code)
-    # A missing scheme separator or an authority hidden in a path is not a URL.
     if not parsed.netloc or parsed.netloc.startswith(":") or parsed.hostname.endswith("."):
         raise ValueError(code)
     return parsed, port
 
 
 def origin(url: str) -> str:
-    """Canonical HTTP origin: scheme + lowercase host + effective port."""
     parsed, port = parse_http_url(url, code="web_auth_origin_invalid")
     host = parsed.hostname.lower()
     if ":" in host:
@@ -44,13 +40,11 @@ def origin(url: str) -> str:
 
 
 def validate_page_url(url: str) -> str:
-    """Validate a current page URL before comparing or navigating from it."""
     parsed, _ = parse_http_url(url, code="web_uri_invalid")
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, parsed.fragment))
 
 
 def resolve_uri(base: str, uri: str) -> str:
-    """Resolve a relative URL within the current HTTP origin."""
     base_v = validate_page_url(base)
     uri_v = _validate_text(str(uri or ""))
     target = urljoin(base_v, uri_v)
@@ -69,7 +63,6 @@ def same_entry_url(actual: str, expected: str) -> bool:
 
 
 def normalize_goto_url(value: str) -> str:
-    """Normalize a user-entered HTTP(S) target while retaining strict validation."""
     text = str(value or "").strip()
     if not text:
         return ""

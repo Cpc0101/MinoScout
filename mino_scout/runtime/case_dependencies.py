@@ -1,4 +1,3 @@
-"""Reachable Python imports plus conservative data dependencies, without imports."""
 from __future__ import annotations
 
 import ast
@@ -65,13 +64,6 @@ def _requirement_of(script_path):
 
 
 def _requirement_findings(files, requirement):
-    """Check the whole requirement, not just the dispatched script's dependencies.
-
-    Admission runs before any device action. A single script can be correct while
-    its sibling scripts read another sheet, another full-table hash, or fork the
-    same requirement into an environment-specific directory. Those failures are
-    only visible across the requirement's files.
-    """
     import ast
     import tempfile
     from dataclasses import asdict

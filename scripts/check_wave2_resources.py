@@ -1,4 +1,3 @@
-"""Durable corrupted-shard isolation, fresh Android recovery and desktop spawn handoff."""
 from __future__ import annotations
 
 import multiprocessing

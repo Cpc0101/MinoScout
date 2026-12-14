@@ -1,11 +1,3 @@
-"""Static case-isolation checks for MinoScout script repositories.
-
-Every case file must directly own its business flow. Shared ``flows`` and
-``scripts`` modules may provide mechanisms or pure calculations, but must not
-dispatch cases, receive the whole ``case`` object, or emit Nexus business
-events. These checks only parse source code; they never import or execute the
-repository under test.
-"""
 from __future__ import annotations
 
 import ast
@@ -52,7 +44,6 @@ def _is_nexus_business_call(call: ast.Call) -> bool:
 
 
 def _direct_nexus_calls(node: ast.AST) -> list[ast.Call]:
-    """Collect case.nexus calls directly under node, excluding nested defs/lambdas."""
     calls: list[ast.Call] = []
 
     class Visitor(ast.NodeVisitor):
@@ -83,7 +74,6 @@ def _string_literals(tree: ast.AST) -> Iterable[tuple[str, int]]:
 
 
 def _imported_shared_helpers(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """Return local helper names and module aliases imported from flows/scripts."""
     helpers: set[str] = set()
     module_aliases: set[str] = set()
     shared_prefixes = tuple(directory + "." for directory in SHARED_DIRS)
@@ -137,7 +127,6 @@ def _call_has_case_id(call: ast.Call, case_keys: set[str]) -> bool:
 
 
 def _run_has_direct_stop(run: ast.AST) -> bool:
-    """Detect an explicit blocked/fail path directly inside run(case)."""
     found = False
 
     class Visitor(ast.NodeVisitor):
@@ -207,8 +196,6 @@ def _run_signature_issue(run: ast.FunctionDef | ast.AsyncFunctionDef) -> str | N
 def _check_case_file(path: Path, tree: ast.Module, case_keys: set[str]) -> list[Finding]:
     findings: list[Finding] = []
 
-    # ``path`` is absolute. The caller rewrites paths relative to the repository
-    # root after all findings are collected.
     def add(line: int, message: str) -> None:
         findings.append((str(path), line, "case_isolation", message, "error"))
 
@@ -240,7 +227,6 @@ def _check_case_file(path: Path, tree: ast.Module, case_keys: set[str]) -> list[
         add(run.lineno, "run(case) does not directly call case.nexus.check() or define a case-local blocked/fail path")
 
     direct_call_ids = {id(call) for call in direct_calls}
-    # Case lifecycle hooks may emit diagnostic notes, never business steps or assertions.
     for hook in tree.body:
         if isinstance(hook, ast.FunctionDef) and hook.name in {'pretest', 'posttest'}:
             direct_call_ids.update(id(call) for call in _direct_nexus_calls(hook) if _dotted_name(call.func) == 'case.nexus.note')
@@ -303,7 +289,6 @@ def _check_shared_file(path: Path, tree: ast.Module, case_keys: set[str]) -> lis
 
 
 def validate_case_isolation(root: Path, trees: dict[Path, ast.Module]) -> list[Finding]:
-    """Return case-isolation findings using the common check finding tuple."""
     root = Path(root).resolve()
     case_paths = sorted(
         path

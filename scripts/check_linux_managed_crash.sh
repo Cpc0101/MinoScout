@@ -12,7 +12,6 @@ docker build --quiet -t "$image" - <<'DOCKER'
 FROM debian:bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd dbus python3 python3-psutil
 DOCKER
-# The private cgroup mount must be remountable under the runner Docker profile.
 container=$(docker run --detach --network=none --cgroupns=private --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --tmpfs /run \
   -v "$root/mino_scout:/src/mino_scout:ro" -v "$root/scripts:/src/scripts:ro" -w /src "$image" \
   sh -ec 'mount -o remount,rw /sys/fs/cgroup; exec /lib/systemd/systemd --system --unit=basic.target')

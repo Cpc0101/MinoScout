@@ -1,11 +1,3 @@
-"""本机守护进程的 pid / status / stop。
-
-Studio 和运维都走这三件事，不要再让人去 `launchctl unload`。
-`run` 在 `scout.lock` 上 flock 后写 pid 再 dial Nexus，避免 kickstart 与旧进程双 REGISTER；
-`status` 看进程在不在；`stop` 发 SIGTERM，Scout 自己发
-`EXECUTE node.shutting_down` 再退出。macOS LaunchAgent、Linux systemd 与 Windows
-Scheduled Task 都会在启动前检查并修复服务定义；正常退出不会被拉起来。
-"""
 from __future__ import annotations
 
 import json
@@ -34,7 +26,6 @@ def pid_path() -> Path:
 
 
 def lock_path() -> Path:
-    """`mino-scout run` 单实例锁；持有期间才允许 dial Nexus。"""
     return config_dir() / "scout.lock"
 
 
@@ -162,12 +153,10 @@ _RUN_LOCK_HELD = False
 
 
 def run_lock_held() -> bool:
-    """本进程正持有单实例锁；旧 Scout 进程存活时不可能为真。"""
     return _RUN_LOCK_HELD
 
 
 def daemon_lock_idle() -> bool:
-    """Probe the same OS lock as daemon_run_lock without writing a new holder PID."""
     if run_lock_held():
         return False
     try:
@@ -181,7 +170,6 @@ def daemon_lock_idle() -> bool:
 
 @contextmanager
 def daemon_run_lock(*, stale_wait_sec: float = _STALE_LOCK_WAIT_SEC) -> Iterator[bool]:
-    """Yield True 表示已取得 flock，可 dial Nexus；False 时调用方应直接退出 run。"""
     global _RUN_LOCK_HELD
     hold = _RunLockHold()
     ok, msg = hold.try_acquire(stale_wait_sec=stale_wait_sec)
@@ -215,12 +203,10 @@ def pid_alive(pid: int) -> bool:
     except OSError:
         return False
     if os.name == "posix":
-        # 僵尸 / 复用：/proc 不存在就当死了（Linux）；macOS kill(0) 已够用
         proc = Path(f"/proc/{pid}")
         if proc.exists() and proc.is_dir():
             try:
                 stat = (proc / "stat").read_text(encoding="utf-8")
-                # state Z = zombie
                 parts = stat.split()
                 if len(parts) > 2 and parts[2] == "Z":
                     return False
@@ -230,7 +216,6 @@ def pid_alive(pid: int) -> bool:
 
 
 def public_status() -> dict[str, Any]:
-    """不含 token 明文，供裸 `mino-scout` 默认输出。"""
     st = collect_status()
     st.pop("has_token", None)
     return st
@@ -249,7 +234,6 @@ def _service_argv() -> tuple[Path, list[str]]:
 
 
 def _service_environment() -> dict[str, str]:
-    """Environment needed by a login-launched Scout, including frozen TLS CAs."""
     prefix = config_dir()
     environment = {
         "MINO_SCOUT_HOME": str(prefix),
@@ -314,7 +298,6 @@ def _launch_agent_payload() -> dict[str, Any]:
 
 
 def ensure_launch_agent() -> tuple[Path, bool]:
-    """Create or repair the per-user macOS LaunchAgent before starting Scout."""
     path = launch_agent_path()
     payload = _launch_agent_payload()
     (config_dir() / "logs").mkdir(parents=True, exist_ok=True)
@@ -322,7 +305,6 @@ def ensure_launch_agent() -> tuple[Path, bool]:
 
 
 def systemd_unit_path() -> Path:
-    """Per-user on normal Linux installs, system-wide only when Scout runs as root."""
     if os.geteuid() == 0:
         return Path("/etc/systemd/system") / _SYSTEMD_UNIT_NAME
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
@@ -414,7 +396,6 @@ def _windows_startup_text(launcher: Path) -> str:
 
 
 def ensure_windows_autostart() -> tuple[str, bool]:
-    """Register a per-user logon task; retain Startup-folder fallback on failure."""
     import base64
     import subprocess
 
@@ -460,7 +441,6 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Se
 
 
 def try_start_service(*, wait_sec: float = 4.0) -> int:
-    """拉起平台服务；启动前自动创建或修复对应服务的启动定义。"""
     import subprocess
     import sys
 
@@ -603,14 +583,12 @@ def collect_status() -> dict[str, Any]:
     }
     from mino_scout.config import runtime_identity
     out["configured_identity"] = runtime_identity()
-    # A status command describes itself separately from the live daemon.
     out["running_identity"] = side.get("runtime_identity") if running else None
     from mino_scout.tools.keep_alive.runtime_sidecar import connection_status, read_update_status
     out["connection"] = connection_status(side, running=running)
     update = read_update_status()
     if update:
         out["update"] = update
-    # 与旧 Studio / 脚本兼容：三字段与 version 对齐，避免 0.1.42 vs 0.1.43 混显。
     canon = str(out.get("version") or "")
     out["app_semver"] = canon
     out["reported_version"] = canon
@@ -631,7 +609,6 @@ def collect_status() -> dict[str, Any]:
 
 
 def schedule_reexec(*, delay_sec: float = 1.5) -> dict[str, Any]:
-    """向后兼容：委托 reexec_spawn（热更后请优先 import reexec_spawn）。"""
     from importlib import import_module
 
     return import_module("mino_scout.tools.update.reexec_spawn").schedule_reexec(delay_sec=delay_sec)
@@ -652,8 +629,6 @@ def request_stop(*, timeout_sec: float = 15.0) -> dict[str, Any]:
         import subprocess
 
         try:
-            # Suppress the service manager's restart policy before a forced
-            # stop; killing only the child can relaunch a launchd KeepAlive job.
             try:
                 request_local_stop(pid)
             except (OSError, psutil.Error):

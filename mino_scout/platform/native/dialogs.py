@@ -1,4 +1,3 @@
-"""Exact native owner/window/text/button matching, using captured AX/UIA tokens."""
 from __future__ import annotations
 
 import base64

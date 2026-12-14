@@ -1,4 +1,3 @@
-"""Restart the same installed Scout after its current process exits."""
 from __future__ import annotations
 
 import base64
@@ -67,7 +66,6 @@ Start-Process -FilePath {literal(argv[0])} -ArgumentList {literal(subprocess.lis
 
 
 def restart_service(kind: str, old_pid: int, old_created: float, delay: float) -> int:
-    """Run outside the managed service's cgroup and wait for the exact old child."""
     from mino_scout.tools.keep_alive.supervisor import saved_supervisor, wait_process
     from mino_scout.tools.keep_alive.process_control import stop_requested_for
 

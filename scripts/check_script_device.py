@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable driver-boundary smoke with synthetic channels, images and app identities."""
 from __future__ import annotations
 
 import os

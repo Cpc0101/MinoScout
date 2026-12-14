@@ -1,9 +1,3 @@
-"""Explicit owner-authorized portable configuration, never a heartbeat payload.
-
-The archive contains credentials (base64 is transport encoding, not encryption).
-Only catalog fields and the documented CLI application config are portable;
-machine-bound OAuth sessions must be authorized again on the target machine.
-"""
 from __future__ import annotations
 
 import base64
@@ -76,7 +70,7 @@ def validate(raw):
 
 
 def import_config(node_id, raw):
-    entries = validate(raw)  # Entire archive validated before any write.
+    entries = validate(raw)
     from mino_scout.plugins.install import acquire_plugin
     from mino_scout.plugins.secret_store import account_name, put_secret, delete_secret
     with ExitStack() as stack:

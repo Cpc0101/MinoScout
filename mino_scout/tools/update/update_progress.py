@@ -1,4 +1,3 @@
-"""节点自更新进度（线程安全）。供 transport 上报 node.update_progress。"""
 from __future__ import annotations
 
 import threading

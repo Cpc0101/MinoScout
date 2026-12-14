@@ -1,7 +1,3 @@
-"""运行版本固定于进程启动；磁盘版本用于说明重启后将加载的代码。
-
-源码只读取当前模块所在的源码目录，不能把另一份安装的版本当作源码版本。
-"""
 from __future__ import annotations
 
 import re
@@ -14,7 +10,6 @@ _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+([\-+].*)?$")
 
 
 def stamp_scout_version_in_core(text: str, semver: str) -> str:
-    """旧包仍可能把版本写在 core.py。新包不再改这个文件。"""
     ver = str(semver or "").strip().lstrip("v")
     if not ver:
         return text
@@ -24,7 +19,6 @@ def stamp_scout_version_in_core(text: str, semver: str) -> str:
 
 
 def layer_app_semver(layers: dict[str, str] | None) -> str:
-    """layers.txt 的 app 指纹；仅当形如 semver 时当作版本号。"""
     key = str((layers or {}).get("app") or "").strip()
     if key and _SEMVER_RE.match(key):
         return key
@@ -60,7 +54,6 @@ def _read_version_file(path: Path) -> str:
 
 
 def read_app_semver() -> str:
-    """当前 app 层 VERSION。旧安装仍可能只在 core.py 里写着 SCOUT_VERSION。"""
     for path in _core_py_candidates():
         found = _read_version_file(path.with_name("VERSION"))
         if found:
@@ -80,19 +73,16 @@ def read_app_semver() -> str:
 
 
 def imported_scout_version() -> str:
-    """本进程启动时 import 进内存的 semver（未必等于磁盘）。"""
     from mino_scout.core import SCOUT_VERSION
 
     return SCOUT_VERSION
 
 
 def report_scout_version() -> str:
-    """上报当前进程已加载的版本；磁盘版本只在本地安装状态中展示。"""
     return imported_scout_version()
 
 
 def runtime_version_facts() -> dict[str, Any]:
-    """同时报告运行版本和本地源码版本，不用磁盘版本重标记旧进程。"""
     from mino_scout.config import development
 
     source = development()
@@ -112,11 +102,6 @@ def resolve_status_versions(
     sidecar: dict[str, Any] | None = None,
     running: bool = False,
 ) -> dict[str, Any]:
-    """`mino-scout status` 唯一版本真源：磁盘 app 层 SCOUT_VERSION。
-
-    config.version / layers.app 只在磁盘读不到时作回退；若 layers 与磁盘 semver 不一致，
-    标记 install_skew（常见于 app 层指纹已写但 core.py 未随包更新）。
-    """
     from mino_scout.tools.update.stale_process import read_disk_app_semver
 
     disk = read_disk_app_semver() or read_app_semver()
@@ -153,7 +138,6 @@ def resolve_status_versions(
 
 
 def needs_process_reload(*, app_layer_key: str = "") -> bool:
-    """磁盘 app 层或 layers 指纹与内存 import 不一致 → 必须 reexec。"""
     imp = imported_scout_version()
     disk = read_app_semver()
     key = str(app_layer_key or "").strip()

@@ -1,4 +1,3 @@
-"""Disposable submit/spawn/debug-fragment check with no network or device actions."""
 from __future__ import annotations
 
 import gc
@@ -54,7 +53,6 @@ def run() -> int:
                     req = P.Execute(run_id=ident, step_idx=0, sn=payload.sn, platform=platform,
                         capability_id='script.submit', params=asdict(payload),
                         device_hint={'app_key': 'fixture'})
-                    # submit returns before spawn unpickles: only manager-owned handles may survive.
                     manager.submit(req)
                     row = _wait(lambda: store.status(ident, ident),
                         lambda row: row.get('debug_state') == 'ready' or row.get('sealed'))

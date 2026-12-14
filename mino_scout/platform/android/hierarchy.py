@@ -1,25 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""UI 层级采集与锚点解析（S0b）。
-
-为什么需要
-----------
-现引擎让决策 VLM 每步直出绝对坐标，实测同一个按钮会给出七种坐标
-（`455,2094 → 450,2081 → 462,2094 → 456,2086 …`，见 docs/plan-review-and-industry-comparison.md §3.5）。
-后果：① 震荡检测要求 `str(params)` 全等，永久失效；② 动作轨迹无法复用。
-
-改法：模型给**语义锚点**（resource_id / text / content_desc），执行侧用 UI 层级把它
-解析成精确坐标。节点模式不使用旧坐标；显式坐标模式不按文案改点。
-
-成本与来源（实测，结论改过一次）
---------------------------------
-起初用 `adb shell uiautomator dump`，实测 **2.2s**，且在**动画页面上直接失败**
-（`ERROR: could not get idle state.` —— 它死等 idle，而造物相机社区页卡片一直在动，
-三次全失败）。改用 uiautomator2 后：首次连接 745ms，**连接复用后单次约 35ms**，
-且动画页面能正常 dump。
-
-层级操作由同一个设备所有者执行。失败不切换到另一套 UiAutomation，也不复用旧层级。
-"""
 from __future__ import annotations
 
 import re
@@ -32,7 +11,6 @@ from mino_scout.platform.android.u2_broker import BROKER, MAX_SECONDS, UiAutomat
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
-# A script subprocess never opens a local SDK connection.
 _WORKER_CLIENT: WorkerUiClient | None = None
 
 
@@ -97,7 +75,6 @@ class UiNode:
 
     @property
     def rid_short(self) -> str:
-        """去掉包名前缀的 resource-id（模型常只给后半段）。"""
         return self.resource_id.split("/", 1)[-1] if self.resource_id else ""
 
     def label(self) -> str:
@@ -139,9 +116,6 @@ class UiDump:
         return len(self.nodes)
 
 
-# ---------- 采集 ----------
-
-
 def dump_ui_nodes(
     serial: str,
     *,
@@ -149,7 +123,6 @@ def dump_ui_nodes(
     force_fresh: bool = False,
     for_write: bool = False,
 ) -> UiDump:
-    """Read from the owning supervisor; no process-local hierarchy is reused."""
     del force_fresh
     started = time.monotonic()
     try:
@@ -169,7 +142,6 @@ def dump_ui_nodes(
 
 
 def invalidate_cache(serial: str = "") -> None:
-    # Kept for callers that used to invalidate a process-local hierarchy cache.
     del serial
 
 
@@ -221,16 +193,14 @@ def _parse_xml(xml_text: str) -> UiDump:
     return UiDump(ok=True, nodes=nodes)
 
 
-# ---------- 锚点解析 ----------
-
 _MATCH_ORDER = (
-    "resource_id",       # 最稳
+    "resource_id",
     "resource_id_short",
     "text",
     "content_desc",
     "text_contains",
     "content_desc_contains",
-    "class",             # 内容型控件/无文字按钮：只按控件类型命中
+    "class",
 )
 
 
@@ -254,10 +224,6 @@ def _norm(s: Any) -> str:
 
 
 def _clickable_target(node: UiNode, max_up: int = 4) -> Optional[UiNode]:
-    """返回该节点本身或最近的可点击祖先；都不可点击则 None。
-
-    文本节点常包在可点击父容器里（点父容器才有效），所以要往上找。
-    """
     cur: Optional[UiNode] = node
     hops = 0
     while cur is not None and hops <= max_up:
@@ -276,18 +242,6 @@ def resolve_target(
     index: Optional[int] = None,
     require_unique: bool = False,
 ) -> Optional[AnchorMatch]:
-    """按优先级把语义锚点解析成节点。
-
-    target 支持键：resource_id / text / content_desc（可同时给，按优先级逐个尝试）。
-    index 给了就按屏幕顺序取第 N 个命中（0 起），默认 None 走面积/可点击规则。
-
-    同一优先级命中多个时的挑选规则（顺序很重要）：
-      1. **先按可点击性分层** —— 只在"自身或祖先可点击"的候选里挑。
-         实测踩过的坑：`content_desc="社区"` 同时命中顶部标题(121,220, 不可点击)
-         与底栏 Tab(233,2494)；若先按面积挑会选中标题，点下去毫无效果
-         —— 这正是"点击成功但界面无变化"那类假动作的来源。
-      2. 同层内取**面积最小**的（最具体的那个）。
-    """
     if not nodes or not isinstance(target, dict):
         return None
 
@@ -305,7 +259,6 @@ def resolve_target(
         return AnchorMatch(node=chosen, matched_by="bound_exact", candidates=1, clickable_candidates=1 if chosen.clickable else 0)
     usable = [n for n in nodes if n.enabled and n.area > 0]
     if cls:
-        # 按控件类型收窄：内容型控件（列表卡片、贴图按钮）只靠类型就能圈定。
         same = [n for n in usable if cls == _norm(n.cls) or cls == _norm(n.cls.split(".")[-1])]
         if same:
             usable = same
@@ -317,7 +270,6 @@ def resolve_target(
             return None
         total = len(cands)
         if index is not None:
-            # 调用方要第几个就取第几个：列表卡片、同名重复项都按屏幕顺序排。
             seq = ordered(cands)
             pos = int(index) if int(index) >= 0 else total + int(index)
             if pos < 0 or pos >= len(seq):
@@ -326,14 +278,12 @@ def resolve_target(
             return AnchorMatch(node=chosen, matched_by=f"{how}#{index}", candidates=total,
                                clickable_candidates=total)
         if prefer_clickable:
-            # 映射到"实际可点的那个节点"，只保留能点的候选
             actionable = [(c, _clickable_target(c)) for c in cands]
             actionable = [(c, t) for c, t in actionable if t is not None]
             if actionable:
                 _, chosen = min(actionable, key=lambda pair: pair[1].area)
                 return AnchorMatch(node=chosen, matched_by=how, candidates=total,
                                    clickable_candidates=len(actionable))
-            # 一个都不可点击：仍返回最小者，但标记出来供审计
             chosen = min(cands, key=lambda n: n.area)
             return AnchorMatch(node=chosen, matched_by=how, candidates=total,
                               clickable_candidates=0)
@@ -354,7 +304,6 @@ def resolve_target(
         elif how == "content_desc_contains" and desc:
             got = pick([n for n in usable if desc in _norm(n.content_desc)], how)
         elif how == "class" and cls:
-            # 只给控件类型时（列表卡片、无文字贴图按钮）按类型命中。
             got = pick([n for n in usable if cls == _norm(n.cls) or cls == _norm(n.cls.split(".")[-1])], how)
         else:
             got = None
@@ -373,7 +322,6 @@ def _bottom_tab_nodes(nodes: list[UiNode], *, floor_ratio: float = 0.72) -> list
 
 
 def resolve_bottom_tab_text(nodes: list[UiNode], label: str) -> Optional[AnchorMatch]:
-    """底栏区域：精确未命中时用 contains 匹配 Tab 文案（Nexus 已映射真实 Tab 名）。"""
     text = _norm(label)
     if not text or not nodes:
         return None
@@ -411,7 +359,6 @@ def resolve_anchor_between(
     left: str,
     right: str,
 ) -> Optional[AnchorMatch]:
-    """双锚点之间的槽位（无文案图标 Tab）。left/right 可为空表示贴边。"""
     if not nodes:
         return None
     left_n = str(left or "").strip()
@@ -457,7 +404,6 @@ def resolve_anchor_between(
 
 
 def has_target(params: dict[str, Any]) -> bool:
-    """params 里是否带了可用的语义锚点。"""
     t = (params or {}).get("target")
     if not isinstance(t, dict):
         return False
@@ -466,7 +412,6 @@ def has_target(params: dict[str, Any]) -> bool:
 
 
 def lift_text_anchor(params: dict[str, Any]) -> dict[str, Any]:
-    """把 selector_text / description / 字符串 target 提升为 params.target。"""
     p = dict(params or {})
     raw_target = p.get("target")
     if isinstance(raw_target, str) and raw_target.strip():
@@ -500,11 +445,6 @@ def snap_point(
     *,
     slop: int = 96,
 ) -> Optional[tuple[int, int, dict[str, Any]]]:
-    """把落点吸到真正可点的控件中心。
-
-    模型给的底栏坐标经常偏下（落到手势条），`input tap` 仍返回 0。
-    点在控件内部 → 取面积最小的那个；否则在正下方 slop 像素内找同 x 列的 Tab。
-    """
     if not nodes:
         return None
     inside: list[UiNode] = []
@@ -528,20 +468,12 @@ def snap_point(
 
 
 def click_xy(serial: str, x: int, y: int, *, observation="", live=lambda: True) -> tuple[bool, str]:
-    """Send one device write through the owning supervisor."""
     _broker_call(serial, "click", {"x": x, "y": y, "observation": observation},
                  time.monotonic() + MAX_SECONDS, live=live)
     return True, "u2"
 
 
-# ---------- 供 prompt / 调试使用的紧凑视图 ----------
-
-
 def to_prompt_text(dump: UiDump, *, limit: int = 40, max_chars: int = 3000) -> str:
-    """把层级压成紧凑可读列表（仅可点击或带文案的节点）。
-
-    默认不在每步注入（dump 要 ~2.2s）；排障或 dry-run 时用。
-    """
     if dump.raw_text:
         return str(dump.raw_text)[:max_chars]
     if not dump.ok:

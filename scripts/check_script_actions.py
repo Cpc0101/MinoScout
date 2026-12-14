@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the action → evidence → assertion boundary without a device or server."""
 from __future__ import annotations
 
 import json

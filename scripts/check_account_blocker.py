@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Verify account-denial projection omits credentials and never authorizes replay."""
 import json
 from pathlib import Path
 import sys

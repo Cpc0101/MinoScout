@@ -77,8 +77,6 @@ def test_active_claims_report_execution_labels_without_a_second_pool():
         WebV5Runtime(lanes=65)
 
 
-# ---- script submission waits for a shared lane ---------------------------
-
 import threading
 import time
 from types import SimpleNamespace

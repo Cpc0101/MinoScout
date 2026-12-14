@@ -1,4 +1,3 @@
-"""Mac 渠道动作。启动标识是 bundle id，修饰键 primary / meta 为 command。"""
 from __future__ import annotations
 
 import json
@@ -133,13 +132,6 @@ def launch(runtime, sdk, driver, params, hint, run_id, obs):
 
 
 def install(path: str, *, params: dict | None = None) -> str:
-    """装 macOS 包。路径必须是本机已存在的绝对路径。
-
-    - `.pkg`：`installer -pkg … -target /`，可用 `target` 覆盖安装目标卷。
-    - `.dmg`：`hdiutil attach` 后把镜像里的 `.app` 复制到 `/Applications`（或
-      `params.destination`），最后 `hdiutil detach`；没有 `.app` 时退回打开镜像。
-    - `.app`：`ditto` 到 `/Applications`（或 `params.destination`），不是 `open`。
-    """
     extra = dict(params or {})
     target = str(path or "").strip()
     if not target:
@@ -179,7 +171,6 @@ def _install_pkg(package: Path, extra: dict) -> str:
 
 
 def _install_dmg(package: Path, extra: dict) -> str:
-    """挂载 → 找唯一 `.app` → 复制 → 卸载镜像。"""
     from mino_scout.tools.app_package import copy_tree, PackageError
 
     try:
@@ -245,11 +236,6 @@ def _timeout(extra: dict) -> float:
 
 
 def uninstall(params: dict) -> dict:
-    """macOS 卸载：把 `.app` 移进废纸篓（`~/.Trash`），不驱动 Finder。
-
-    走 Finder 需要「自动化」TCC 授权，在无人值守的节点上会静默卡住 120s。
-    直接移进废纸篓等价、可预测，也不要求图形会话。
-    """
     extra = dict(params or {})
     name = str(extra.get("app_name") or extra.get("path") or "").strip()
     if not name:

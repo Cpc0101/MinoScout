@@ -1,4 +1,3 @@
-"""Explicit component contracts on the leased page; no framework inference."""
 from __future__ import annotations
 
 import base64
@@ -240,7 +239,6 @@ def observe_canvas(app: Any, *, css: str, objects_attribute: str, expected_objec
 
 def observe_pdf(app: Any, *, pdf_ref: str, expected_pages: dict[int, str], frame: Any = None,
                 timeout_ms: int = 30000) -> Any:
-    """Read explicitly exposed PDF.js document pages, never browser plugin DOM."""
     from mino_scout.platform.web.playwright_context import resolve_frame
     from mino_scout.runtime.script_contract import _frame_chain
     if not isinstance(pdf_ref, str) or not re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", pdf_ref):
@@ -298,7 +296,6 @@ def observe_pdf(app: Any, *, pdf_ref: str, expected_pages: dict[int, str], frame
 
 def choose_files(app: Any, *, css: str, paths: list[str], frame: Any = None,
                  timeout_ms: int = 10000) -> Any:
-    """Capture a browser filechooser and set its input through Playwright."""
     from pathlib import Path
     import os
     import stat
@@ -342,7 +339,6 @@ def choose_files(app: Any, *, css: str, paths: list[str], frame: Any = None,
 def save_editor(app: Any, *, save_css: str, response_url: str, request_json: dict[str, Any],
                 expected_response: dict[str, Any], scope_css: str, adapter: str, expected_text: str,
                 editor_ref: str = "", frame: Any = None, timeout_ms: int = 30000, request_method: str = "POST") -> Any:
-    """Bind save to an exact write request/JSON receipt and reload model readback."""
     import json
     from mino_scout.platform.web.editor_adapter import _READ, _RESOLVE
     from mino_scout.platform.web.playwright_context import resolve_locator_scope
@@ -411,7 +407,6 @@ def save_editor(app: Any, *, save_css: str, response_url: str, request_json: dic
         if not 200 <= response.status < 300:
             _expect(response.status, 200, "save_response_status")
         op.guard()
-        # JSON parsing follows body arrival; only bounded application receipts are accepted.
         body = response.body()
         if len(body) > 200000:
             _invalid("保存回执过大")

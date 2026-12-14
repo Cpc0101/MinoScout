@@ -1,4 +1,3 @@
-"""Nonblocking per-serial admission for Android work and exclusive IME maintenance."""
 from __future__ import annotations
 
 from collections import Counter

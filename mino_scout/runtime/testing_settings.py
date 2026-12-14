@@ -1,4 +1,3 @@
-"""Authenticated-owner local testing configuration; secrets never enter run metadata."""
 from __future__ import annotations
 import hashlib
 import json
@@ -124,8 +123,6 @@ class TestingSettings:
         if not isinstance(value['defect_profiles'], dict) or not isinstance(value['report'], dict):
             raise ValueError('testing_settings_invalid')
         from mino_scout.runtime.defect_writeback import validate_profiles
-        # Only explicit connection patches must pass the current execution contract.
-        # Unchanged historical Meego profiles remain readable during unrelated saves.
         validate_profiles({name: value['defect_profiles'][name]
                            for name, delta in patch.get('defect_profiles', {}).items() if delta is not None})
         validate_profiles(value['defect_profiles'], allow_legacy_meego=True)

@@ -1,4 +1,3 @@
-"""Local-only integration: synthetic Scout records, no business UI or network."""
 from copy import deepcopy
 import json
 import os

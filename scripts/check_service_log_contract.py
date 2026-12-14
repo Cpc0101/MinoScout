@@ -1,4 +1,3 @@
-"""Offline smoke: temporary logs, fake REGISTER transport, no service/device access."""
 from __future__ import annotations
 
 import asyncio
@@ -75,7 +74,6 @@ def main():
             nexus = Path(sys.argv[1])
             node = SimpleNamespace(node_id='fixture', executors={'api': SimpleNamespace(**api_executor)},
                 devices={row['sn']: SimpleNamespace(**row) for row in register['devices']}, runtime_capabilities=register['runtime_capabilities'])
-            # Load only these stdlib contract modules, not the Nexus app or database.
             with patch.dict(sys.modules, {name: types.ModuleType(name) for name in ('mino_nexus', 'mino_nexus.core')}):
                 for name in ('protocol', 'platform_contract', 'api_contract'):
                     full_name = f'mino_nexus.core.{name}'
@@ -109,7 +107,6 @@ def main():
         assert b'result-marker' not in result.stderr and b'perf-marker' not in result.stderr
         assert supervise([sys.executable, '-c', 'import nonexistent_scout_fixture_dependency'], base / 'import-error') == 1
         assert b'ModuleNotFoundError' in (base / 'import-error/scout.stderr.log').read_bytes()
-        # Native output, a long line, invalid UTF-8 and exit status survive capture.
         assert supervise([sys.executable, '-c',
             'import os; os.write(1,b"native\\xff"*20000); os.write(2,b"ERROR-tail\\n"); raise SystemExit(7)'], base / 'logs') == 7
         assert (base / 'logs/scout.stdout.log').read_bytes() == b'native\xff' * 20000

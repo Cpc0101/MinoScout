@@ -1,8 +1,3 @@
-"""Short record RPCs and durable, independently executed script attempts.
-
-Worker processes never listen on a socket. Control callbacks use a private pipe
-to the authenticated parent's existing outbound Nexus connection.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -33,7 +28,6 @@ _WEB_LANE_WAIT_DEFAULT = 30.0
 
 
 def _lane_wait_sec() -> float:
-    """How long a script submission may queue for a shared Web lane."""
     raw = str(os.environ.get("MINO_WEB_LANE_WAIT_SEC", "") or "").strip()
     try:
         value = float(raw) if raw else _WEB_LANE_WAIT_DEFAULT
@@ -43,7 +37,6 @@ def _lane_wait_sec() -> float:
 
 
 def bind(core, owner: str, origin: str):
-    """Called only after REGISTERED authentication, never from an RPC owner field."""
     owner = str(owner or "").strip()
     if not owner:
         raise PermissionError("record_owner_mismatch")
@@ -87,7 +80,6 @@ def dispatch(core, req):
 
 
 def run_legacy(core, req):
-    """The synchronous compatibility entry shares the same durable worker path."""
     from dataclasses import replace
     from mino_scout.executors.base import make_event_result, now_iso
     from mino_scout.schemas import PlanEvent, EventStatus
@@ -155,7 +147,6 @@ class ScriptRecords:
         from mino_scout.runtime.postrun_errors import save
         while not self._postrun_stop.is_set():
             try:
-                # Recover a worker crash between sealing records and enqueueing a publication.
                 if TestingSettings(self.owner).get()['defect_profiles']:
                     recover_outbox(self.store, self.owner)
                     DefectOutbox(self.owner).flush(TestingSettings(self.owner).get()['defect_profiles'],
@@ -189,7 +180,6 @@ class ScriptRecords:
                 raise ValueError('defect_coordination_invalid')
             return data
         except Exception:
-            # No claim acknowledgement means no permission to create an external issue.
             raise PublicationError('defect_coordination_unavailable', retry_after=20) from None
 
     def _owner(self, supplied):
@@ -338,7 +328,6 @@ class ScriptRecords:
         return {"debug_api_version": 1, "workspace": str(root), "workspace_hash": digest, "file_count": len(hashes), "node_id": self.core.node_id}
 
     def resource_status(self, task_id, attempt_id, *, expected_store_id=""):
-        """Fresh stop proof for an explicit Web isolation review, never a verdict rewrite."""
         from mino_scout.runtime.process_retirement import foreign_runtime_processes, process_started_at
         from mino_scout.service import run_lock_held
         summary = self.store.status(task_id, attempt_id, expected_store_id=expected_store_id)
@@ -386,7 +375,6 @@ class ScriptRecords:
             }}
 
     def _claim_web_lane(self, payload, timeout, cancel_event):
-        """Wait for a lane outside ``self.lock``; callers keep admission brief."""
         lane_key = payload.attempt_id or payload.session_id
         wait = _lane_wait_sec()
         deadline = time.monotonic() + min(wait, float(timeout)) if wait > 0 else None
@@ -511,7 +499,6 @@ class ScriptRecords:
                     self._admitting.pop(payload.attempt_id, None)
 
     def _submit_deferred_web(self, req, payload, timeout, metadata, digest, store_id):
-        # Caller holds only the attempt stripe across the nonblocking claim and durable admission.
         task_id, attempt_id = payload.task_id, payload.attempt_id
         if self.store.preaccept_cancelled(task_id, attempt_id, payload.session_id, self.owner, expected_store_id=store_id):
             return P.script_admission_receipt("cancelled_before_accept", "task_cancelled", metadata)
@@ -536,7 +523,6 @@ class ScriptRecords:
             pool.release_external(attempt_id)
             return summary
         except Exception:
-            # Never free an owned lane once a child may have started.
             with self.lock:
                 still_unstarted = attempt_id not in self.jobs
             if still_unstarted:
@@ -572,7 +558,7 @@ class ScriptRecords:
                 try:
                     self.store.cancel(payload.task_id, payload.attempt_id, timeout=.1)
                 except (OSError, sqlite3.Error, ValueError, RuntimeError):
-                    pass  # The no-start terminal cancellation below is still authoritative.
+                    pass
             return self.store.finish(payload.task_id, payload.attempt_id, {
                 "status": "cancelled" if reason == "cancelled" else "blocked", "reason_code": reason,
                 "summary": "执行前准入已失效", "execution_started": "no", "failure_stage": "admission"})
@@ -615,7 +601,6 @@ class ScriptRecords:
                    "launch": launch, "process": process, "lane_key": lane_key,
                    "lane_index": lane_index, "claim_state": claim_state, "android_serial": android_serial,
                    "android_claim": device_claim}
-            # Process.start drops its args; named semaphores must survive child unpickling.
             job["launch_done"] = threading.Event()
             with self.lock:
                 if (self.closed or (payload.platform != "web" and
@@ -702,7 +687,6 @@ class ScriptRecords:
         return summary
 
     def _revalidate(self, job, timeout):
-        """Renew only this attempt on the currently authenticated connection."""
         from mino_scout.server_comm.nexus_link import NexusCallbackError, validate_reply
 
         def current(generation):
@@ -774,8 +758,6 @@ class ScriptRecords:
 
         try:
             while process.is_alive():
-                # Process discovery has a separate cadence from the 100ms
-                # cancellation/IPC checks. terminate() always captures afresh.
                 if time.monotonic() >= next_capture_at:
                     tree.capture()
                     next_capture_at = time.monotonic() + 0.5
@@ -854,9 +836,7 @@ class ScriptRecords:
                     outcome.update(status="cancelled", reason_code="cancelled")
             elif (closed_before_deadline and stop_reason != "script_timeout"
                   and outcome.get("reason_code") in {"script_timeout", "worker_interrupted"}):
-                # Preserve the worker's proof; a local shutdown request is not a timer.
                 outcome.update(status="cancelled", reason_code="cancelled")
-            # store.start is the first durable operation before any execution or callback.
             if current.get("started_at") is None and outcome.get("reason_code") in {
                     "worker_interrupted", "cancelled", "script_timeout"}:
                 cancelled = bool(current.get("cancel_requested") or closed_before_deadline)
@@ -901,7 +881,7 @@ class ScriptRecords:
                 self.store.finish(job["task_id"], job["attempt_id"], {"status": "blocked", "reason_code": "record_unavailable",
                     "summary": type(exc).__name__, "execution_started": "unknown", "resource_isolated": True})
             except Exception:
-                pass  # Existing durable intent remains nonterminal and is recovered on restart.
+                pass
         finally:
             if (u2_closed := job.get("u2_closed")) is not None:
                 u2_closed.set()
@@ -928,8 +908,6 @@ class ScriptRecords:
                         backend_state = lambda: android_u2.attempt_state(serial, attempt)
                     if job["platform"] in {"mac", "win"}:
                         from mino_scout.executors.desktop import get_desktop_runtime
-                        # The new generation inherits a read-before-write barrier;
-                        # keep exclusive device ownership only for unproved workers.
                         get_desktop_runtime().retire_worker(uncertain=not settled)
                         settled = stopped
                     device_claim.settle(isolated=not settled, stopped=stopped, backend_state=backend_state)
@@ -939,11 +917,6 @@ class ScriptRecords:
             return [dict(run_id=job["run_id"], sn=job["sn"], platform=job["platform"]) for job in self.jobs.values()]
 
     def active_run_ids(self, *, execution_kind: str | None = None) -> set[str]:
-        """Run ids owned by live script workers, optionally narrowed by kind.
-
-        Debug workers stay alive between explicit commands, so their run id is a
-        lifecycle fact rather than a recently-seen EXECUTE id.
-        """
         with self.lock:
             return {
                 str(job["run_id"])
@@ -976,7 +949,6 @@ class ScriptRecords:
                 self._signal_cancel(task_id, attempt_id)
 
     def _signal_cancel(self, task_id, attempt_id):
-        """Caller holds the manager lock and has persisted cancel intent."""
         job = self.jobs.get(attempt_id)
         if job and job["task_id"] == task_id:
             job["stop"].set()
@@ -996,7 +968,7 @@ class ScriptRecords:
                 closed_at = time.monotonic()
                 for job in jobs:
                     job["scout_close_at"] = closed_at
-                self.closed = True  # Reject new admissions immediately.
+                self.closed = True
                 admissions = list(self._admitting.items())
         if closed_at is not None:
             targets = {(job["task_id"], job["attempt_id"]) for job in jobs}
@@ -1044,7 +1016,6 @@ def _worker(store_root, payload_raw, request_raw, pipe, stop, connected, connect
 
 def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, connection_changed,
                   connection_interrupted, launch, legacy_root=None, u2_pipe=None, desktop_identity=None):
-    """Spawn entry point: module-level for frozen Windows/macOS launchers."""
     u2_pipe, mail_pipe = u2_pipe if isinstance(u2_pipe, tuple) else (u2_pipe, None)
     if desktop_identity is not None:
         from mino_scout.executors.desktop import get_desktop_runtime
@@ -1104,7 +1075,7 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
                         except (psutil.Error, OSError):
                             pass
             finally:
-                os._exit(70)  # No parent remains to reap or persist a stop proof.
+                os._exit(70)
     threading.Thread(target=watch_parent, daemon=True, name="scout-parent-watch").start()
     from mino_scout.runtime import script_repo
     from mino_scout.server_comm.script_dispatch import _lease, _missing
@@ -1143,8 +1114,6 @@ def _worker_bound(store_root, payload_raw, request_raw, pipe, stop, connected, c
 
         core.nexus_call = call
         def revalidate(timeout):
-            # The parent constructs the real request from the immutable job
-            # scope and clears the fence only on a current, strict ACK.
             return call(P.Execute(run_id=payload.task_id, step_idx=-1, sn=payload.sn,
                                   capability_id="script.lease", params={"op": "revalidate"}), timeout)
 

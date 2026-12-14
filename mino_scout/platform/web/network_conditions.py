@@ -1,4 +1,3 @@
-"""Chromium page-target faults, scoped to the worker-owned browser context."""
 from __future__ import annotations
 from copy import deepcopy
 import uuid

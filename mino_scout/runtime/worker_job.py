@@ -1,4 +1,3 @@
-"""Windows kernel containment for a worker admitted before its launch gate opens."""
 from __future__ import annotations
 
 import ctypes
@@ -51,9 +50,9 @@ class WorkerJob:
             self.handle = self.kernel.CreateJobObjectW(None, None)
             self._check(self.handle)
             limits = _Limits()
-            limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE; no breakaway flag.
+            limits.BasicLimitInformation.LimitFlags = 0x2000
             self._check(self.kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
-            process = self.kernel.OpenProcess(0x0101, False, pid)  # SET_QUOTA | TERMINATE.
+            process = self.kernel.OpenProcess(0x0101, False, pid)
             self._check(process)
             try:
                 self._check(self.kernel.AssignProcessToJobObject(self.handle, process))

@@ -1,15 +1,5 @@
-﻿# Install Mino Scout next to config.json and register a startup task.
-#
-# 分层安装：zip 里带哪几层就装哪几层，没带的层原地不动。与 install.sh 一一对应。
-#
-#   layers.txt + runtime\         → 替换 bin\mino-scout.exe 与 bin\_internal
-#   layers.txt + app\             → 替换 bin\app
-#   layers.txt + browser\         → 替换 bin\ms-playwright
-#   mino_scout\ + pyproject.toml  → 源码包（dev）：venv + pip，需要 Python 3.12+
-#
-# **刻意不再整体删掉 bin**：浏览器层实测 781 MB、占安装体积 78%，而它几乎从不变。
-# 层与目录的映射见 scripts/layers.py 的 PAYLOAD_DIRS —— 改那里要同步改这里和 install.sh。
-# Keep UTF-8 BOM: Windows PowerShell 5.1 otherwise reads this file as ANSI.
+﻿
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -33,9 +23,6 @@ $LayerNames = @("runtime", "app", "browser")
 Write-Host "Mino Scout → $Prefix"
 New-Item -ItemType Directory -Force -Path $Prefix, $Logs | Out-Null
 
-# ---------------- 层清单读取 ----------------
-
-# `<层> <指纹> [k=v ...]`，# 开头是注释。刻意不解 JSON：与 install.sh 保持同一份格式。
 function Read-LayerRows($path) {
   if (-not (Test-Path -LiteralPath $path)) { return @() }
   $rows = @()
@@ -91,13 +78,9 @@ function Get-LayerTarget($layer) {
   }
 }
 
-# ---------------- 落地 ----------------
-
-# 先拷到 .new 再改名，把"目标已删、新的还没到位"的窗口压到一次改名。
 $script:Replacements = @()
 $script:BackupRoot = Join-Path $Prefix ("update-backups\" + [guid]::NewGuid().ToString())
 
-# Serialize standalone installers and their retention decisions for this prefix.
 $backupParent = Join-Path $Prefix 'update-backups'
 New-Item -ItemType Directory -Force -Path $backupParent | Out-Null
 if ((Get-Item -LiteralPath $backupParent).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked backup root refused.' }
@@ -106,7 +89,7 @@ if ((Test-Path -LiteralPath $backupLockPath) -and ((Get-Item -LiteralPath $backu
 $script:BackupLock = [IO.File]::Open($backupLockPath, 'OpenOrCreate', 'ReadWrite', 'None')
 function Complete-Backups {
   if (-not (Test-Path -LiteralPath $script:BackupRoot)) { return }
-  # Only full script completion certifies a successful installer transaction.
+
   @{owner='mino-scout.install-ps1.v1'; state='completed'; ended_at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:BackupRoot 'retention.json') -Encoding UTF8
   $eligible = @()
@@ -114,7 +97,7 @@ function Complete-Backups {
     if ($dir.Name -notmatch '^[0-9a-fA-F-]{36}$' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
     $marker = Join-Path $dir.FullName 'retention.json'
     if (-not (Test-Path -LiteralPath $marker)) { continue }
-    # Never traverse a link, junction, unknown entry or incomplete backup.
+
     $entries = @(Get-ChildItem -LiteralPath $dir.FullName -Force)
     if ($entries | Where-Object { $_.Name -notmatch '^(retention\.json|[0-9]+)$' -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) { continue }
     if (Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { continue }
@@ -122,7 +105,7 @@ function Complete-Backups {
     if ($record.owner -ne 'mino-scout.install-ps1.v1' -or $record.state -ne 'completed' -or $record.ended_at -isnot [long]) { continue }
     $eligible += @{path=$dir.FullName; ended=$record.ended_at}
   }
-  # Keep current transaction even under a clock correction, plus three predecessors.
+
   $eligible | Where-Object { $_.path -ne $script:BackupRoot } | Sort-Object -Property ended -Descending |
     Select-Object -Skip 3 | ForEach-Object { Remove-Item -LiteralPath $_.path -Recurse -Force }
 }
@@ -149,7 +132,7 @@ function Install-Layer($layer) {
   $src = Join-Path $Root $layer
   $rel = Get-LayerTarget $layer
   if (-not $rel) {
-    # runtime：逐个顶层条目替换，将来多出别的顶层文件也不用改脚本。
+
     foreach ($entry in Get-ChildItem -LiteralPath $src) {
       Replace-Path $entry.FullName (Join-Path $Dest $entry.Name)
     }
@@ -159,8 +142,6 @@ function Install-Layer($layer) {
   Write-Host "  层 $layer → $(if ($rel) { $rel } else { 'bin\' })  ($(Get-ZipLayerKey $layer))"
 }
 
-# app 层单独更新时，必须确认本机 runtime 与它是同一套依赖 —— 否则新代码引用了
-# 本机 runtime 里没有的依赖，换完就起不来，症状只是启动时一句 ImportError。
 function Assert-AppGate {
   $need = Get-ZipLayerField "app" "requires_runtime"
   if (-not $need) { return }
@@ -176,7 +157,6 @@ function Assert-AppGate {
 function Install-Layers {
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
-  # app-only 增量：先过闸门，再动任何文件。
   if ((Test-Path -LiteralPath (Join-Path $Root "app")) -and
       -not (Test-Path -LiteralPath (Join-Path $Root "runtime"))) {
     Assert-AppGate
@@ -240,14 +220,12 @@ function Install-Source {
   }
 }
 
-# Validate app compatibility before stopping the existing installation.
 if ((Test-Path -LiteralPath (Join-Path $Root 'app')) -and -not (Test-Path -LiteralPath (Join-Path $Root 'runtime'))) { Assert-AppGate }
 $hash = [Security.Cryptography.SHA256]::Create()
 try { $taskSuffix = -join ($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Prefix.ToLowerInvariant())) | ForEach-Object { $_.ToString('x2') }) }
 finally { $hash.Dispose() }
 $taskName = "Mino Scout " + $taskSuffix.Substring(0, 12)
 
-# Stop only this installation's process; never kill all nodes by executable name.
 if (-not $env:MINO_SCOUT_UPDATING -and -not $env:MINO_SCOUT_REGISTER_ONLY) {
   $pidFile = Join-Path $Prefix 'scout.pid'
   if (Test-Path -LiteralPath $pidFile) {
@@ -286,7 +264,6 @@ if ($env:MINO_SCOUT_REGISTER_ONLY) {
   }
 }
 
-# CI 与本地自测；进程内热更不重注册计划任务。
 if ($env:MINO_SCOUT_UPDATING) {
   Write-Host "In-place update finished (scheduled task registration skipped)."
 } elseif ($env:MINO_SCOUT_SKIP_SERVICE) {

@@ -1,4 +1,3 @@
-"""Android test-app sandbox exchange over the existing adb channel; no listener."""
 import base64
 import shlex
 import subprocess

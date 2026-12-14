@@ -1,4 +1,3 @@
-"""本进程实际支持的输入组合。只报已经实现的，不凭包版本猜测。"""
 from __future__ import annotations
 
 from typing import Any

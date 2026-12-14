@@ -1,4 +1,3 @@
-"""Synthetic authenticated binding, allowed only inside an explicit temporary home."""
 import os
 from pathlib import Path
 import tempfile

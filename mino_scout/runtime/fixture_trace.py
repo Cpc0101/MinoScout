@@ -1,17 +1,3 @@
-"""Trace fixture names from case scripts through repo helper functions.
-
-Case scripts rarely call ``case.config.<app>.fixture("name")`` directly. They
-call a helper such as ``product_id(case.config.shop, "product_fdm")`` and the
-helper resolves ``config.fixture(name)`` internally. A direct-call scan misses
-that dependency, so a pre environment that only configures the fixtures a
-script names literally looks complete while the helper asks for another one.
-
-This module parses the repository without importing or executing it, follows
-``return <param>.fixture(<param>)`` pass-through helpers (including helpers
-that delegate to other helpers), and reports either resolved fixture names or
-an explicit dynamic marker. Anything it cannot prove statically is reported as
-dynamic and must be resolved by asking the operator, never by guessing.
-"""
 from __future__ import annotations
 
 import ast
@@ -24,9 +10,7 @@ _MAX_BYTES = 512 * 1024
 _MAX_FILES = 5000
 _MAX_DEPTH = 12
 
-# ("literal", "name") or ("param", 1)
 Ref = tuple[str, object]
-# (config_param_index, fixture_ref)
 Spec = tuple[int, Ref]
 
 
@@ -45,7 +29,6 @@ class TraceResult:
     fixtures: dict[str, set[str]] = field(default_factory=dict)
     apps: set[str] = field(default_factory=set)
     dynamic: set[str] = field(default_factory=set)
-    # (app, fixture) -> relative script paths that depend on it through any call chain
     users: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
     def add_fixture(self, app: str, name: str, user: str = "") -> None:
@@ -105,10 +88,6 @@ def _function_infos(modules: dict[str, ast.Module]) -> dict[str, FunctionInfo]:
                 if isinstance(child, ast.Return) and child.value is not None:
                     info.returns.append(child.value)
                 elif isinstance(child, ast.Call):
-                    # A wrapper can resolve a fixture and then transform or
-                    # validate it before returning (``value = config.fixture``
-                    # followed by ``return str(value)``). The return expression
-                    # alone is not enough to see that dependency.
                     info.calls.append(child)
                 elif isinstance(child, ast.Assign) and isinstance(child.value, ast.AST):
                     if len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
@@ -120,7 +99,6 @@ def _function_infos(modules: dict[str, ast.Module]) -> dict[str, FunctionInfo]:
 
 
 def _import_map(tree: ast.Module) -> tuple[dict[str, tuple[str, str | None]], set[str]]:
-    """local name -> (module, symbol or None for a module prefix)."""
     mapping: dict[str, tuple[str, str | None]] = {}
     broken: set[str] = set()
     for node in ast.walk(tree):
@@ -193,7 +171,6 @@ def _as_ref(node: ast.AST, params: list[str]) -> Ref | None:
 def _resolve_pass_through(expr: ast.AST, info: FunctionInfo,
                           callees: dict[str, FunctionInfo], imports: dict[str, tuple[str, str | None]],
                           known: set[str], depth: int = 0) -> list[tuple[str, object]]:
-    """Return [("fixture", config_idx, ref)] or [("delegate", qualname, mapping)]."""
     if depth > _MAX_DEPTH:
         return []
     if isinstance(expr, ast.Name) and expr.id in info.assigns:
@@ -236,10 +213,6 @@ def _function_specs(infos: dict[str, FunctionInfo], modules: dict[str, ast.Modul
         info = infos[qualname]
         imports, _ = imports_by_module.get(info.module, ({}, set()))
         specs: list = []
-        # Trace both returned values (pass-through helpers) and calls made
-        # anywhere in the helper body. The latter covers wrappers that resolve
-        # a fixture into a local variable, validate it, and return a derived
-        # value rather than returning the fixture call directly.
         expressions = list(info.returns) + list(info.calls)
         for expr in expressions:
             for entry in _resolve_pass_through(expr, info, infos, imports, known):
@@ -261,8 +234,6 @@ def _function_specs(infos: dict[str, FunctionInfo], modules: dict[str, ast.Modul
                         if config_ref and config_ref[0] == "param":
                             new_config = int(config_ref[1])
                         elif config_ref and config_ref[0] == "literal":
-                            # Helper is fixed to one app object; not expressible as
-                            # a per-app dependency, so report it as dynamic.
                             specs.append(("dynamic", -1, None))
                             continue
                         else:
@@ -354,12 +325,6 @@ def _script_locals(tree: ast.Module) -> tuple[dict[str, str], dict[str, str]]:
 
 
 def trace_repository(root: Path, scripts: dict[Path, ast.Module]) -> TraceResult:
-    """Trace fixture dependencies for the given case scripts.
-
-    ``scripts`` maps script path -> parsed module. Helper definitions are read
-    from every Python file in the repository (config/fixtures are repo-level),
-    while only the given scripts contribute call sites.
-    """
     result = TraceResult()
     modules = _parse_repo(root)
     infos = _function_infos(modules)
@@ -379,7 +344,6 @@ def trace_repository(root: Path, scripts: dict[Path, ast.Module]) -> TraceResult
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            # Direct form: case.config.<app>.fixture("name")
             if isinstance(func, ast.Attribute) and func.attr == "fixture":
                 app = _app_from_node(func.value, app_aliases)
                 if not app:

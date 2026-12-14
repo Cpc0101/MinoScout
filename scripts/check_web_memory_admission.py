@@ -1,4 +1,3 @@
-"""Offline memory admission checks against the shared Web lane pool."""
 from __future__ import annotations
 
 import os
@@ -50,7 +49,7 @@ def check_thresholds():
 
 
 def check_shared_admission():
-    available = 4 * GIB  # Three lanes, even when the configured limit is much larger.
+    available = 4 * GIB
     size = 15
     barrier = threading.Barrier(size)
 
@@ -80,13 +79,12 @@ def check_shared_admission():
         forged = P.Execute(run_id="not-admitted", step_idx=1, sn="webfixture", capability_id="tap", platform="web",
                            device_hint={"_scout_lane_claimed": "not-a-claim", "_scout_lane_index": 0})
         assert core._claim_legacy_lane(forged)[3] == "resource_busy"
-        # The Sync script fallback also derives its route from the validated payload.
         script = P.Execute(run_id="", step_idx=1, sn="", capability_id="script.run",
                            params={"run_id": "script", "session_id": "session", "case_id": "case",
                                    "sn": "webfixture", "platform": "web", "repo_url": "offline-fixture"})
         assert core._run_script(script).status is EventStatus.BLOCKED
 
-        available = 2 * GIB  # Memory pressure must neither release nor kill existing claims.
+        available = 2 * GIB
         with patch.object(pool, "_kill", side_effect=AssertionError("pressure killed a lane")):
             assert pool.capacity() == {"lanes_total": 3, "lanes_free": 0, "lanes_quarantined": 0}
             assert {c["run_id"] for c in pool.active_claims()} == {k for k, state in replies.items() if state == "created"}
@@ -126,7 +124,7 @@ def check_shared_admission():
             pending = worker.submit(pool.claim_external_state, "queued", deadline=time.monotonic() + 5)
             assert waited.wait(2)
             available = 3 * GIB
-            assert pending.result(3) == "created"  # Memory-only recovery; no lane was released.
+            assert pending.result(3) == "created"
         assert pool.capacity() == {"lanes_total": 2, "lanes_free": 0, "lanes_quarantined": 1}
 
 
@@ -146,7 +144,6 @@ def check_terminal_retention():
     ttl = web_v5._CLOSED_RUN_TTL_SEC
     assert ttl >= 600
     with patch.object(web_v5, "_MAX_TRACKED_RUNS", 4):
-        # A terminal authority is deliberately independent of the bounded cache.
         for i in range(1200):
             run = f"historic-{i}"
             pool._lease(run, time.monotonic() + 1)
@@ -159,7 +156,6 @@ def check_terminal_retention():
             expect_reason("run_write_stopped", lambda: pool._lease(run, time.monotonic()))
         assert len(terminal) == 1200 and not pool.closed_runs
 
-        # An external attempt can use the same run under another lane key.
         assert pool.claim_external_state("external-attempt", "external-run", kind="script") == "created"
         assert not pool.close("external-run", time.monotonic() + 1)
         terminal.add("external-run")
@@ -173,7 +169,6 @@ def check_terminal_retention():
         assert "external-run" not in pool.closed_runs
         assert pool.claim_external_state("new-attempt", "external-run", kind="script") == "cancelled"
 
-        # A write without a reply remains guarded even after actor stop proof.
         class MissingReply:
             closed = False
             def send(self, _request):
@@ -228,7 +223,7 @@ def check_saturated_queue():
             pending.result(3)
         assert pool.close("holding", time.monotonic() + 1)
         assert set(pool.closed_runs) == {"holding", "queued"}
-        now += 10000  # No external authority, so age alone is not stop evidence.
+        now += 10000
         assert pool.capacity()["lanes_free"] == 0
         assert not pool.close("untracked", time.monotonic() + 1)
         expect_reason("web_run_fence_capacity", lambda: pool._lease("untracked", time.monotonic()))
@@ -312,7 +307,6 @@ def check_focus_browser_cache():
             with patch.object(executor, "_focused_element", return_value=(None, [frame])):
                 executor._remember_focus_page(ident, page)
             assert executor._focus_page_error(ident, page) == ""
-            # A foreign thread cannot consume or dispose an owner's handles.
             if i == 0:
                 with ThreadPoolExecutor(1) as worker:
                     worker.submit(hub.forget_focus, ident).result(3)
@@ -332,8 +326,6 @@ def check_focus_browser_cache():
         assert hub.close_case("webfixture", run_id="same", actor="a")
         page_c = hub.open_case("webfixture", run_id="same", actor="c", web_resolution="2160p")
         assert hub.current_page("webfixture", run_id="same", actor="c") is page_c
-        # A failed context is retained with its still-live browser and blocks
-        # reuse of that session and replacement of its pinned browser.
         bad = hub._local.browsers[pw._browser_key("webfixture", "2160p")]
         bad.contexts[-1].fails = True
         assert not hub.close_case("webfixture", run_id="same", actor="c")

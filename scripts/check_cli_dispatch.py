@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Verify help and invalid arguments never reach lifecycle handlers."""
 import contextlib
 import io
 import sys

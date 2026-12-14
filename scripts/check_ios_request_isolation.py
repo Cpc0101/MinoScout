@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline iOS route isolation and request receipts, without WDA or a device."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -36,7 +35,6 @@ def rejected(error, callback, *args, **kwargs):
 def fake_psutil(process):
     names = ("Error", "NoSuchProcess", "TimeoutExpired", "CONN_LISTEN", "STATUS_ZOMBIE")
     return SimpleNamespace(Process=process, **{name: getattr(W.psutil, name) for name in names})
-
 
 
 def cross_process_lease(root):
@@ -81,8 +79,6 @@ class Proxy:
 
 def isolated_routes(root):
     a, b = "deadbeee-0001", "deadbeee-0002"
-    # A genuine cross-process lease check is run separately; isolate hardware
-    # discovery, liveness and socket probes from the workstation in this smoke.
     native_process = W.psutil.Process
 
     def identity(pid):
@@ -136,8 +132,6 @@ def isolated_routes(root):
                     assert W._marker(root, one.forward.port).is_file()
             assert not one.forward.process.up and not two.forward.process.up
             assert not list(root.glob("*.lease.json"))
-            # A new device can reuse the returned port but a stale client for
-            # the old device must never reach it.
             replacement = W.ensure_iproxy(b)
             assert replacement.url == one.url or replacement.url == two.url
             before = opener.open.call_count
@@ -173,7 +167,6 @@ def _wait_until(predicate):
 
 
 def crash_gate_and_orphan(root):
-    """Use the real gate and inherited lock with a Python stand-in, never iproxy."""
     if os.name != "posix":
         return
     port = 18114
@@ -305,7 +298,7 @@ def orphan_refusal_and_bind(root):
 
     W._write_lease(root, lease)
     check(parent_reused=True)
-    check(create_time=22.0)                        # Recycled child PID.
+    check(create_time=22.0)
     check(uids=SimpleNamespace(real=owner, effective=owner + 1))
     check(exe="/offline/unrelated-executable")
     check(cmdline=[*cmdline[:-1], f"{port}:9999"])
@@ -318,8 +311,6 @@ def orphan_refusal_and_bind(root):
     with patch.object(W, "_orphan", side_effect=AssertionError("wrong UDID reached PID check")):
         assert W._reap_orphan(root, port, udid_hash=W._device_hash("deadbeee-2000")) is None
 
-    # Termination alone is not admission: a non-Scout listener can concurrently
-    # take the port, so its failed bind must retain the marker and never reuse it.
     gone = Mock()
     gone.is_running.return_value = False
     with patch.object(W, "_orphan", return_value=gone), patch.object(W, "_ORPHAN_DEADLINE_SEC", .03), \
@@ -330,7 +321,6 @@ def orphan_refusal_and_bind(root):
         assert W._read_lease(root, port) == lease
         assert W._reserve_port(root, port) is None
     marker.unlink()
-
 
 
 def inventory_frequency_and_identity():
@@ -370,7 +360,6 @@ def inventory_frequency_and_identity():
             first = pool.submit(S.list_attached_devices, enrich=False)
             assert enter.wait(3)
             pending = [pool.submit(S.list_attached_devices, enrich=False) for _ in range(5)]
-            # A slow first observation must not publish a false disconnected snapshot.
             time.sleep(.35)
             assert not any(work.done() for work in pending) and len(fetches) == 1
             release.set()

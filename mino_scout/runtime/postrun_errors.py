@@ -1,4 +1,3 @@
-"""Local post-run diagnostics never amend a sealed business verdict."""
 import json
 import os
 from pathlib import Path

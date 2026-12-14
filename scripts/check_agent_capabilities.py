@@ -1,4 +1,3 @@
-"""Isolated contract smoke with a real HTTP server and the real Allure renderer."""
 from __future__ import annotations
 import argparse
 import base64
@@ -67,7 +66,6 @@ def run(renderer):
             data = (reports._path(source['report_id']) / 'source.zip').read_bytes()
             reports.stage('report1', source['report_id'], offset=0, data_base64=base64.b64encode(data).decode(),
                           sha256=source['sha256'], size_bytes=source['size_bytes'])
-            # Re-delivery is idempotent; conflicting bytes cannot overwrite imported sources.
             reports.stage('report1', source['report_id'], offset=0, data_base64=base64.b64encode(data).decode(),
                           sha256=source['sha256'], size_bytes=source['size_bytes'])
             expected = [{'case_id': 'C1', 'execution_unit_id': 'unit1', 'attempt_id': 'attempt1', 'status': 'fail'},

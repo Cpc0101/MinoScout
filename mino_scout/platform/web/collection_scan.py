@@ -1,4 +1,3 @@
-"""Bounded, source-keyed traversal through the existing Scout browser lane."""
 from __future__ import annotations
 
 import hashlib
@@ -175,7 +174,6 @@ def scan_collection(app: Any, *, scope_css: str, row_css: str, expected_keys: li
     try:
         while True:
             advanced = False
-            # The first page can start at an arbitrary scroll offset.
             container = scroll_container()
             while container and container["scroll_top"] > 1:
                 move(container, -max(1,int(container["scroll_top"])))

@@ -1,4 +1,3 @@
-"""App 层热更后进程内仍是旧 import —— 必须 reexec 才能加载新代码并正确 REGISTER。"""
 from __future__ import annotations
 
 import re
@@ -17,8 +16,6 @@ def disk_app_core_path() -> Path:
 def read_disk_app_semver() -> str:
     from mino_scout.config import development
 
-    # Source nodes have no installed app layer. Source edits are shown separately
-    # and loaded by an explicit restart, never by watching an unrelated bin/.
     if development():
         return ""
     root = config_dir() / "bin" / "app" / "mino_scout"
@@ -64,7 +61,6 @@ def process_stale_vs_disk() -> bool:
 
 
 def ensure_process_matches_app_layer(*, log_tag: str = "StaleProcess") -> bool:
-    """磁盘 app semver ≠ 内存 import 时 schedule reexec。返回 True 表示已安排重启，调用方应尽快退出。"""
     if not process_stale_vs_disk():
         return False
     from importlib import import_module

@@ -1,4 +1,3 @@
-"""Durable, account-isolated recipes. Callbacks perform fixed Scout actions only."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -76,7 +75,6 @@ class Preparation:
             result['snapshot'][name], snap_record = case._signal(signal)
             if case._observations[snap_record['observation_id']].get('serial', 0) <= serial:
                 raise ValueError('recipe_fresh_snapshot_required')
-        # Refuse to persist a value that the normal evidence redactor treats as a secret.
         if sanitize(result) != result:
             raise ValueError('recipe_secret_checkpoint_forbidden')
         return result
@@ -121,7 +119,6 @@ class Preparation:
         identity = {'recipe_id': recipe_id, 'version': version, 'account_ref': account_ref,
                     'target': {k: v for k, v in contract['target'].items() if k != 'sn'},
                     'inputs_hash': contract['inputs_hash'], 'script_commit': contract['script_commit']}
-        # Version is fixed script release identity; changing any callback also changes its fingerprint.
         callbacks = {'inspect': inspect, **({'prepare': prepare} if prepare else {}),
                      **({'resume': resume} if resume else {}), **({'restore': restore} if restore else {})}
         if any(not callable(fn) for fn in callbacks.values()):
@@ -206,7 +203,6 @@ class Preparation:
                         state['cleanup_status'] = 'in_flight'
                         write('cleanup_in_flight', restore)
                         continue
-                    # A lost cleanup acknowledgement is reconciled by reads, never blind replay.
                 elif fact['phase'] in {'complete', 'ready'}:
                     if fact['phase'] == 'complete' or resume is None:
                         save('complete' if fact['phase'] == 'complete' else 'ready', fact)
@@ -223,7 +219,6 @@ class Preparation:
                     save('prepared_snapshot', fact)
                     write('prepare_in_flight', prepare)
                     continue
-                # Every other interrupted state polls the same object, including absent-after-write.
                 if fact['phase'] == 'pending':
                     save('waiting', fact)
                 elif state['status'] == 'new':

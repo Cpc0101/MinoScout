@@ -1,6 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""Web 执行通道：Playwright，和 AdbExecutor 平级。禁止 page.evaluate 改界面。"""
 from __future__ import annotations
 
 import hashlib
@@ -61,7 +59,6 @@ def _host_of(url: str) -> str:
 
 def _mouse_drag(page: Any, start: tuple[float, float], end: tuple[float, float], *,
                 duration_ms: int = 500, steps: int = 0) -> None:
-    """Drag with monotonic pacing and release the mouse on every exit path."""
     if type(duration_ms) is not int or not 0 <= duration_ms <= 120_000:
         raise ValueError("drag_duration_invalid")
     if type(steps) is not int or not 0 <= steps <= 500:
@@ -87,7 +84,6 @@ def _mouse_drag(page: Any, start: tuple[float, float], end: tuple[float, float],
         try:
             page.mouse.up()
         except BaseException:
-            # Preserve cancellation and the original drag failure.
             pass
         raise
     page.mouse.up()
@@ -107,7 +103,6 @@ def _cookie_for_host(domain: str, host: str) -> bool:
 
 
 def _web_auth_evidence(name: str, value: str) -> str:
-    """当前站点上的 JWT 或明确令牌名才算凭据。普通 session/sid/csrf 不算。"""
     key = str(name or "")
     raw = str(value or "")
     if not raw or _CSRF_NAME.search(key):
@@ -165,7 +160,6 @@ _SUPPORTED_CAPS: set[str] = {
 
 
 def _web_identity(event: PlanEvent, ctx: ExecutorContext) -> tuple[str, str, str]:
-    """Read the same explicit identity from event params or device attribution."""
     from mino_scout.platform.web.playwright_hub import normalize_web_identity
 
     params = event.params or {}
@@ -193,7 +187,6 @@ def _clipboard_evidence(value: str) -> dict[str, Any]:
 
 
 def _input_summary_snippet(text: str, *, max_len: int = 40) -> str:
-    """结果摘要展示用，避免 24 字截断把 gmail.com 切成 gmail.co 误导上游。"""
     t = str(text or "").strip()
     if len(t) <= max_len:
         return t
@@ -216,7 +209,6 @@ def _name_from_params(params: dict) -> str:
 
 
 def _anchor_name(params: dict) -> str:
-    """DOM 锚点。不读 input 的 text，那是要输入的内容。"""
     target = params.get("target") if isinstance(params.get("target"), dict) else {}
     for key in ("text", "content_desc", "label"):
         s = str(target.get(key) or "").strip().strip("「」\"'")
@@ -226,7 +218,6 @@ def _anchor_name(params: dict) -> str:
 
 
 def _login_field_from_params(params: dict | None) -> str:
-    """Nexus Web 渠道：input_text.params.field / login_field（安卓 adb 路径可忽略）。"""
     p = params or {}
     for key in ("login_field", "field"):
         raw = str(p.get(key) or "").strip().lower()
@@ -319,16 +310,11 @@ class PlaywrightExecutor:
                 return "focus_unavailable: document_check_failed"
         return ""
 
-    # 与 Nexus 能力目录同词表：只声明"我能执行哪些事件"。
-    # Web 端按名字点/填，不先 VLM locate —— 所以 cost 比 VLM 路径低。
     provides = tuple(sorted(_SUPPORTED_CAPS | {"screenshot", "hierarchy"}))
 
     def probe(self) -> tuple[bool, str]:
         from mino_scout.platform.web.playwright_hub import PROBE_OK_STATE, probe_playwright
 
-        # 注意：probe_playwright() 成功时返回 "available"（= 包和 Chromium 都在，
-        # 但没有长期占着浏览器），**不是 "connected"**。写成 connected 会让
-        # playwright 永远被上报为不可用 —— 这个坑踩过一次。
         state, detail = probe_playwright()
         if state == PROBE_OK_STATE:
             return True, ""
@@ -339,7 +325,6 @@ class PlaywrightExecutor:
         return capability_id in _SUPPORTED_CAPS
 
     def execute(self, event: PlanEvent, ctx: ExecutorContext) -> EventResult:
-        """Run one event and clear this lease's transient keys on every non-pass exit."""
         try:
             result = self._execute(event, ctx)
         except BaseException:
@@ -980,7 +965,6 @@ class PlaywrightExecutor:
         )
 
     def _read_web_auth(self, event, page, started_at: str, t0: float) -> EventResult:
-        """只读当前被测网页域名上的 Cookie / 本地存储。别的站点的令牌不算已登录。不返回值。"""
         if page is None:
             return self._ok(event, started_at, t0, self._auth_body(session="guest", reason="no_page"), execution_started="no")
         try:
@@ -1090,7 +1074,6 @@ class PlaywrightExecutor:
             evidence = "auth_token"
         local_n = int(storage.get("localCount") or 0)
         session_n = int(storage.get("sessionCount") or 0)
-        # 只有当前页域名上的 JWT / 明确令牌名才是已登录。空存储、无关 cookie、对不上的站点都是 guest。
         associated = bool(evidence) and bool(page_host) and (
             not expect_host or _hosts_related(page_host, expect_host)
         )
@@ -1364,7 +1347,6 @@ class PlaywrightExecutor:
             return self._fail(event, started_at, t0, f"等待就绪超时: {exc}", execution_started="no")
 
     def _fallback_xy(self, params, page):
-        """Nexus 已经算好的点。锚点没命中时直接执行，不再替 Nexus 做策略判断。"""
         try:
             return resolve_viewport_xy(params, page)
         except ValueError:
@@ -1400,7 +1382,6 @@ class PlaywrightExecutor:
         return self._ok(event, started_at, t0, f"点击 {label}", execution_started="yes")
 
     def _tap_node(self, event, page, started_at, t0, params):
-        """锚点命中则点击。没命中返回 None，由调用方按 Nexus 给的坐标执行。"""
         scope = resolve_locator_scope(page, params)
         if params.get("node_ref"):
             handle = None
@@ -1426,7 +1407,6 @@ class PlaywrightExecutor:
                 element = handle.as_element()
                 if element is None or not element.is_visible() or not element.is_enabled():
                     raise ValueError("stale_node_ref")
-                # Trial uses Playwright actionability without sending the click.
                 element.click(trial=True, timeout=2000)
             except Exception as exc:
                 dispose_handle(handle)
@@ -1645,7 +1625,6 @@ class PlaywrightExecutor:
         )
 
     def _input_focused(self, event, page, started_at, t0, text: str, tag: str, params: dict) -> EventResult:
-        """写入当前焦点。不点击、不按坐标再找输入框。"""
         mode = str(params.get("mode") or "replace").strip().lower()
         target = None
         try:
@@ -1717,7 +1696,6 @@ class PlaywrightExecutor:
         y: int,
         field: str,
     ) -> tuple[bool, bool]:
-        """把字写进定位到的控件本身。成功只认框里包含完整文本。"""
         expected = str(text or "")
         from mino_scout.runtime.secret_redaction import remember
         try:
@@ -1780,7 +1758,6 @@ class PlaywrightExecutor:
 
     @staticmethod
     def _settle_page(page, ms: int = 300) -> None:
-        """DOM 变更后短等，避免下一帧截图卡在动画/布局抖动上。"""
         try:
             page.wait_for_timeout(max(0, int(ms)))
         except Exception:
@@ -1817,7 +1794,6 @@ class PlaywrightExecutor:
 
 
 def _script_failure(exc: Exception, *, phase: str) -> dict:
-    """Persist bounded error categories, never JavaScript source or page contents."""
     message = str(exc)
     category = "executor_error"
     for name in ("SyntaxError", "ReferenceError", "TypeError", "RangeError"):

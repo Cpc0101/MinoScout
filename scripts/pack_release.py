@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Build installer zips for the current OS/arch.
-
-Prefer a frozen onedir (`python scripts/build_binary.py`) so the target
-machine does not need Python. `--binary` freezes first. Without a freeze
-this still packs the source tree (dev / unit tests).
-
-## 分层产物
-
-冻结模式下产出 **4 个 zip**：
-
-| zip | 内容 | 用途 |
-|---|---|---|
-| `MinoScout-<ver>-<os>-<arch>.zip` | runtime+app | 全新安装（快速上线）。**名字刻意不变** —— 老 Studio 只认这一个 |
-| `MinoScout-app-<ver>-<os>-<arch>.zip` | 只有 app 层 | 只改了代码的更新，实测 zip 后约 85 KB |
-| `MinoScout-runtime-<rtkey>-<os>-<arch>.zip` | 只有 runtime 层 | 依赖 / Python / 冻结配方变了 |
-| `MinoScout-browser-<bwkey>-<os>-<arch>.zip` | 只有 browser 层 | playwright 换 browser revision |
-
-四个 zip 的结构完全一致 —— 根目录下是 `layers.json` + 若干载荷目录（`runtime/` /
-`app/` / `browser/`）+ 安装脚本。层包只是少几个载荷目录。**install.sh 因此只有一条
-代码路径**：present 的层就装，不 present 的层不动。
-
-层包是**增量**，不替代合并包：全新安装本来就要全部字节，拆开只会多几次往返。
-"""
 from __future__ import annotations
 
 import argparse
@@ -41,7 +18,6 @@ import layers as L  # noqa: E402
 
 
 def _configure_utf8_stdio() -> None:
-    """Windows CI 默认 cp1252，freeze 日志里的中文会直接把打包打挂。"""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if not reconfigure:
@@ -83,7 +59,6 @@ def frozen_exe(dist: Path) -> Path:
 
 
 def _looks_executable(path: Path) -> bool:
-    """Nested Playwright `node` / Chromium / adb are often 0644 after PyInstaller copy."""
     if not path.is_file():
         return False
     name = path.name.lower()
@@ -106,7 +81,6 @@ def _looks_executable(path: Path) -> bool:
         return True
     if magic[:2] == b"#!":
         return True
-    # Mach-O 64/32 and fat
     if magic in {
         b"\xcf\xfa\xed\xfe",
         b"\xce\xfa\xed\xfe",
@@ -135,7 +109,6 @@ def chmod_payload(root: Path) -> None:
 def _add_file(zf: zipfile.ZipFile, src: Path, arcname: str, *, executable: bool = False) -> None:
     info = zipfile.ZipInfo(arcname.replace("\\", "/"))
     info.compress_type = zipfile.ZIP_DEFLATED
-    # Unix (3). Default ZipInfo is DOS (0), and macOS unzip then ignores 0755.
     info.create_system = 3
     mode = 0o755 if executable else 0o644
     info.external_attr = ((0o100000 | mode) & 0xFFFF) << 16
@@ -172,7 +145,6 @@ def _ensure_binary() -> Path:
 
 
 def _self_check_binary(dist: Path) -> None:
-    """PyInstaller 最常见的失败是打包成功、一跑 ModuleNotFoundError。"""
     from build_binary import check as check_binary  # noqa: E402
 
     if check_binary(dist) != 0:
@@ -180,7 +152,6 @@ def _self_check_binary(dist: Path) -> None:
 
 
 def _ensure_browser_payload(frozen: Path) -> None:
-    """browser 层 zip 仍要发；冻结树里可以不带 Chromium（bootstrap 合并包不含 browser）。"""
     root = frozen / "ms-playwright"
     if L.browser_dir_names(root):
         return
@@ -201,28 +172,15 @@ def layer_keys(frozen: Path, ver: str, osn: str, arch: str) -> dict[str, str]:
 def _layer_meta(layer: str, keys: dict[str, str], frozen: Path) -> dict:
     meta: dict = {"key": keys[layer]}
     if layer == "app":
-        # 版本闸门。客户端拿 app 层做增量更新前，必须确认本机 runtime 指纹相符 ——
-        # 否则新代码引用了本机 runtime 里没有的依赖，换完就起不来。
         meta["requires_runtime"] = keys["runtime"]
         meta["requires_browser"] = keys["browser"]
     if layer == "browser":
         meta["dirs"] = L.browser_dir_names(frozen / "ms-playwright")
-        # 只跑 adb 的节点永远用不到浏览器；它占了 78% 的体积，值得让客户端能跳过。
         meta["optional"] = True
     return meta
 
 
 def _layers_txt(include: tuple[str, ...], keys: dict[str, str], frozen: Path) -> bytes:
-    """zip 根目录的 layers.txt —— 给 install.sh / install.ps1 读的行式清单。
-
-    刻意不让安装脚本去解 layers.json：bash 里没有 JSON 解析器，用 grep/sed 抠字段
-    在真实数据面前必然出错。行式清单 awk 一行就取到，powershell 与 Node 同样好读。
-    layers.json 保留给 manifest 与排查用。
-
-    格式：`<层> <指纹> [k=v ...]`，`#` 开头是注释。
-    注意与**安装后**的 `<bin>/layers.txt` 区分：那份只记 `<层> <指纹>`，是已装状态；
-    这份是"本 zip 携带什么、需要什么"，是包清单。
-    """
     lines = [
         "# 本 zip 携带的层。格式：<层> <指纹> [k=v ...]",
         "# 安装后的已装状态在 <bin>/layers.txt，只有 <层> <指纹> 两列。",
@@ -299,7 +257,6 @@ def _write_zip(
 
 
 def _pack_source(out_dir: Path, name: str, zip_path: Path) -> None:
-    """源码包（dev / 单测）。刻意保持旧结构 —— install.sh 的 venv+pip 路径没变。"""
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, "w") as zf:
@@ -368,11 +325,9 @@ def pack(
         _self_check_binary(frozen)
     keys = layer_keys(frozen, ver, osn, arch)
 
-    # 合并包：仅 runtime+app，快速首次安装。名字与旧版一致，体积显著变小。
     combined = _write_zip(zip_path, name, frozen, buckets, L.BOOTSTRAP_LAYERS,
                           ver=ver, osn=osn, arch=arch, keys=keys)
 
-    # 层包：增量更新用。
     layer_items: dict[str, dict] = {}
     for layer in L.LAYERS:
         if not buckets[layer]:
@@ -393,7 +348,6 @@ def pack(
     (out_dir / f"item-{osn}-{arch}.json").write_text(
         json.dumps(item, indent=2) + "\n", encoding="utf-8")
 
-    # Only successful probes may produce installable item metadata.
     return zip_path, item
 
 

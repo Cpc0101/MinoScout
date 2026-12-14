@@ -1,13 +1,3 @@
-"""Incremental evidence relay (manifest / pack-delta / import-verify / prune).
-
-Designed for Make-Before-Break edge node handoff without cloud object storage:
-  - Uses SQLite online backup (record_export.export_database) so active WAL commits are included.
-  - Streams per-task tar.gz archives directly to/from disk (never buffers full archives in RAM).
-  - `pack-delta` is strictly READ-ONLY on source disk: retention/budget rules are applied via
-    export-time filtering while always protecting tasks with unsynced outbox entries.
-  - `import-verify` refuses to overwrite active/conflicting tasks, enforces artifact completeness
-    for non-PASS tasks (while allowing declared PASS image pruning), and seeds PendingIndex.
-"""
 from __future__ import annotations
 
 from contextlib import closing
@@ -32,7 +22,7 @@ from mino_scout.runtime.records import TERMINAL, UNCONFIRMED_RECORDS, handoff_fo
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_RETENTION_DAYS = 7.0
-DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 BUNDLE_VERSION = 2
 _CHUNK_SIZE = 1024 * 1024
 
@@ -70,7 +60,6 @@ def resolve_records_root(
     account_profile: str = "",
     allow_missing: bool = False,
 ) -> tuple[Path | None, str]:
-    """Resolve the active execution records root from explicit args or Scout config."""
     from mino_scout.config import config_dir, load_config
     from mino_scout.runtime.storage_scope import namespace
 
@@ -94,7 +83,6 @@ def resolve_records_root(
         origin = str(cfg.get("authenticated_nexus_origin") or "").strip()
         if owner and origin:
             from mino_scout.config import nexus_ws_url
-            # Match script_records.bind() exact profile hash first; fall back to storage_scope.namespace().
             ws_profile = hashlib.sha256(json.dumps([nexus_ws_url(origin), owner]).encode()).hexdigest()
             origin_profile = namespace(owner, origin)
             if (base / "accounts" / ws_profile).is_dir():
@@ -130,7 +118,6 @@ def resolve_records_root(
 
 
 def _legacy_sibling_root(root: Path | None) -> Path | None:
-    """Return legacy `<account>/records` when `root` is `<account>/workspaces/execution`, mirroring RecordStore."""
     if root is None:
         return None
     if root.name == "execution" and root.parent.name == "workspaces":
@@ -163,7 +150,6 @@ def _database_digest(db):
 
 
 def _inspect_task_folder(folder: Path, *, source_root: Path | None = None, metadata_only: bool = False, db_path: Path | None = None, task_id: str | None = None, measure_disk: bool = False) -> dict[str, Any]:
-    """Read summary metadata, outbox sync state, artifact inventory, and content digest for one task folder."""
     db_path = db_path or folder / "records.sqlite3"
     if folder.is_symlink() or db_path.is_symlink() or not db_path.is_file():
         raise ValueError("record_shard_missing_or_invalid")
@@ -269,7 +255,6 @@ def _inspect_task_folder(folder: Path, *, source_root: Path | None = None, metad
 
 
 def _scan_tasks(root: Path | None, *, include_legacy: bool = True, metadata_only: bool = False, measure_disk: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Scan task folders across primary root (and legacy `records/` if present), reporting scan errors."""
     roots: list[Path] = []
     if include_legacy:
         legacy = _legacy_sibling_root(root)
@@ -326,7 +311,6 @@ def records_manifest(root: Path | None, *, account_profile: str = "") -> dict[st
 
 
 def _prune_pass_images(folder: Path) -> tuple[int, int]:
-    """Delete on-disk image artifacts for a terminal synced PASS task; keep SQLite intact."""
     db_path = folder / "records.sqlite3"
     if not db_path.is_file():
         return 0, 0
@@ -362,14 +346,6 @@ def records_prune(
     retention_days: float = DEFAULT_RETENTION_DAYS,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Enforce retention_days & max_bytes caps on synced terminal records only.
-
-    Priority order (NEVER touches non-terminal/active tasks OR tasks with unsynced outbox entries):
-      1. Remove on-disk image artifacts of synced terminal PASS tasks (expired or over budget),
-         preserving PASS SQLite step/assertion summaries.
-      2. Evict oldest synced terminal PASS task directories ONLY if still over max_bytes.
-      3. Last resort: evict oldest synced terminal non-PASS task directories ONLY if still > max_bytes.
-    """
     rows, scan_errors = _scan_tasks(root)
     before_bytes = sum(r["bytes"] for r in rows)
     if scan_errors:
@@ -394,7 +370,6 @@ def records_prune(
 
     ordered = sorted(rows, key=lambda r: (r["updated_ts"], r["task_id"]))
 
-    # Tier 1: prune PASS image artifacts on expired synced tasks or while over budget (preserves SQLite summary).
     for r in ordered:
         if not r["all_terminal"] or r["protected"] or r["status"] != "pass":
             continue
@@ -407,7 +382,6 @@ def records_prune(
             r["bytes"] = max(0, r["bytes"] - freed)
             pruned_artifacts += count
 
-    # Tier 2: evict oldest synced terminal PASS folders ONLY if still over budget.
     remaining: list[dict[str, Any]] = []
     for r in ordered:
         if r["all_terminal"] and not r["protected"] and r["status"] == "pass" and current_bytes > budget:
@@ -417,7 +391,6 @@ def records_prune(
             continue
         remaining.append(r)
 
-    # Tier 3: last resort - evict oldest synced terminal non-pass tasks ONLY if still over max_bytes.
     if current_bytes > budget:
         for r in remaining:
             if current_bytes <= budget:
@@ -460,7 +433,6 @@ def _pack_single_task(
             if a["is_image"] and a["filename"]:
                 omitted_rels.add(Path(a["filename"]).as_posix())
 
-    # Track already-missing PASS images (from an earlier prune) as pruned as well.
     pruned_artifacts: list[str] = []
     expected_artifacts: list[str] = []
     for a in task_info["artifacts"]:
@@ -480,7 +452,6 @@ def _pack_single_task(
         if snapshot["sha256"] != task_info["sha256"]:
             raise ValueError(f"record_changed_during_pack:{task_id}")
 
-        # Stream sqlite snapshot + selected artifact files into tar.gz directly on disk.
         tmp_archive = out_dir / f".{archive_name}.{uuid.uuid4().hex}.tmp"
         try:
             with tarfile.open(tmp_archive, mode="w:gz", compresslevel=3) as tar:
@@ -518,11 +489,6 @@ def _plan_readonly_export(
     retention_days: float,
     max_bytes: int,
 ) -> tuple[list[tuple[dict[str, Any], bool]], dict[str, Any]]:
-    """Compute a read-only export plan without mutating source files.
-
-    Returns (selected_items_with_omit_pass_images_flag, plan_summary).
-    Tasks with `has_pending_sync` are strictly protected and never dropped or stripped.
-    """
     cutoff = time.time() - max(0.0, float(retention_days)) * 86400.0
     budget = max(0, int(max_bytes))
 
@@ -532,12 +498,10 @@ def _plan_readonly_export(
     )
     omit_images: dict[str, bool] = {r["task_id"]: False for r in terminal_rows}
     excluded: set[str] = set()
-    # Only the SQLite backup and referenced artifacts reach the VM, never Git worktrees or WAL sidecars.
     est_bytes: dict[str, int] = {r["task_id"]: r["export_bytes"] for r in terminal_rows}
     current_bytes = sum(est_bytes.values())
     filtered_bytes = 0
 
-    # Tier 1 (export-time): omit PASS image artifacts for expired or over-budget synced PASS tasks.
     for r in terminal_rows:
         if r["protected"] or r["status"] != "pass":
             continue
@@ -551,7 +515,6 @@ def _plan_readonly_export(
             current_bytes = max(0, current_bytes - img_bytes)
             filtered_bytes += img_bytes
 
-    # Tier 2 (export-time): exclude oldest synced PASS tasks only if still over budget.
     for r in terminal_rows:
         if current_bytes <= budget:
             break
@@ -562,7 +525,6 @@ def _plan_readonly_export(
         current_bytes = max(0, current_bytes - saved)
         filtered_bytes += saved
 
-    # Tier 3 (export-time): exclude oldest synced non-PASS tasks only if still over budget.
     for r in terminal_rows:
         if current_bytes <= budget:
             break
@@ -596,7 +558,6 @@ def records_pack_delta(
     max_bytes: int = DEFAULT_MAX_BYTES,
     account_profile: str = "",
 ) -> dict[str, Any]:
-    """Read-only export-time filtered delta pack (never deletes or mutates source records)."""
     from mino_scout.runtime.slot import host_instance_id, slot_node_id
 
     out_dir = out_dir.expanduser().resolve()
@@ -714,7 +675,6 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
 
 
 def _verify_extracted_task(stage_dir: Path, chunk: dict[str, Any] | None = None) -> list[str]:
-    """Verify SQLite integrity, artifact completeness & SHA256s; return pending outbox attempt_ids."""
     db_path = stage_dir / "records.sqlite3"
     if not db_path.is_file() or db_path.is_symlink():
         raise ValueError("imported_sqlite_missing")
@@ -812,7 +772,6 @@ def _sync_staged_task(stage: Path, info: dict):
 
 
 def _matches_after_ack(stage_dir, staged, existing):
-    """Compare the whole shard after simulating only normal, monotone ACKs on the disposable copy."""
     if staged["acked_versions"].keys() != existing["acked_versions"].keys():
         return False
     advanced = []
@@ -831,7 +790,6 @@ def _matches_after_ack(stage_dir, staged, existing):
                           (version, attempt, version)).rowcount != 1:
                 return False
             db.execute("DELETE FROM outbox WHERE attempt_id=? AND version<=?", (attempt, version))
-        # Closing without committing rolls back the simulation. No writes reach the installed shard.
         return _compute_fingerprint(_database_digest(db), staged["artifacts"]) == existing["sha256"]
 
 
@@ -841,7 +799,6 @@ def records_import_verify(
     in_dir: Path,
     account_profile: str = "",
 ) -> dict[str, Any]:
-    """Verify every chunk's SHA256 + SQLite/artifact integrity, guard conflicts, install atomically, and seed PendingIndex."""
     in_dir = in_dir.expanduser().resolve(strict=True)
     manifest_path = in_dir / "bundle_manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -947,8 +904,6 @@ def records_import_verify(
                 _sync_staged_task(stage_dir, info)
                 stage_dir.rename(dest_dir)
                 imported_tasks.append(task_id)
-            # Repeat the parent flush on identical replay: the previous rename may
-            # have succeeded while its directory flush (or the receipt) failed.
             _sync_directory(dest_dir.parent)
         finally:
             if stage_dir.exists():

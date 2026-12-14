@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable OTP wait smoke; also runs in the existing worker-check/CI path."""
 import sys
 from pathlib import Path
 

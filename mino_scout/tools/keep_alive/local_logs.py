@@ -1,4 +1,3 @@
-"""本机 Scout 日志路径与 tail（service-run 有界 stdout/stderr）。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,8 +20,6 @@ def _tail_file(path: Path, *, lines: int) -> list[str]:
     try:
         if lines <= 0:
             return path.read_text(encoding="utf-8", errors="replace").splitlines()
-        # Read backwards until there is an extra line: the leading partial line
-        # (and a possibly split UTF-8 character) must never enter the result.
         with path.open("rb") as stream:
             stream.seek(0, 2)
             position = stream.tell()
@@ -40,7 +37,6 @@ def _tail_file(path: Path, *, lines: int) -> list[str]:
             return []
     except OSError:
         return []
-
 
 
 def tail_logs(*, lines: int = 200) -> dict[str, Any]:

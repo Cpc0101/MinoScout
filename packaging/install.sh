@@ -1,19 +1,4 @@
 #!/usr/bin/env bash
-# Install Mino Scout next to config.json and register a daemon.
-#
-# 分层安装：zip 里带哪几层就装哪几层，没带的层原地不动。
-#
-#   layers.txt + runtime/         → 替换 bin/mino-scout 与 bin/_internal
-#   layers.txt + app/             → 替换 bin/app
-#   layers.txt + browser/         → 替换 bin/ms-playwright
-#   mino_scout/ + pyproject.toml  → 源码包（dev）：venv + pip，需要 Python 3.12+
-#
-# **刻意不再整体 rm -rf bin**：浏览器层实测 781 MB、占安装体积 78%，而它几乎从不变。
-# 分层前每次更新都要连它一起重下重铺，这是包体问题的一半。
-#
-# **安装根刻意仍是 $PREFIX/bin**：Studio 的 scoutBinCandidates() 和 launchd plist
-# 都硬编码了 $PREFIX/bin/mino-scout 与 $PREFIX/bin/ms-playwright，换根等于跨仓破坏。
-# 层与目录的映射见 scripts/layers.py 的 PAYLOAD_DIRS —— 改那里要同步改这里。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -26,7 +11,6 @@ esac
 PREFIX="${MINO_SCOUT_HOME:-$HOME/.mino/scout}"
 LOG_DIR="$PREFIX/logs"
 
-# One explicit installation root for installer children and CLI commands.
 export MINO_SCOUT_HOME="$PREFIX"
 
 DEST="$PREFIX/bin"
@@ -35,8 +19,6 @@ LAYER_NAMES="runtime app browser"
 ROLLBACK_SNAPSHOT=""
 ROLLBACK_PATHS=()
 
-# macOS /bin/bash 是 3.2。set -u 下空数组 "${arr[@]}" 会报 unbound variable，
-# 且行号指向函数定义而不是 for 本身。先看长度再展开。
 rollback_restore() {
   local p
   if [[ ${#ROLLBACK_PATHS[@]} -gt 0 ]]; then
@@ -63,9 +45,7 @@ install_failed() {
 echo "Mino Scout → $PREFIX"
 mkdir -p "$PREFIX" "$LOG_DIR"
 
-# ---------------- 层清单读取 ----------------
 
-# zip 根的 layers.txt：`<层> <指纹> [k=v ...]`，# 开头是注释。
 zip_layer_key() {
   [[ -f "$ROOT/layers.txt" ]] || return 0
   awk -v l="$1" '/^#/ {next} $1==l {print $2; exit}' "$ROOT/layers.txt"
@@ -79,7 +59,6 @@ zip_layer_field() {
   ' "$ROOT/layers.txt"
 }
 
-# 安装后的 bin/layers.txt：只有 `<层> <指纹>` 两列，是已装状态。
 installed_layer_key() {
   [[ -f "$DEST/layers.txt" ]] || return 0
   awk -v l="$1" '/^#/ {next} $1==l {print $2; exit}' "$DEST/layers.txt"
@@ -97,7 +76,6 @@ record_layer() {
 }
 
 layer_target() {
-  # 层 → bin/ 下的相对路径。runtime 平铺到 bin/ 根，所以是空串。
   case "$1" in
     runtime) printf '%s' "" ;;
     app)     printf '%s' "app" ;;
@@ -106,9 +84,7 @@ layer_target() {
   esac
 }
 
-# ---------------- 落地 ----------------
 
-# 先拷到 .new 再 rename，把"目标已删、新的还没到位"的窗口压到一次 mv。
 replace_path() {
   local src="$1" dst="$2"
   rm -rf "$dst.new"
@@ -122,7 +98,6 @@ replace_path() {
 }
 
 harden() {
-  # GitHub 的 zip 常把嵌套的 Playwright/adb 二进制的 +x 丢掉；macOS 还会加隔离属性。
   local path="$1"
   [[ -e "$path" ]] || return 0
   if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -147,7 +122,6 @@ install_layer() {
   local layer="$1" src="$ROOT/$layer" rel target
   rel="$(layer_target "$layer")"
   if [[ -z "$rel" ]]; then
-    # runtime：逐个顶层条目替换，这样将来多出别的顶层文件也不用改脚本。
     local entry
     for entry in "$src"/*; do
       [[ -e "$entry" ]] || continue
@@ -163,8 +137,6 @@ install_layer() {
   echo "  层 $layer → ${rel:-bin/}  ($(zip_layer_key "$layer"))"
 }
 
-# app 层单独更新时，必须确认本机 runtime 与它是同一套依赖 —— 否则新代码引用了
-# 本机 runtime 里没有的依赖，换完就起不来，而症状是启动时一句 ImportError。
 check_app_gate() {
   local need have
   need="$(zip_layer_field app requires_runtime)"
@@ -192,7 +164,6 @@ install_layers() {
     cp "$DEST/layers.txt" "$ROLLBACK_SNAPSHOT"
   fi
 
-  # app-only 增量：先过闸门，再动任何文件。
   if [[ -d "$ROOT/app" && ! -d "$ROOT/runtime" ]]; then
     check_app_gate
   fi
@@ -365,8 +336,6 @@ write_launchd() {
 EOF
 }
 
-# CI 与本地自测只想验证"层有没有正确落地"，不该在跑测试的机器上留一个常驻服务。
-# 进程内热更也不重写 launchd / kickstart —— 由 schedule_reexec 拉起新二进制。
 if [[ -n "${MINO_SCOUT_SKIP_SERVICE:-}" ]]; then
   echo "MINO_SCOUT_SKIP_SERVICE — not registering, restarting or linking a daemon"
 elif [[ -n "${MINO_SCOUT_UPDATING:-}" ]]; then

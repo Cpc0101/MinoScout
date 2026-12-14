@@ -1,10 +1,3 @@
-"""Node config.
-
-Development lives in ``~/.mino-dev/scout``. Production lives in ``~/.mino/scout``.
-Scout persists ``scout_id`` here on first run. CLI flags ``--nexus`` / ``--token``
-override the file. ``nexus_url`` is an HTTP origin; this module derives the
-WebSocket ``/node`` URL.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -34,8 +27,6 @@ def _environment_dir(dev: bool) -> Path:
         explicit = str(os.environ.get("MINO_SCOUT_DEV_HOME") or "").strip()
         if explicit:
             return _expand_dir(explicit)
-        # Edge/container plugins installed as unfrozen Python packages pass MINO_SCOUT_HOME
-        # together with MINO_SLOT_NODE_ID; normal local dev still stays isolated in ~/.mino-dev.
         if str(os.environ.get("MINO_SLOT_NODE_ID") or "").strip():
             managed_home = str(os.environ.get("MINO_SCOUT_HOME") or "").strip()
             if managed_home:
@@ -45,7 +36,6 @@ def _environment_dir(dev: bool) -> Path:
     if override:
         return _expand_dir(override)
     return Path.home() / ".mino" / "scout"
-
 
 
 def config_dir() -> Path:
@@ -61,7 +51,6 @@ def config_dir() -> Path:
         other = other.resolve()
         if selected == other or selected in other.parents or other in selected.parents:
             raise ValueError("开发与正式 Scout 配置目录必须完全独立，不能相同或互相包含")
-    # Marker makes separate invocations with different override environments fail closed.
     marker = selected / ".scout-environment"
     expected = "development" if development() else "production"
     if marker.exists() and marker.read_text(encoding="utf-8").strip() != expected:
@@ -123,7 +112,6 @@ def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
 
 
 def sanitize_scout_id(raw: str) -> str:
-    """Letters and digits only; lowercase. Hyphens / underscores / dots are dropped."""
     return "".join(c for c in str(raw or "").lower() if c.isalnum())
 
 
@@ -165,7 +153,6 @@ def _machine_id() -> str:
 
 
 def generate_scout_id() -> str:
-    """16 lowercase hex from hostname + machine-id. No hyphens / underscores / dots."""
     material = f"{platform.node()}|{_machine_id()}"
     if development():
         material += "|development|" + str(config_dir())
@@ -181,7 +168,6 @@ def resolve_hostname() -> str:
 
 
 def resolve_scout_id(*, override: str = "", persist: bool = True) -> str:
-    """Managed identities are fixed; only unmanaged Scouts may override the configured ID."""
     sid = sanitize_scout_id(override)
     from mino_scout.runtime.slot import slot_node_id
     managed_slot = slot_node_id()
@@ -210,7 +196,6 @@ def resolve_scout_id(*, override: str = "", persist: bool = True) -> str:
 
 
 def nexus_origin(raw: str) -> str:
-    """Canonical control-plane identity, independent of HTTP/WebSocket spelling."""
     value = str(raw or "").strip()
     if not value or len(value) > 500 or any(c.isspace() or ord(c) < 32 for c in value):
         raise ValueError("nexus_url_required_or_invalid")
@@ -242,7 +227,6 @@ def nexus_ws_url(raw: str) -> str:
 
 
 def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] | None = None) -> tuple[str, str]:
-    """Explicit destinations; persisted credentials cannot follow an origin override."""
     cfg = config if config is not None else load_config()
     pending = str(cfg.get("pending_nexus_url") or "").strip()
     configured = pending or str(cfg.get("nexus_url") or "").strip()
@@ -299,7 +283,6 @@ def resolve_runtime(*, nexus: str = "", token: str = "", config: dict[str, Any] 
 
 
 def configure_proxy_bypass() -> None:
-    """Dial mino.local without going through a system HTTP proxy."""
     extra = ["localhost", "127.0.0.1", "::1", LAN_HOST, "0.0.0.0"]
     for key in ("no_proxy", "NO_PROXY"):
         cur = [p.strip() for p in str(os.environ.get(key) or "").split(",") if p.strip()]
@@ -310,11 +293,6 @@ def configure_proxy_bypass() -> None:
 
 
 def runtime_identity() -> dict[str, Any]:
-    """Public deployment identity; never returns tokens or URL credentials.
-
-    Source and frozen runtimes are separate environments. Destination aliases
-    do not select the storage namespace; neither runtime may cross environments.
-    """
     from urllib.parse import urlsplit
     from mino_scout.tools.update.app_version import process_build_identity
     ws, _ = resolve_runtime()

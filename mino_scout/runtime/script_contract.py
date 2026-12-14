@@ -1,4 +1,3 @@
-"""Shared script action results, executor names, failure types and import policy."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ _BANNED = {"adbutils", "uiautomator2", "playwright", "facebook", "facebook_wda",
 
 @dataclass(frozen=True, repr=False)
 class DeviceAction:
-    """One admitted action. Device resolution and stop checks stay live until dispatch."""
     capability: str
     platform: str
     run_id: str
@@ -25,7 +23,6 @@ class DeviceAction:
 
 
 def _frame_chain(frame: Any) -> list[str]:
-    """frame 参数归一成 iframe 选择器链；空值表示主文档。"""
     if frame is None or frame == "":
         return []
     if isinstance(frame, (list, tuple)):

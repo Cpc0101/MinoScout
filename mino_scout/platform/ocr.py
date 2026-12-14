@@ -1,4 +1,3 @@
-"""Local OCR over the current app screenshot; explicit, unique spatial targeting."""
 from __future__ import annotations
 
 import base64
@@ -55,7 +54,6 @@ def _tesseract(path, language, timeout):
     if result.returncode:
         raise _abort("本地 OCR 无法识别，请核对 Tesseract 语言包", "ocr_failed")
     nodes = []
-    # Group words into lines so an exact button label can contain spaces.
     lines = {}
     for row in csv.DictReader(StringIO(result.stdout), delimiter="\t"):
         if row.get("level") != "5" or not str(row.get("text") or "").strip():
@@ -80,8 +78,6 @@ def _vision(path, language, timeout):
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     binary = cache_dir / ("vision-" + fingerprint)
     if not binary.is_file():
-        # Case attempts use independent processes. Reuse a compiled helper across
-        # attempts; publish atomically so simultaneous first runs see no partial binary.
         with tempfile.TemporaryDirectory(prefix="compile_", dir=cache_dir) as folder:
             compiled = Path(folder) / "recognize"
             subprocess.run(["/usr/bin/swiftc", "-module-cache-path", str(Path(folder) / "modules"),
@@ -208,7 +204,6 @@ def locate(app, selector):
     b = target["bounds"]
     original = Image.open(BytesIO(base64.b64decode(app._shot.image_base64))).convert("RGB")
     original_ref = app._observation_id
-    # OCR may take seconds. Recheck the target pixels before entering a write API.
     app.screenshot(full_page=False, screenshot_params={"compress_ratio": 1.0})
     current = Image.open(BytesIO(base64.b64decode(app._shot.image_base64))).convert("RGB")
     crop = [max(0, int(b[0]) - 4), max(0, int(b[1]) - 4), min(width, math.ceil(b[2]) + 4), min(height, math.ceil(b[3]) + 4)]

@@ -1,4 +1,3 @@
-"""Webhook 通知的本机调用。密钥从本机私有文件读，不放进回执。"""
 from __future__ import annotations
 
 from typing import Any

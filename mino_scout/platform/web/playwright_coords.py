@@ -1,4 +1,3 @@
-"""Web 执行：视口坐标解析（千分比 0–1000 或像素），不依赖 DOM 定位。"""
 from __future__ import annotations
 
 from typing import Any
@@ -27,7 +26,6 @@ def to_viewport_xy(x: Any, y: Any, page: Any) -> tuple[int, int]:
 
 
 def resolve_viewport_xy(params: dict[str, Any] | None, page: Any) -> tuple[int, int]:
-    """从 params.x/y 或 fallback_xy 解析为视口像素坐标。"""
     p = dict(params or {})
     if p.get("coordinate_space") == "viewport_pixels":
         w, h = viewport_wh(page)

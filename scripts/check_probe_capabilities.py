@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable debug and mocked OTP/Chromium probe checks; no external access."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -55,7 +54,6 @@ def main():
             assert counts['debug_completed'] == 1 and counts['assertions_judged'] == 0
             assert counts['formal_case_verdicts'] == 0 and not counts['source_mapping_present']
             assert result['formal_case_verdict'] is None
-            # Recorded assertions in debug still cannot become formal verdicts.
             assert signals({'status': 'completed'}, [{'status': 'pass'}], source_mapping={'case_id': 'C1'}, evidence_count=1)['execution_signals']['formal_case_verdicts'] == 0
         finally:
             stop.set(); thread.join(timeout=10); os.chdir(previous)
@@ -193,7 +191,6 @@ def playwright_probe_smoke():
             write(chrome[0], executable=True)
             assert hub.probe_playwright()[0] == healthy and counts["start"] == 4
 
-            # A package/layer revision or explicit browser root is a new driver generation.
             newer = write(bundle / "new-package.json", b'{"version":"fixture-next"}')
             newer.replace(bundle / "package.json")
             chrome[0] = write(install / "next" / "chrome", executable=True)
@@ -214,8 +211,6 @@ def playwright_probe_smoke():
             write(node, b"new bundle launcher", executable=True)
             assert hub.probe_playwright()[0] == healthy and counts["start"] == 7
 
-            # Driver failures aren't sticky; repeated heartbeats during the small
-            # retry window must not start more drivers.
             break_start[0] = True
             write(revision_file, b'{"fixture":"second revision"}')
             for _ in range(12):
@@ -226,8 +221,6 @@ def playwright_probe_smoke():
             assert hub.probe_playwright()[0] == healthy
             assert counts == {"start": 9, "stop": 8}
 
-            # No other caller launches while a resolution is in flight; a driver
-            # started before a layer switch cannot publish into the new generation.
             write(launcher, b"launcher in-flight generation", executable=True)
             pause[0] = True
             with ThreadPoolExecutor(max_workers=2) as pool:

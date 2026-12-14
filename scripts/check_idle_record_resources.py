@@ -1,4 +1,3 @@
-"""Check idle record polling in disposable databases, including concurrent claiming."""
 from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor

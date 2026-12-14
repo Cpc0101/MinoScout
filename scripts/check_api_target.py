@@ -1,4 +1,3 @@
-"""Real API workers with loopback HTTP; the private dispatch fixture also supports Web."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -223,19 +222,16 @@ def main():
                 assert not list((base / 'script-scratch').glob('[0-9a-f]' * 32))
                 results.append({'summary': result, 'events': events, 'metadata': metadata})
             assert counts['submit'] == counts['auth'] == 2, counts
-            # Actual lost write acknowledgement is isolated and never retried.
             (scripts / 'C1.py').write_text(header + body.replace("post('submit'", "post('lost'"))
             git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Lost acknowledgement')
             result = run(payload('lost', 7, script_revision=git('rev-parse', 'HEAD'), request_path='lost'))
             assert result['status'] == 'blocked' and result['reason_code'] == 'api_write_outcome_unknown' and result['resource_isolated'], result
             assert counts['lost'] == 1
-            # Real worker import gate fails before touching HTTP.
             (scripts / 'C1.py').write_text('import subprocess\n' + header + body)
             git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Forbidden import')
             before = dict(counts)
             result = run(payload('forbidden', 5, script_revision=git('rev-parse', 'HEAD')))
             assert result['reason_code'] == 'script_admission_failed' and counts == before, result
-            # UI initialization is blocked without contacting any driver.
             (scripts / 'C1.py').write_text(header + body.replace('def run(case):', 'def run(case):\n    app = case.init(case.config.service)'))
             git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'API has no UI')
             result = run(payload('ui', 5, script_revision=git('rev-parse', 'HEAD')))

@@ -1,4 +1,3 @@
-"""Windows 用例脚本里的定位。坐标写在该渠道的 locator_spec。"""
 from __future__ import annotations
 
 

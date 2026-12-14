@@ -1,14 +1,3 @@
-"""安装包来源解析与包内身份读取。
-
-Scout 只接受「本机可访问的路径」或「可下载地址」，不接受经 Nexus 上传安装包：
-
-- `path`：Scout 主机上的绝对路径。SMB / NFS 已挂载后就是普通路径。
-- `url` ：`http(s)` 直链，下载到临时文件后安装。
-- `url` ：`smb://[用户@]主机/共享名/文件路径`，macOS 上用 `open -g` 挂载共享盘、
-  等卷出现后按剩余路径取文件（凭证由系统挂载配置处理，不接受明文密码）。
-
-下载与挂载都产生临时状态；调用方用 `release()` 清理。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -31,24 +20,18 @@ TAG = "AppPackage"
 
 _SMB_RE = re.compile(r"^smb://(?:([^@/]+)@)?([^/]+)/([^/]+)(?:/(.+))?$")
 _HTTP_RE = re.compile(r"^https?://", re.IGNORECASE)
-# 只解析这些后缀的包内身份；其余只回报大小与摘要。
 _INSPECTABLE = {".ipa", ".app", ".dmg", ".pkg", ".apk", ".apks", ".xapk", ".apkm"}
 _MAX_BYTES = 2 * 1024**3
 
 
 class PackageError(ValueError):
-    """取包或验包失败。消息直接给用户看，不夹内部栈。"""
 
     def __init__(self, message: str, *, code: str = "package_invalid"):
         super().__init__(message)
         self.code = code
 
 
-# ---------------------------------------------------------------- 来源解析
-
-
 def resolve_source(params: dict[str, Any], *, platform: str = "") -> tuple[Path, str]:
-    """→ (本机路径, 需要清理的临时文件)。给不出路径时抛 `PackageError`。"""
     raw = dict(params or {})
     path = str(raw.get("path") or "").strip()
     url = str(raw.get("url") or "").strip()
@@ -73,7 +56,6 @@ def resolve_source(params: dict[str, Any], *, platform: str = "") -> tuple[Path,
 
 
 def release(temp: str) -> None:
-    """删掉为本次安装下载的临时文件；失败不抛。"""
     if not temp:
         return
     try:
@@ -156,14 +138,7 @@ def _smb_root(share: str) -> Path | None:
     return sorted(candidates, key=lambda item: len(item.name))[0] if candidates else None
 
 
-# ---------------------------------------------------------------- 包内身份
-
-
 def sha256_file(path: Path, *, limit: int = _MAX_BYTES) -> str:
-    """装前摘要，用来在回执里指认「装的是哪一份字节」。
-
-    `.app` 是目录，摘要按目录内容算（路径 + 大小 + mtime），不是读文件。
-    """
     if path.is_dir():
         return _sha256_tree(path)
     digest = hashlib.sha256()
@@ -178,7 +153,6 @@ def sha256_file(path: Path, *, limit: int = _MAX_BYTES) -> str:
 
 
 def _sha256_tree(root: Path) -> str:
-    """目录摘要：相对路径 + 大小 + 修改时间，按路径排序后喂给同一个哈希。"""
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         try:
@@ -191,7 +165,6 @@ def _sha256_tree(root: Path) -> str:
 
 
 def inspect_package(path: Path, *, platform: str = "") -> dict[str, Any]:
-    """读包内身份与摘要。读不出来不抛，返回带 `reason` 的空结果。"""
     out: dict[str, Any] = {"file": str(path), "size": _size(path), "sha256": "", "reason": ""}
     try:
         out["sha256"] = sha256_file(path)
@@ -215,7 +188,7 @@ def inspect_package(path: Path, *, platform: str = "") -> dict[str, Any]:
             out.update(_inspect_apk(path))
         elif suffix in {".dmg", ".pkg", ".apks", ".xapk", ".apkm"}:
             out["reason"] = "identity_not_read_without_mount"
-    except Exception as exc:  # 验包是旁路，不能因为读不出元数据拒绝安装
+    except Exception as exc:
         out["reason"] = f"{type(exc).__name__}: {exc}"[:200]
     return out
 
@@ -247,7 +220,6 @@ def _inspect_bundle(bundle: Path) -> dict[str, Any]:
 
 
 def _inspect_apk(path: Path) -> dict[str, Any]:
-    """APK 身份来自二进制 `AndroidManifest.xml`。不依赖 aapt / aapt2。"""
     from mino_scout.tools import axml
 
     with zipfile.ZipFile(path) as archive:
@@ -292,7 +264,6 @@ _PROFILE_PLIST = re.compile(rb"<\?xml.*?</plist>", re.DOTALL)
 
 
 def _read_profile(raw: bytes) -> dict[str, Any]:
-    """描述文件是 CMS 包着的 plist；只取明文 plist 段，不校验证书链。"""
     match = _PROFILE_PLIST.search(raw)
     if not match:
         return {"reason": "profile_not_plain_plist"}
@@ -312,14 +283,12 @@ def _read_profile(raw: bytes) -> dict[str, Any]:
         "device_count": len(devices),
         "expires": expiry.isoformat() if hasattr(expiry, "isoformat") else str(expiry or ""),
         "provisions_all_devices": bool(payload.get("ProvisionsAllDevices")),
-        # 0 台且不是企业包 → App Store / TestFlight 描述文件，没有 UDID 白名单。
         "kind": ("enterprise" if payload.get("ProvisionsAllDevices")
                  else "adhoc" if devices else "store"),
     }
 
 
 def copy_tree(source: Path, destination: Path) -> None:
-    """`.app` 落盘：先删旧的再 `ditto`，失败时保留原目录。"""
     backup = destination.with_name(destination.name + ".mino-previous-" + str(int(time.time())))
     if destination.exists():
         shutil.move(str(destination), str(backup))

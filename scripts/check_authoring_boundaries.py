@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline stage-boundary checks; no real account, device, or network access."""
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,7 +110,6 @@ def check_stages():
         case, app = fixture(authoring=authoring)
         error = rejects('locator_missing', lambda: R._Nexus(case).blocked(
             'frozen control missing; no click', reason_code='locator_missing'))
-        # Catching blocked cannot enable subsequent writes or manufacture a pass.
         assert case._latched_error is error
         case._recipe_inspecting = False
         real_app = object.__new__(R.App)
@@ -149,7 +147,6 @@ def check_observations():
     case, app = fixture()
     app._control_cell = lambda control: {'selector':{'kind':'role','value':'button','name_regex':'Add .*address'}}
     rejects('locator_exploration_denied', lambda: D.control_selector(app,'checkout.add'))
-    # Action resolution rejects exploratory selectors before contacting a device.
     real_app = object.__new__(R.App)
     real_app._case, real_app.key = case, 'sample'
     rejects('locator_exploration_denied', lambda: real_app._cell_params(app._control_cell('x'), app._control_cell('x')['selector'], None))
@@ -161,7 +158,6 @@ def check_observations():
     app._control_cell = lambda control: {'selector':{'kind':'role','value':'button','name_regex':'Add .*address'}}
     assert D.control_selector(app,'checkout.add')['name_regex']
 
-    # The only synthetic observation is supplied by this disposable fixture.
     from unittest.mock import patch
     for authoring in (True, False):
         case, app = fixture(authoring=authoring)
@@ -172,7 +168,6 @@ def check_observations():
                 assert case._assertions[-1]['status'] == 'accepted'
             else:
                 rejects('assertion_failed', lambda: D.verify(app,'text','READY',strict=False))
-
 
 
 def check_extended_observations():

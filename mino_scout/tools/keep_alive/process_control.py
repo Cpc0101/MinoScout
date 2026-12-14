@@ -1,4 +1,3 @@
-"""Local process control without signals on Windows or interpreter flags on frozen apps."""
 from __future__ import annotations
 
 import json
@@ -74,7 +73,6 @@ def stop_requested_for(pid: int, created: float) -> bool:
 
 
 def terminate_windows(pid: int, created_at: float) -> None:
-    """Last resort targets the exact process, never every process named Scout."""
     import psutil
     try:
         process = psutil.Process(pid)

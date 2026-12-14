@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Merge per-OS item-*.json fragments into releases/scout/manifest.json.
-
-## 分层字段
-
-每个 item 除了原有的顶层字段（`url` / `sha256` / `filename` —— 指向**合并包**），
-多一个 `layers`，每层带自己的 `key` / `url` / `sha256` / `bytes`：
-
-    {"version": "0.1.7", "items": [{
-      "os": "darwin", "arch": "arm64",
-      "url": ".../MinoScout-0.1.7-darwin-arm64.zip",     ← 合并包，全新安装用
-      "sha256": "...", "filename": "...", "bytes": 460599937,
-      "layers": {
-        "runtime": {"key": "rt-...", "url": "...", "bytes": 86400810},
-        "app":     {"key": "0.1.7",  "url": "...", "bytes": 89522,
-                    "requires_runtime": "rt-...", "requires_browser": "bw-..."},
-        "browser": {"key": "bw-...", "url": "...", "bytes": 374147780, "optional": true}
-      }
-    }]}
-
-**顶层字段刻意一个不动**：分层前的 Studio 只读 `url` / `sha256` / `filename`，
-它会继续下合并包、装全量，行为与以前完全一致。新客户端才去看 `layers`，
-拿本机 `<bin>/layers.txt` 的指纹逐层比对，只下不一致的层。
-
-`bytes` 是给客户端在下载前告诉用户"这次要下 87 KB 还是 439 MB"用的。
-"""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +11,6 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# 层内需要原样带到 manifest 的字段。url 由 prefix + filename 拼出，不在这里。
 _LAYER_PASSTHROUGH = (
     "key", "sha256", "bytes", "filename",
     "requires_runtime", "requires_browser", "optional", "dirs",
@@ -69,11 +43,6 @@ def _build_layers(raw: dict, prefix: str) -> dict:
 
 
 def validated_rollback_evidence(items, evidence):
-    """Validate explicit release-operator attestations; never infer compatibility.
-
-    Every declared pair must cover all shipped platforms. Evidence references
-    remain auditable in the manifest; this does not execute the actual drill.
-    """
     if not isinstance(evidence, list):
         raise ValueError("rollback evidence must be a JSON array")
     builds = {row.get("build_id") for row in items}

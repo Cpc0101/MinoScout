@@ -5,7 +5,6 @@ public enum MinoNetworkError: Error {
     case testBuildRequired, identityInvalid, controlInvalid, offline, cancelled
 }
 
-/// The app keeps its own URLSession and authentication delegate. Hooks run on its delegate queue.
 public final class MinoNetwork: @unchecked Sendable {
     fileprivate struct Settings {
         var id = "", session = "", challenge = ""
@@ -141,7 +140,6 @@ public final class MinoNetwork: @unchecked Sendable {
         }
     }
 
-    /// Call before task creation; submit returned request to the app's ORIGINAL URLSession.
     public func begin(_ request: URLRequest) throws -> Request {
         lock.lock(); let scope = settings; lock.unlock()
         let handle = try Request(owner: self, scope: scope, request: request)
@@ -190,7 +188,7 @@ public final class MinoNetwork: @unchecked Sendable {
                 if let data = uploadData { self.request.setValue(String(data.count), forHTTPHeaderField: "Content-Length") }
             }
         }
-        /// Only data-backed bodies can be replayed. Never replay a caller-owned one-shot stream.
+
         public func newBodyStream() -> InputStream? {
             lock.lock(); defer { lock.unlock() }
             if uploadData == nil { return nil }
@@ -204,14 +202,14 @@ public final class MinoNetwork: @unchecked Sendable {
             lock.lock(); uploadBytes += count; lock.unlock()
             if rate > 0 { try owner.pause(scope, until: start + UInt64(Double(total) / Double(rate) * 1000000000), cancelled: { self.cancelled }) }
         }
-        /// Call before forwarding didReceive response to the original app logic.
+
         public func headers(_ response: HTTPURLResponse) {
             lock.lock(); defer { lock.unlock() }
             if ended { return }
             hasHeaders = true; status = response.statusCode; downloadStarted = MinoNetwork.now()
             owner.emit(scope, evidence(kind: "response_headers"))
         }
-        /// Call before forwarding each chunk. Bounded buffering and monotonic pacing backpressure the delegate queue.
+
         public func receive(_ data: Data) throws {
             lock.lock(); defer { lock.unlock() }
             guard !ended && hasHeaders else { throw MinoNetworkError.identityInvalid }
@@ -244,7 +242,7 @@ public final class MinoNetwork: @unchecked Sendable {
             if let text = value as? String { return text.count <= 2048 }
             return value is NSNumber || value is NSNull
         }
-        /// Call exactly once from didCompleteWithError, including cancellation; no request is replayed by this SDK.
+
         public func complete(error: Error?) {
             lock.lock(); defer { lock.unlock() }
             if ended { return }; ended = true

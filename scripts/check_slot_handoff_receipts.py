@@ -1,4 +1,3 @@
-"""Offline lifecycle contract: real control files and record shards, simulated Nexus acknowledgements."""
 import asyncio
 import os
 from pathlib import Path
@@ -89,7 +88,6 @@ def main():
         assert wait_h1()["drained"]
         assert not slot.resume_slot(drain_request_id="wrong", timeout_sec=0)["ok"]
         assert not slot.resume_slot(drain_request_id="h1", timeout_sec=0)["ok"]
-        # A retry must observe a confirmed post-resume state rather than the local marker.
         worker = threading.Thread(target=lambda: (time.sleep(.05), beat()))
         worker.start()
         resumed = slot.resume_slot(drain_request_id="h1", timeout_sec=1)
@@ -119,7 +117,6 @@ def main():
         os.environ["MINO_NODE_TOKEN_ORIGIN"] = "https://edge.invalid"
         assert config.resolve_runtime(nexus="https://edge.invalid", config={}) == ("wss://edge.invalid/node", "fixture")
 
-        # Unmanaged REGISTERED nodes never send slot.state_ack until explicitly drained.
         os.environ.pop("MINO_SLOT_NODE_ID")
         os.environ.pop("MINO_HOST_INSTANCE_ID")
         slot.clear_drain_on_startup()

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Validate captured MCP sheet pages with the source parser; never register or write."""
 from __future__ import annotations
 
 import argparse

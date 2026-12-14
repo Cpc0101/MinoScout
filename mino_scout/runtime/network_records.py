@@ -1,4 +1,3 @@
-"""Persistent request index and bounded replay exports; no request is replayed here."""
 import json
 import re
 import shlex
@@ -43,7 +42,6 @@ def request_data(request):
         try:
             parsed = redact(json.loads(body))
         except ValueError:
-            # Unstructured upload/form bodies can contain credentials or bytes.
             truncated = True
     headers = redact(dict(request.headers))
     if len(json.dumps(headers).encode()) > 16384:

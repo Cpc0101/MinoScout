@@ -1,10 +1,3 @@
-"""Cross-platform private files for node-local plugin secrets.
-
-Values are plaintext JSON protected by user-private permissions. The directory is
-created as 0700 and every value/lock file as 0600. Writes use an exclusive
-temporary file followed by an atomic replacement. A per-account process lock
-serializes updates across Scout helpers.
-"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -21,7 +14,6 @@ _FILE_MODE = 0o600
 
 
 def _windows_secure_path(path: Path, *, directory: bool) -> None:
-    """Replace inherited Windows ACLs with full control for this user only."""
     if os.name != "nt":
         return
     import ctypes
@@ -97,7 +89,6 @@ def _windows_secure_path(path: Path, *, directory: bool) -> None:
 
 
 def root() -> Path:
-    """Return the profile-scoped private storage directory."""
     from mino_scout.plugins.paths import data_dir
 
     return data_dir() / "plugin-secrets"
@@ -146,7 +137,6 @@ def _ensure_root(directory: Path) -> None:
 
 @contextmanager
 def locked_account(account: str):
-    """Serialize access to one account and yield its value entry."""
     directory = root()
     _ensure_root(directory)
     name = hashlib.sha256(str(account).encode("utf-8")).hexdigest()
@@ -222,7 +212,6 @@ class Entry:
         return self.directory / self.name
 
     def read(self) -> tuple[bool, str | None]:
-        """Return (exists, value); None is a deletion tombstone."""
         if self.directory_fd is None:
             try:
                 info = self.path.lstat()

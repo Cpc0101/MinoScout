@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline incident regression; synthetic controls, no browser/account/network."""
 from __future__ import annotations
 
 import ast

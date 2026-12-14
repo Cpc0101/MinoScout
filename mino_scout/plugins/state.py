@@ -1,4 +1,3 @@
-"""插件非密钥参数写在节点目录。心跳只报安装与是否已配置。"""
 from __future__ import annotations
 
 import json
@@ -20,7 +19,6 @@ def config_locked(fn):
             return fn(*args, **kwargs)
     return wrapped
 
-# 插件类别。MCP 还没有具体项。bot = Webhook 只发通知。
 PLUGIN_CLASSES = ("cli", "bot", "mail", "mcp")
 
 
@@ -148,10 +146,6 @@ def installed(kind: str, plugin_id: str) -> bool:
 
 @config_locked
 def release_import_block(kind: str, plugin_id: str) -> bool:
-    """插件已经装好时，去掉导入时留下的停用标记。
-
-    只解除 import_blocked。导入时关掉的对话渠道保持关闭，仍由配置页单独打开。
-    """
     if not installed(kind, plugin_id):
         return False
     root = load_state()
@@ -170,7 +164,6 @@ def release_import_block(kind: str, plugin_id: str) -> bool:
 
 @config_locked
 def release_installed_import_blocks() -> list[str]:
-    """把已经安装、但仍标着 import_blocked 的配置解开。"""
     root = load_state()
     items = root.get("items")
     if not isinstance(items, dict):
@@ -192,7 +185,6 @@ def release_installed_import_blocks() -> list[str]:
 
 
 def configured(node_id: str, kind: str, plugin_id: str) -> bool:
-    """Return whether required values exist in the local private store."""
     row = spec(kind, plugin_id)
     if row is None or not row.get("fields"):
         return False
@@ -318,7 +310,6 @@ def _field_type(row: dict[str, Any], key: str) -> str:
 
 @config_locked
 def remember_secret(node_id: str, kind: str, plugin_id: str, field: str, secret: str) -> None:
-    """扫码登录这类不走表单的密钥。只在清单里记「有没有」，明文进本机私有文件。"""
     text = str(secret or "")
     if text:
         put_secret(account_name(node_id, kind, plugin_id, field), text)
@@ -363,7 +354,6 @@ def clear_plugin_secrets(node_id: str, kind: str, plugin_id: str) -> None:
 
 
 def verify_local_owner(user_id: str, nexus_url: str) -> None:
-    """首次确认账号时启用独立空存储，不继承无归属旧配置及消息。"""
     from mino_scout.config import load_config, save_config
     from urllib.parse import urlsplit
     uid = str(user_id or "").strip()

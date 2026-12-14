@@ -1,4 +1,3 @@
-"""CoreDevice app-container file exchange; JSON receipts, no WDA or host listener."""
 import json
 import subprocess
 import tempfile
@@ -12,7 +11,6 @@ def _command(udid, application_id, arguments, directory):
     command = ['xcrun', 'devicectl', 'device', *arguments, '--device', udid,
                '--domain-type', 'appDataContainer', '--domain-identifier', application_id,
                '--timeout', '10', '--json-output', str(receipt)]
-    # A corrupt app log cannot fill the host disk before post-copy validation.
     result = subprocess.run(['/bin/sh', '-c', 'ulimit -f 2048 || exit 125; exec "$@"', 'mino-network', *command],
                             capture_output=True, timeout=15)
     if result.returncode or not receipt.is_file() or receipt.stat().st_size > 1048576:

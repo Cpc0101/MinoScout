@@ -1,4 +1,3 @@
-"""Bounded JSON note payloads; validation never truncates evidence."""
 from __future__ import annotations
 
 import json
@@ -17,7 +16,6 @@ SECRET_FIELDS = frozenset({"password", "passwd", "pwd", "otp", "otp_code", "toke
 
 
 def note_payload(message, fields):
-    """Return a detached JSON copy, with credential keys explicitly redacted."""
     if not isinstance(message, str) or not isinstance(fields, dict):
         raise ValueError("note_data_invalid")
     if len(message) > MAX_NOTE_MESSAGE:

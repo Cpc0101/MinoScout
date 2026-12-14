@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline runtime smoke in disposable workspaces; no device or network calls."""
 from __future__ import annotations
 
 import os
@@ -181,8 +180,6 @@ def runtime_smoke(base):
             assert result['status']=='failed' and notes(store,payload)[-1]=='project_post',result
             _,result=execute(good)
             assert result['status']=='completed',result
-            # The production debug worker automatically budgets read-only fragments;
-            # changing source bytes or request IDs is not fresh UI evidence.
             def fragment(index):
                 request='probe-' + str(index)
                 debug_commands.submit(store,payload.task_id,payload.attempt_id,{'client_request_id':request,
@@ -397,7 +394,6 @@ def otp_request_smoke():
             rejected("otp_environment_unavailable", lambda: scout.otp(account, request=token))
             assert token not in case._otp_requests
             inbox.epoch = 7
-            # A legacy call still uses the parent-recorded last account, never a worker-supplied address.
             bind_account(jobs[0], "fixture", recipient, policy)
             token = scout.otp_request()
             inbox.add(502, recipient, "765432")

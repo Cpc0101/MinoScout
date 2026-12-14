@@ -1,4 +1,3 @@
-"""节点指令和具名插件能力。密钥只在本进程里读，不写进回执。"""
 from __future__ import annotations
 
 import time
@@ -76,7 +75,6 @@ def handle_node_plugin(core: Any, req: P.Execute, cmd: str, event: Any, started:
 
 
 def executor_manifest(*, ready: bool) -> P.ExecutorManifest:
-    """Finite implementation surface; configuration is reported separately."""
     return P.ExecutorManifest(id="host_plugin", available=bool(ready),
         provides=["plugin.gmail.fetch_otp"] if ready else [],
         reason="" if ready else "plugin_owner_unverified")
@@ -134,8 +132,6 @@ def handle_plugin_cap(core: Any, req: P.Execute, cap: str) -> EventResult:
         summary=str(data.get("summary") or "完成"),
         raw_response=_public_payload(data),
     )
-
-
 
 
 def _public_payload(data: dict[str, Any]) -> dict[str, Any]:

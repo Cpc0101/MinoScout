@@ -1,4 +1,3 @@
-"""Local run resources; cleanup gaps retain the original outcome or isolate a failed restore."""
 from __future__ import annotations
 
 
@@ -47,4 +46,4 @@ def close_assets(case) -> None:
                 if case._recorder:
                     case._recorder.append("asset/cleanup_gap", {"exception_type": type(exc).__name__})
             except Exception:
-                pass  # Cleanup diagnostics cannot replace the execution outcome.
+                pass

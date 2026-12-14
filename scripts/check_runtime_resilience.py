@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline Scout lifecycle smoke; no network, devices, or installed services."""
 from __future__ import annotations
 
 import asyncio

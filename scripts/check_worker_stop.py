@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable native worker/browser shutdown smoke; never touches target apps."""
 from __future__ import annotations
 
 import json
@@ -82,8 +81,6 @@ def run(directory, *, browser=False, mode):
             return None
         core.nexus_call = slow_callback
         manager = ScriptRecords(core, store, 'owner', 'profile', origin='http://127.0.0.1:50101')
-        # Initialization normally precedes accepting work; restore the fixture
-        # after recover() deliberately seals an existing running attempt.
         store = RecordStore(directory / 'active')
         store.create('task', 'attempt', meta, 'hash')
         store.start('task', 'attempt')
@@ -121,7 +118,6 @@ def run(directory, *, browser=False, mode):
         assert proof['resource_stop']['mode'] == 'terminated_attempt', proof
         assert stopped(proof['resource_stop']['process_tree_stop'])
         assert store.status('task', 'attempt')['summary_version'] == result['summary_version']
-        # A quarantined exact claim can be repaired by fresh stop verification.
         assert runtime.claim_external_state('attempt', run_id='task', kind='script') == 'created'
         runtime.quarantine_external('attempt')
         assert manager.resource_status('task', 'attempt')['resource_stop']['stop_confirmed']

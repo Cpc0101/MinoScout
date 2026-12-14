@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Mino Scout 远程安装：从 GitHub Release 拉 manifest + zip，install.sh 注册服务。
-# Studio 复制的一行 curl | bash -s -- --token … --nexus-url … --studio-id …
-# Nexus 不参与安装流量；token 在 Scout REGISTER 时校验。
 set -euo pipefail
 
 MINO_GITHUB_REPO="${MINO_SCOUT_GITHUB_REPO:-pengchengluoyi/MinoScout}"
@@ -44,7 +41,6 @@ fi
 
 PREFIX="${MINO_SCOUT_HOME:-$HOME/.mino/scout}"
 
-# One explicit installation root for installer children and CLI commands.
 export MINO_SCOUT_HOME="$PREFIX"
 
 if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then

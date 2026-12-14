@@ -1,4 +1,3 @@
-"""Frozen network timing/fault assertions shared by native and browser responses."""
 import math
 from copy import deepcopy
 from mino_scout.platform.network.contract import conditions

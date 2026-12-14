@@ -1,4 +1,3 @@
-"""插件安装进度。和 Scout 自更新的 update_progress 分开。"""
 from __future__ import annotations
 
 import threading

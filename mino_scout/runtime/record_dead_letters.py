@@ -1,4 +1,3 @@
-"""Per-shard quarantine for exact, permanently rejected summary versions."""
 import json
 import time
 
@@ -62,7 +61,6 @@ def requeue(store, task, attempt, version):
                 or summary.get("owner_user_id") != json.loads(row["metadata"]).get("owner_user_id")
                 or summary.get("record_store_id") and summary["record_store_id"] != store._store_identity(db)):
             raise ValueError("record_dead_letter_superseded")
-        # Same lock order as _publish: a crash leaves at most a stale wakeup.
         store._pending_index.mark(task, attempt)
         db.execute("INSERT INTO outbox VALUES(?,?,?)", (attempt, version, item["payload"]))
         db.execute("DELETE FROM record_dead_letters WHERE attempt_id=? AND version=?", (attempt, version))

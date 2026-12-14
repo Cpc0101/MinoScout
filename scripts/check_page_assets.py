@@ -1,4 +1,3 @@
-"""Offline page-asset contract checks; synthetic hierarchy is not device acceptance."""
 import json
 import sys
 import tempfile

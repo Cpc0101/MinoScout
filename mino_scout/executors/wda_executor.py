@@ -1,11 +1,3 @@
-"""iOS 通道：WDA 负责页面动作，devicectl 负责装包/卸载。
-
-装包与 WDA 无关：`xcrun devicectl device install app` 自己解 `.ipa`，不需要 WDA
-会话、也不需要手机点“信任”。所以 probe 只要看到设备就应当可用，WDA 缺失时
-只收窄 `provides`，不能把整条通道判成不可用——否则 WDA 没起来就连装包一起没了。
-
-清应用数据没有对应接口，不改写 App 沙盒。
-"""
 from __future__ import annotations
 
 import threading
@@ -37,7 +29,6 @@ class WdaExecutor:
     id = "ios_wda"
 
     def __init__(self):
-        # probe 之前不知道 WDA 有没有起来；保守只报不依赖 WDA 的能力。
         self._wda_ready = False
         self._attached = False
         self._probe_lock = threading.Lock()
@@ -59,11 +50,6 @@ class WdaExecutor:
             return self._probe_result
 
     def _probe_once(self):
-        """设备连上就算可用。WDA 只影响页面动作，不影响装包/卸载/读版本。
-
-        WDA 按设备探测：局域网走 CoreDevice 隧道，USB 走 iproxy，不再只认
-        全局 ``127.0.0.1:8100``。
-        """
         from mino_scout.platform.ios.wda_session import device_wda_ready
 
         devices = [d for d in list_attached_devices(enrich=False) if str(d.get("state") or "") == "connected"]
@@ -82,7 +68,6 @@ class WdaExecutor:
     def supports(self, capability_id: str, low_level: dict[str, Any] | None = None) -> bool:
         del low_level
         cap = str(capability_id or "")
-        # 不对外声明清数据，但收到时要明确拒绝，避免无路由失败被记成写结果未知。
         return cap in {"mobile_network_read", "mobile_network_control"} or cap in _INSTALL_CAPS or cap in _WDA_CAPS or cap == "clear_app_cache"
 
     def execute(self, event, ctx):
@@ -118,7 +103,6 @@ class WdaExecutor:
             data = {**(data if isinstance(data, dict) else {}), "execution": {
                 "execution_started": "yes", "phase": "completed", "source": "ios.devicectl.v1"}}
         except PackageError as exc:
-            # 取包/验包阶段就失败：动作没有下发到设备。
             status, error = EventStatus.FAIL, str(exc)
             data = {"execution": {"execution_started": "no", "phase": "validate",
                                   "reason_code": exc.code, "source": "ios.devicectl.v1"}}
@@ -132,10 +116,8 @@ class WdaExecutor:
             error=error[:240], raw_response=data,
         )
 
-    # ------------------------------------------------------------ 装包 / 卸载
 
     def _package(self, event, ctx) -> dict[str, Any]:
-        """装包、卸载、读版本。全程只依赖 devicectl。"""
         from mino_scout.tools import app_package
 
         cap = str(event.capability_id or "")
@@ -197,7 +179,6 @@ class WdaExecutor:
         finally:
             app_package.release(temp)
 
-    # ------------------------------------------------------------ WDA 页面动作
 
     def _run(self, event, ctx) -> dict[str, Any]:
         cap = str(event.capability_id or "")
@@ -313,11 +294,6 @@ def _timeout_sec(params: dict[str, Any]) -> float:
 
 
 def _check_profile(package: dict[str, Any], *, udid: str, params: dict[str, Any]) -> None:
-    """能提前判定的装包失败，在启动 devicectl 之前说清楚。
-
-    只处理两类：描述文件带 UDID 白名单而本机不在其中；描述文件已过期。
-    签名/授权类问题必须由 devicectl 判定，不在这里猜。
-    """
     signing = package.get("signing") if isinstance(package.get("signing"), dict) else {}
     if not signing or signing.get("reason"):
         return
@@ -348,7 +324,6 @@ def _check_profile(package: dict[str, Any], *, udid: str, params: dict[str, Any]
 
 
 def _verify_installed(udid: str, bundle_id: str, package: dict[str, Any]) -> dict[str, Any]:
-    """装完回读：确认 bundle 在设备上，并比对包内版本。读不到不算安装失败。"""
     if not bundle_id:
         return {"ok": False, "reason": "bundle_id_unknown"}
     try:

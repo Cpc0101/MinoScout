@@ -1,4 +1,3 @@
-"""Logical claims survive transport UUID changes; unresolved slots are not replayed."""
 import hashlib
 import json
 import threading
@@ -46,7 +45,6 @@ def identify(case, slot):
         intent = {**identity, "slot": slot}
         recorder = getattr(case, "_recorder", None)
         if recorder is not None:
-            # A failed local append prevents sending the allocation request.
             recorder.append("account/claim_intent", intent)
         else:
             pending[slot] = intent

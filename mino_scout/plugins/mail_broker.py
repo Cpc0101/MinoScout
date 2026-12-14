@@ -1,4 +1,3 @@
-"""Parent-only, bounded subscriptions over serially owned IMAP connections."""
 from __future__ import annotations
 
 import email
@@ -150,7 +149,6 @@ class MailBroker:
         self._pepper = os.urandom(32)
 
     def configured(self, core, *, owner="", origin="", override=""):
-        """Resolve only the verified node profile, never a worker-supplied credential."""
         if multiprocessing.parent_process() is not None:
             raise M.MailOtpError("otp_broker_unavailable")
         from mino_scout.config import load_config, nexus_origin
@@ -253,7 +251,6 @@ class MailBroker:
             if item.state == "prepared":
                 result["expires"] = item.deadline
             elif item.state == "finished":
-                # Deadline/cancellation is checked again at delivery, not just discovery.
                 if item.code is not None and _still_live(item):
                     result["code"] = item.code.decode("ascii")
                 else:
@@ -342,7 +339,6 @@ class MailBroker:
                 if not active:
                     continue
 
-                # Socket calls belong only to this group owner and never hold the registry lock.
                 timeout = min(25.0, max(.01, max(i.deadline for i in prepare + waiting) - time.monotonic()))
                 try:
                     if mail is None:
@@ -482,7 +478,6 @@ class MailBroker:
             if not (4 <= len(code) <= 8 and code.isascii() and code.isdigit()):
                 code = ""
             del body, body_rows
-            # Require evidence from the full-message response to agree with the header scan.
             matches = [i for i in matches if _sender(message, i.filters[1])
                        and M._subject_ok(message, i.filters[2]) and M._to_recipient_ok(message, i.filters[0])]
             del message
@@ -504,7 +499,6 @@ BROKER = MailBroker()
 
 
 def request_direct(core, params, *, end, stopped, diagnostics):
-    """The authenticated plugin's direct calls use the same owner and connection budget."""
     from mino_scout.server_comm.mail_ipc import await_receipt
 
     scope = object()

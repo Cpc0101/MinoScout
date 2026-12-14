@@ -1,4 +1,3 @@
-"""Playwright 作用域：iframe 链、Shadow host、多 Tab 的 page 解析。"""
 from __future__ import annotations
 
 from typing import Any
@@ -27,7 +26,6 @@ def shadow_host_from_params(params: dict[str, Any] | None) -> str:
 
 
 def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
-    """返回可作 locator / get_by_role 的根：Page、Frame、FrameLocator 或 Locator。"""
     scope: Any = page
     for sel in frame_chain_from_params(params):
         scope = scope.frame_locator(sel)
@@ -86,7 +84,6 @@ def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
             element = handle.as_element()
             if element is None:
                 raise ScriptAbort("关联浮层未找到", reason_code="locator_missing", status="blocked")
-            # Playwright resolves this selector in the trigger's document.
             selector = element.evaluate("e => '#' + CSS.escape(e.id)")
             document_scope: Any = page
             for sel in frame_chain_from_params(params):
@@ -103,7 +100,6 @@ def resolve_locator_scope(page: Any, params: dict[str, Any] | None) -> Any:
 
 
 def resolve_aria_root(page: Any, params: dict[str, Any] | None) -> Any:
-    """aria_snapshot / DOM 采集根：默认主 frame 的 body。"""
     scope = resolve_locator_scope(page, params)
     if (params or {}).get("scope_css") or shadow_host_from_params(params) or (params or {}).get("related_to_css"):
         return scope
@@ -111,8 +107,6 @@ def resolve_aria_root(page: Any, params: dict[str, Any] | None) -> Any:
         return scope.locator("body")
     return page.locator("body")
 
-
-# ---- 多级 iframe：Frame ↔ 选择器链 --------------------------------------
 
 _ATTR_ESCAPE = str.maketrans({"\\": "\\\\", '"': '\\"'})
 
@@ -122,11 +116,6 @@ def _attr(name: str, value: str) -> str:
 
 
 def frame_selector(frame: Any) -> str:
-    """给一个 Frame 算出父文档中唯一的 iframe 选择器。
-
-    优先 id/name/title/src 唯一匹配，否则退回同文档 iframe 序号。
-    返回空串表示该 frame 已经脱离页面或无法定位。
-    """
     try:
         element = frame.frame_element()
     except Exception:
@@ -187,7 +176,6 @@ def frame_selector(frame: Any) -> str:
 
 
 def frame_selectors_of(frame: Any, cache: dict[int, list[str]] | None = None) -> list[str]:
-    """从主 frame 到目标 frame 的选择器链。"""
     store = cache if cache is not None else {}
     pending: list[tuple[int, str]] = []
     node = frame
@@ -217,7 +205,6 @@ def frame_selectors_of(frame: Any, cache: dict[int, list[str]] | None = None) ->
 
 
 def resolve_frame(page: Any, selectors: list[str] | tuple[str, ...]) -> Any | None:
-    """按选择器链找到 Playwright Frame；找不到时返回 None。"""
     wanted = [str(s) for s in (selectors or []) if str(s)]
     if not wanted:
         return getattr(page, "main_frame", None)

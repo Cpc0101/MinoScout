@@ -1,7 +1,3 @@
-"""渠道程序的本机文件、版本和是否可用。
-
-只回答下载中心里的安装项。不读用例仓库，不执行 run(case)，也不在业务运行里下载。
-"""
 from __future__ import annotations
 
 import base64
@@ -20,12 +16,10 @@ _MAX_BYTES = 80 * 1024 * 1024
 
 
 def missing_item(platform: str) -> str:
-    """本趟平台缺哪一项渠道程序。空字符串表示开跑前的安装项已就绪。"""
     if platform == "android" and shutil.which("adb") is None:
         return "adb"
     if platform == "web" and not _chromium_ready():
         return "chromium"
-    # iOS 走本机已有的 WDA 通道，但 Appium 是这一批要先装好的渠道程序。
     if platform == "ios" and not appium_installed():
         return "appium"
     return ""
@@ -76,7 +70,6 @@ def appium_item(ready: bool) -> dict:
 
 
 def install_appium(action: str) -> str:
-    """只从官方 registry 安装。不接受调用方传入的地址，也不执行包内安装脚本。"""
     from mino_scout.plugins import progress as PP
 
     if action == "install" and appium_installed():

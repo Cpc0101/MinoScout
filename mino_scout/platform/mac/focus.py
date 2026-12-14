@@ -1,4 +1,3 @@
-"""Mac 键盘焦点和前台进程。"""
 from __future__ import annotations
 
 import ctypes

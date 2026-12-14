@@ -1,4 +1,3 @@
-"""Real pinned Chromium/HTTP fault checks; a local fixture, not production UI acceptance."""
 from __future__ import annotations
 import http.server
 import json
@@ -43,7 +42,6 @@ def run():
                 sink = []
                 observer = WebObservability(page, {'actor':'default','context_id':'default','page_id':'main'}, {}, evidence_sink=lambda kind,data:sink.append((kind,data)))
                 page.goto(url)
-                # Only the hub lookup is replaced; real PlaywrightExecutor and Chromium do the effects.
                 hub = SimpleNamespace(current_observability=lambda *a,**kw: observer,
                                       current_page=lambda *a,**kw: page, release_pressed_keys=lambda *a,**kw: None)
                 import mino_scout.executors.playwright_executor as executor_module

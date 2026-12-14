@@ -1,8 +1,3 @@
-"""写完用例后的自检：只读源码，给 agent 提示，并为正式执行的 Scout 准入提供结果。
-
-正式执行对固定提交的当前用例及可达依赖检查，非 info 结果阻止设备动作。这里列出的问题是：绕开 Scout 的写法、
-自己再造 Scout / Nexus 已有的能力、旧的或写错的 case 用法。每条带文件、行号和改法。
-"""
 from __future__ import annotations
 
 import ast
@@ -183,7 +178,6 @@ def _blank_prep(node: ast.Call) -> bool:
 
 
 def _prep_required(tree: ast.AST, rel: str) -> list[Hint]:
-    """tests/ 下的用例文件必须写 prep。没有动作时，标题写明为什么。"""
     runs = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "run"]
     if not runs:
         return []

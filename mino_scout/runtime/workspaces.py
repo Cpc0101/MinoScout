@@ -1,4 +1,3 @@
-"""Authoring files stay in place; execution data belongs to a task/attempt."""
 from __future__ import annotations
 
 import hashlib
@@ -50,7 +49,6 @@ def _content(path):
         key = str(path.resolve())
         with _CACHE_LOCK:
             cached = _CACHE.get(key)
-            # Windows st_ctime is creation time, not the POSIX change clock.
             if os.name != "nt" and cached and cached[0] == before and before == stamp(path.stat()):
                 _CACHE.move_to_end(key)
                 return cached[1], cached[2]
@@ -73,7 +71,6 @@ def _content(path):
 
 
 def source_snapshot(root: Path) -> tuple[dict[str, bytes], dict[str, str], str]:
-    """Capture code/config and supported data inputs; generated output lives elsewhere."""
     files: dict[str, bytes] = {}
     hashes = {}
     size = 0

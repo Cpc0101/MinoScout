@@ -1,4 +1,3 @@
-"""Owned scratch roots for unpacked script sources."""
 from __future__ import annotations
 
 import errno
@@ -37,7 +36,6 @@ def _is_link(path: Path):
 
 
 def workspace_root(store):
-    """Keep disposable checkouts separate from the evidence shard."""
     execution_root = Path(store.root)
     if _is_link(execution_root) or not execution_root.is_dir():
         raise ValueError("script_workspace_root_invalid")
@@ -166,7 +164,6 @@ def _valid_manifest(path: Path, value, *, owner: str | None = None):
 
 
 class ScriptWorkspace:
-    """A one-attempt source checkout. Abrupt exit leaves a locked orphan marker."""
 
     def __init__(self, path: Path, fd: int, marker: dict):
         self.path, self._fd, self.marker = path, fd, marker
@@ -204,8 +201,6 @@ class ScriptWorkspace:
                 json.dump(marker, stream, sort_keys=True, separators=(",", ":"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            # The worker must replace this durable preparation fence before
-            # executing any checkout code. An absent/old fence proves nothing.
             store.update_metadata(task_id, attempt_id, {"scratch_checkout": {
                 "workspace_id": workspace_id, "phase": "preparing"}})
             return cls(path, fd, marker)
@@ -270,7 +265,6 @@ def _contains_symlink(root: Path):
 
 
 def collect(store, owner_user_id: str, *, now: float | None = None, batch_limit: int = _MAX_BATCH):
-    """Delete only stale, locked-out scratch whose durable record proves safety."""
     removed, examined = [], 0
     now = time.time() if now is None else now
     try:

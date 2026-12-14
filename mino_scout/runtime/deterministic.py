@@ -1,4 +1,3 @@
-"""Exact observations and bounded polling; no generated-model fallback."""
 from __future__ import annotations
 
 import time
@@ -92,12 +91,10 @@ def read_condition(app, kind, subject, control, ocr, region):
         visible = [n for n in nodes if n.get("visible") is not False]
         return bool(visible), {"matches": len(nodes)}, complete or bool(visible)
     matched = [s for s in texts if s == subject]
-    # Positive exact text can be established in a partial tree; absence cannot.
     return bool(matched), {"matched": matched, "observed": list(dict.fromkeys(texts))[:32]}, complete or bool(matched)
 
 
 def observe(app, control, field, text):
-    """Read a business signal without declaring an expectation or adding an assertion."""
     from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     fields = {"visible", "enabled", "checked", "selected", "focused", "value", "text", "count", "text_present",
               "texts", "values", "class_name", "placeholder", "client_height", "scroll_height", "rendered_lines", "line_clamp", "overflow", "text_overflow"}
@@ -120,7 +117,6 @@ def _fold_text(value):
 
 
 def loose_text(expected, observed):
-    """Spacing, case and joined words. Not a substring and not a synonym."""
     needle = _fold_text(expected)
     if len(needle) < 2:
         return ""
@@ -168,12 +164,10 @@ def verify(app, kind, subject, *, control="", wanted=True, timeout_ms=0, ocr=Fal
             if not passed:
                 raise app.case._latched_error
             return ActionResult(ok=True, status="pass", summary="业务预期已核验", data=actual)
-        # Poll only observations; a final mismatch registers exactly one assertion.
         app.case.scout.wait(min(200, max(1, int((deadline - time.monotonic()) * 1000))))
 
 
 def verify_observation(app, observation, expected, *, operator="equal"):
-    """Compare a registered fresh observation with a fixed, typed operation."""
     import math
     from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     app._guard()

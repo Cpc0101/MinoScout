@@ -1,8 +1,3 @@
-"""Reusable Scout observations for application flows. All UI reads use the supplied app.
-
-Application flows supply real page controls and explicit phase rules. This module never
-chooses data, creates it on a miss, retries a write, leases accounts, or orchestrates cases.
-"""
 from __future__ import annotations
 
 import time
@@ -78,7 +73,6 @@ def _bind_phases(app, phases, values):
 
 
 def observe_phase(app, phases: Sequence[Phase], *, values: Mapping[str, Any] | None = None) -> PhaseObservation:
-    """All signals must be known and agree. Multiple matching phases stay unresolved."""
     _validate(phases)
     values = values or {}
     observations, matches, cache = [], [], {}
@@ -100,7 +94,6 @@ def observe_phase(app, phases: Sequence[Phase], *, values: Mapping[str, Any] | N
         if matched and not uncertain:
             matches.append(phase.name)
         unresolved = unresolved or matched and uncertain
-    # A competing rule with insufficient evidence can still be true; do not pick a winner.
     if len(matches) == 1 and not unresolved:
         return PhaseObservation(matches[0], "matched", tuple(matches), tuple(observations))
     reason = "phase_conflict" if len(matches) > 1 else "observation_insufficient" if unresolved else "phase_unknown"
@@ -109,7 +102,6 @@ def observe_phase(app, phases: Sequence[Phase], *, values: Mapping[str, Any] | N
 
 def validate_wait(phases: Sequence[Phase], *, target: str, failures: Sequence[str] = (),
                   timeout_ms: int = 30000, interval_ms: int = 300, stable_polls: int = 1):
-    """Validate a declared wait before any explicit submission can change the application."""
     _validate(phases)
     names = {p.name for p in phases}
     if target not in names or set(failures) - names or target in failures:
@@ -125,11 +117,8 @@ def validate_wait(phases: Sequence[Phase], *, target: str, failures: Sequence[st
 def wait_phase(app, scout, phases: Sequence[Phase], *, target: str, failures: Sequence[str] = (),
                values: Mapping[str, Any] | None = None, timeout_ms: int = 30000, interval_ms: int = 300,
                stable_polls: int = 1) -> WaitResult:
-    """Poll observations only. Return facts on failure/timeout for the case to judge."""
     validate_wait(phases, target=target, failures=failures, timeout_ms=timeout_ms,
                   interval_ms=interval_ms, stable_polls=stable_polls)
-    # The bound selector contains ordinary values, and each observation resolves it afresh.
-    # Bind once per wait rather than accumulating temporary control keys on every poll.
     phases = _bind_phases(app, phases, values) if values else phases
     started, polls, stable = time.monotonic(), 0, 0
     deadline = started + timeout_ms / 1000
@@ -155,7 +144,6 @@ class ObjectField:
 
 
 def read_object(app, fields: Mapping[str, ObjectField], *, values: Mapping[str, Any] | None = None) -> dict:
-    """Capture declared business values and their evidence; no fabricated IDs or defaults."""
     if not fields or len(fields) > 20:
         raise ValueError("Supply 1..20 object fields")
     data, missing, evidence = {}, [], {}
@@ -173,11 +161,6 @@ def read_object(app, fields: Mapping[str, ObjectField], *, values: Mapping[str, 
 
 def expect_object(app, expected: Mapping[str, Any], fields: Mapping[str, ObjectField], *,
                   values: Mapping[str, Any] | None = None, timeout_ms: int = 0):
-    """Verify the current displayed object inside the calling case's check scope.
-
-    The case chooses the expected mapping, including cross-application ID mappings.
-    Use a selector for the actual destination preview, not an alternate matching card.
-    """
     if not expected or set(expected) != set(fields):
         raise ValueError("Expected values must cover exactly the declared identity fields")
     for name, spec in fields.items():

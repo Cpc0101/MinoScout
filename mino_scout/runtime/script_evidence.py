@@ -1,4 +1,3 @@
-"""Record redacted intents and results; retain detached snapshots for later signal resolution."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -9,7 +8,6 @@ import uuid
 from mino_scout.runtime.execution_boundary import ui_write
 from mino_scout.runtime.script_contract import ActionResult
 
-# Eligible evidence and write classification answer different questions.
 _OBSERVATION_CAPABILITIES = frozenset({
     "hierarchy", "screenshot", "ocr", "control_observe", "business_observe", "get_app_version",
     "read_url", "read_clipboard", "assert_clipboard", "check_focused", "read_focused",
@@ -83,7 +81,6 @@ def record_web_observation(app, event_type: str, data: dict):
 
 
 def _failed_read_has_fact(capability: str, result: ActionResult) -> bool:
-    # A failed focus/clipboard comparison can still prove the observed value.
     clipboard = result.data.get('clipboard')
     clipboard_actual = clipboard.get('actual') if isinstance(clipboard, dict) else None
     has_clipboard_fact = (isinstance(clipboard_actual, dict)

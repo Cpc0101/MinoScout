@@ -1,18 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""命令级 adb 执行器。
-
-接收命令名 + params（TAP/SWIPE/OPEN_APP/INPUT_TEXT/INSTALL_APK/EXEC_SCRIPT...），
-经 adb 执行，回 `{status, stdout, stderr, message[, base64_image]}`。命令名与字段形状
-沿用历史命令契约，但**没有远程通道** —— 这里就是纯 adb。
-
-设计要点：
-  - 坐标/时长是绝对像素与毫秒
-  - 差异在此内部消化：url→下载再 install、keyevent 名→keycode、activity→am start -n、
-    TAP duration_ms→长按转 input swipe
-  - 与 AdbExecutor（capability 事件级）互补：此处是命令级、供设备详情页直发
-  - EXEC_SCRIPT 委托同目录的 adb_script.py
-"""
 from __future__ import annotations
 
 import base64
@@ -26,18 +12,15 @@ from mino_scout.tools.keep_alive.log import SLog
 
 TAG = "AdbCommand"
 
-# 历史命令名 keyevent → Android keycode
 _KEYEVENT_MAP: Dict[str, int] = {
     "BACK": 4, "HOME": 3, "MENU": 82, "POWER": 26, "ENTER": 66,
     "APP_SWITCH": 187, "RECENT": 187, "VOLUME_UP": 24, "VOLUME_DOWN": 25,
     "WAKEUP": 224, "SLEEP": 223, "DEL": 67, "ESCAPE": 111, "TAB": 61, "SPACE": 62,
-    # paste 在 adb 无直接 keyevent，交由 INPUT_TEXT/SET_CLIPBOARD 路径处理
     "PASTE": 279,
 }
 
-_LONG_PRESS_MS = 500  # TAP 的 duration_ms ≥ 此值转长按(input swipe 原地)
+_LONG_PRESS_MS = 500
 
-# 命令别名 → 标准命令名
 _ALIASES: Dict[str, str] = {
     "CLICK": "TAP", "TAP": "TAP",
     "SWIPE": "SWIPE",
@@ -94,7 +77,6 @@ def _int(v: Any, default: int = 0) -> int:
 
 
 def run_adb_command(serial: str, command: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    """执行一条命令，返回 {status, stdout, stderr, message} 结构（同步）。"""
     if not serial:
         return _err("adb serial 未解析")
     params = dict(params or {})
@@ -110,8 +92,6 @@ def run_adb_command(serial: str, command: str, params: Dict[str, Any] | None = N
         SLog.e(TAG, f"run_adb_command {cmd} failed: {e}")
         return _err(f"exception: {e}")
 
-
-# ---------------- 各命令实现 ----------------
 
 def _h_tap(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
     x, y = _int(p.get("x")), _int(p.get("y"))
@@ -136,13 +116,13 @@ def _h_key_event(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
     if not raw:
         return _err("keyevent 缺失")
     code = _KEYEVENT_MAP.get(raw.upper())
-    kev = str(code) if code is not None else raw  # 允许直接传数字 keycode
+    kev = str(code) if code is not None else raw
     rc, out, err = _adb_shell(serial, "input", "keyevent", kev)
     return _ok(f"keyevent {raw}", out) if rc == 0 else _err("keyevent failed", err)
 
 
 def _h_wake_up(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
-    rc, out, err = _adb_shell(serial, "input", "keyevent", "224")  # KEYCODE_WAKEUP
+    rc, out, err = _adb_shell(serial, "input", "keyevent", "224")
     return _ok("wake", out) if rc == 0 else _err("wake failed", err)
 
 
@@ -198,7 +178,6 @@ def _h_input_text(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _h_set_clipboard(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
-    # adb 无原生剪贴板写入（需 helper app / IME），明确返回不支持
     return _err("当前命令层不支持 SET_CLIPBOARD")
 
 
@@ -224,7 +203,6 @@ def _h_install_apk(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _download_apk(url: str, file_name: str = "") -> str:
-    """下载 apk 到临时文件，返回本地路径（支持 url 传参）。"""
     import httpx
 
     suffix = ".apk"
@@ -241,7 +219,6 @@ def _download_apk(url: str, file_name: str = "") -> str:
 
 
 def _h_get_screenshot(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
-    # exec-out 取二进制 png，转 base64（字段名 base64_image）
     try:
         proc = subprocess.run(
             ["adb", "-s", serial, "exec-out", "screencap", "-p"],
@@ -265,7 +242,6 @@ def _h_get_foreground_app(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _h_exec_script(serial: str, p: Dict[str, Any]) -> Dict[str, Any]:
-    """EXEC_SCRIPT 委托 adb_script（js 返回 not_supported）。"""
     from mino_scout.platform.android.adb_script import run_adb_script
 
     return run_adb_script(serial, p)
@@ -278,7 +254,7 @@ _HANDLERS = {
     "WAKE_UP": _h_wake_up,
     "OPEN_APP": _h_open_app,
     "CLOSE_APP": _h_close_app,
-    "KILL_APP": _h_close_app,  # adb 无区分，统一 force-stop
+    "KILL_APP": _h_close_app,
     "CLEAR_APP_CACHE": _h_clear_app_cache,
     "RUN_SHELL": _h_run_shell,
     "INPUT_TEXT": _h_input_text,

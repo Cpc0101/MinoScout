@@ -1,4 +1,3 @@
-"""Host-user model attempt quota. SQLite holds only scope fingerprints and timing state."""
 from __future__ import annotations
 
 import asyncio
@@ -45,7 +44,6 @@ def _root():
 
 
 def fingerprint(url, model, key):
-    """Collapse provider aliases that use the same completion endpoint and credential."""
     try:
         parsed = urlsplit(url)
         scheme = parsed.scheme.lower()
@@ -97,7 +95,6 @@ class ModelRateLimiter:
         else:
             os.close(fd)
         _secure(db, directory=False)
-        # No sqlite busy handler: all contention waits are worked into the caller's budget.
         return db, sqlite3.connect(db, timeout=0, isolation_level=None)
 
     def _tx(self, operation):
@@ -144,8 +141,6 @@ class ModelRateLimiter:
                 if applied and not rebase and self._configured_at < applied[0]:
                     raise ModelRateError("model_rate_configuration_stale")
             if rebase or changed:
-                # On reboot or a clock discontinuity, do not award elapsed tokens or
-                # shorten an outstanding provider penalty. Old tickets cannot settle.
                 rows = connection.execute("SELECT scope,tokens,updated,penalty FROM bucket LIMIT ?",
                                           (_MAX_SCOPES + 1,)).fetchall()
                 if len(rows) > _MAX_SCOPES:
@@ -166,8 +161,6 @@ class ModelRateLimiter:
             try:
                 result = operation(connection, now, wall)
             except ModelRateError:
-                # Persist a validated clock rebase even when this caller has
-                # insufficient budget; do not persist partial ticket changes.
                 connection.execute("ROLLBACK TO quota_operation")
                 connection.execute("RELEASE quota_operation")
                 connection.execute("COMMIT")
@@ -247,7 +240,6 @@ class ModelRateLimiter:
         return False, min(_POLL, max(.003, next_ready - now))
 
     async def acquire(self, scope, *, deadline, check):
-        """Admit one send or cancel a bounded FIFO ticket. No token is refunded."""
         token = uuid.uuid4().hex
         enqueue = min(deadline, time.monotonic() + _MAX_QUEUE_AGE)
         lock_until = None
@@ -276,10 +268,9 @@ class ModelRateLimiter:
                 try:
                     self._tx(lambda c, n, w: c.execute("DELETE FROM waiter WHERE token=?", (token,)))
                 except (ModelRateError, _Busy):
-                    pass  # The stored ticket expiry remains a bounded crash/lock fallback.
+                    pass
 
     async def penalize(self, scope, delay, *, deadline):
-        """Extend, never shorten, provider cooldown. Includes the final HTTP failure."""
         def save(connection, now, wall):
             row = connection.execute("SELECT tokens,updated,penalty FROM bucket WHERE scope=?", (scope,)).fetchone()
             if row is None:
@@ -289,7 +280,6 @@ class ModelRateLimiter:
             connection.execute("UPDATE bucket SET penalty=? WHERE scope=?", (until, scope))
             self._touch(connection, now, wall)
 
-        # Persist provider 429 cooldown even if the caller's request deadline just expired.
         until = max(deadline, time.monotonic()) + _LOCK_RETRY
         while True:
             try:

@@ -1,4 +1,3 @@
-"""Real OkHttp SDK + HTTP smoke on the host JVM; not Android/iOS device acceptance."""
 from __future__ import annotations
 import argparse
 import http.server
@@ -116,7 +115,6 @@ def run(jdk=None, jars=None, swift=False):
         from environment_fixture import authenticate
         authenticate('owner')
         sdk = root / 'sandbox'; sdk.mkdir()
-        # A restarted app must not resurrect the previous worker's unrenewed fault file.
         stale = {'contract':'mobile_network_control.v1', 'application_id':'com.fixture', 'control_id':'abandoned',
             'session_id':'abandoned', 'challenge':'a'*64, 'lease_seq':0, 'lease_ms':10000,
             'conditions':{'offline':True,'latency_ms':0,'download_bps':0,'upload_bps':0}, 'capture_fields':[], 'disabled':False}
@@ -203,7 +201,6 @@ def run(jdk=None, jars=None, swift=False):
             with app.network.expect_response(method='GET', path='/api', capture_fields=['data.id']) as response:
                 assert request()['status'] == 200
             response.expect.status(200); response.expect.json_field('data.id', 42)
-            # Changing public response attributes cannot forge the frozen observation.
             response.status = 500; response.expect.status(200)
             with app.network.conditions(latency_ms=300, download_bps=65536):
                 started = time.monotonic()
@@ -224,7 +221,6 @@ def run(jdk=None, jars=None, swift=False):
                 response.expect.failure('offline'); response.expect.conditions(offline=True)
                 assert len(calls) == before
             assert request()['status'] == 200
-            # Failure evidence is preserved with the same record store used by Allure/defects.
             try: response.expect.failure('io_error')
             except ScriptAbort: pass
             else: raise AssertionError('wrong network failure did not fail')
@@ -245,7 +241,6 @@ def run(jdk=None, jars=None, swift=False):
                 failure = json.loads(archive.read(attachment['source']))
                 assert failure['contract'] == 'mobile_network_failure_evidence.v1' and failure['events']
                 assert 'sdk-response-secret' not in json.dumps(failure)
-            # Completed old requests and late responses to requests started before registration are not accepted.
             _, old_app = new_case('old-window')
             old_app.network.start(['data.id'])
             slow_next.set()
@@ -271,7 +266,6 @@ def run(jdk=None, jars=None, swift=False):
                 assert exc.reason_code == 'network_expectation_ambiguous'
             else: raise AssertionError('ambiguous responses accepted without occurrence')
             ambiguous_app.network.close()
-            # The decoder fails closed on missing logs, arbitrary fields, secret fields and wrong identity types.
             valid_status = (sdk / 'status.json').read_bytes()
             valid_events = (sdk / 'events.jsonl').read_bytes()
             for mutation in ('gap', 'extra', 'secret', 'identity'):
@@ -302,7 +296,6 @@ def run(jdk=None, jars=None, swift=False):
             ack_app.network.close(failed=True)
             assert json.loads((sdk / 'status.json').read_bytes())['active'] is False
             assert request()['status'] == 200
-            # Lost worker/renewal automatically releases the application transport after its lease.
             case2, app2 = new_case('attempt2')
             app2.network.start([]); app2.network.apply({'offline': True, 'latency_ms': 0, 'download_bps': 0, 'upload_bps': 0})
             app2.network._stop.set()

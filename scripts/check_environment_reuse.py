@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Temporary repository checks for explicit environment selection, without devices."""
 import json
 from pathlib import Path
 import subprocess

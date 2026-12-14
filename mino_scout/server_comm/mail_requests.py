@@ -1,4 +1,3 @@
-"""Single-use, case-local mailbox boundaries. No credentials or message bodies in receipts."""
 from __future__ import annotations
 
 import time
@@ -121,7 +120,6 @@ def consume(case, policy, recipient, account_id, request):
                           reason_code="otp_request_required", status="blocked")
     if not isinstance(request, str):
         raise ScriptAbort("验证码请求不存在、已使用或不属于当前执行", reason_code="otp_request_invalid", status="blocked")
-    # Reject missing tokens before reading credentials; serialize check+pop.
     with case_lock(case):
         if request not in case._otp_requests:
             raise ScriptAbort("验证码请求不存在、已使用或不属于当前执行", reason_code="otp_request_invalid", status="blocked")

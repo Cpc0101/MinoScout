@@ -8,26 +8,24 @@ dynamic = ["version"]
 description = "MinoScout — 执行器：接收 MinoNexus 下发的动作，操作设备，回报结果"
 requires-python = ">=3.12"
 
-# 只放执行侧真正需要的。注意本仓禁止：sqlalchemy / openai / torch / paddle /
-# ultralytics / opencv —— 见 CLAUDE.md §1，由 scripts/verify_*.py 守门。
 dependencies = [
-  "pydantic>=2.12",       # schemas.py
-  "websockets>=15.0",     # transport/node.py：反向 dial Nexus
-  "adbutils>=2.11",       # adb 通道
-  "uiautomator2==3.7.0",  # Android UiAutomation 单次写传输契约
-  "facebook-wda>=1.4",    # iOS WDA
-  "playwright==1.49.1",   # 锁定 Chromium revision，避免 CI 日漂导致 browser/runtime 不一致
-  "pillow>=12.0",         # 截图尺寸/格式处理（不做识别）
-  "numpy>=2.2",           # shot_is_blank 的均值/标准差判据（不做识别）
-  "jsonschema>=4.25",     # API response schema assertions (no remote references)
-  "httpx>=0.28",          # executors/adb_command.py：按 URL 流式下载 APK（非 LLM，见 verify_no_llm.py）
-  "certifi>=2024.0",       # 冻结包 HTTPS（GitHub 更新）；macOS 上 urllib 默认无 CA
-  "psutil>=7.1",          # 本机 IP / 进程
+  "pydantic>=2.12",
+  "websockets>=15.0",
+  "adbutils>=2.11",
+  "uiautomator2==3.7.0",
+  "facebook-wda>=1.4",
+  "playwright==1.49.1",
+  "pillow>=12.0",
+  "numpy>=2.2",
+  "jsonschema>=4.25",
+  "httpx>=0.28",
+  "certifi>=2024.0",
+  "psutil>=7.1",
 ]
 
 [project.optional-dependencies]
-desktop = ["cua-driver==0.34.1"]  # optional; frozen release must include its matching native library
-ios-appium = ["Appium-Python-Client>=5.2"]   # iOS 的另一个 Engine 实现，非必需
+desktop = ["cua-driver==0.34.1"]
+ios-appium = ["Appium-Python-Client>=5.2"]
 pc = ["pywinauto>=0.6; sys_platform == 'win32'", "pyobjc-core>=12.1; sys_platform == 'darwin'"]
 
 [project.scripts]

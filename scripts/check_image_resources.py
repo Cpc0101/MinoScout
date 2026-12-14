@@ -1,4 +1,3 @@
-"""Isolated differential blank-frame checks and per-process peak memory benchmark."""
 from __future__ import annotations
 import argparse
 import ast
@@ -55,7 +54,6 @@ def main():
         shape = (7, 11) if channels == 0 else (7, 11, channels)
         image = rng.integers(0, 256, shape, dtype=np.uint8)
         fixtures.extend([image, image[:, ::2], image.astype(np.float32)])
-    # Nonuniform frames whose average lies exactly on either threshold.
     for level in [18, 244]:
         image = np.full((20, 20, 3), level, dtype=np.uint8)
         image[0, 0] = [level-1, level, level+1]

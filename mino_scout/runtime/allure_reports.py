@@ -1,4 +1,3 @@
-"""Immutable local Allure sources and reports. Nexus receives references, never files."""
 from __future__ import annotations
 
 import base64
@@ -53,7 +52,6 @@ def _isolated_html(html):
     head = re.search(r'<head(?:\s[^>]*)?>', text, re.IGNORECASE)
     if head is None:
         raise ValueError('allure_document_head_missing')
-    # The renderer enables analytics unconditionally. Remove both loader and init.
     text = re.sub(r'<script\b[^>]*src=["\']https://www\.googletagmanager\.com/[^"\']*["\'][^>]*>.*?</script\s*>', '', text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r'<script\b[^>]*>\s*window\.dataLayer\s*=.*?</script\s*>', '', text, flags=re.IGNORECASE | re.DOTALL)
     head = re.search(r'<head(?:\s[^>]*)?>', text, re.IGNORECASE)
@@ -102,7 +100,6 @@ class AllureReports:
         unit = meta.get('execution_unit_id')
         if not isinstance(unit, str) or not unit or len(unit) > 160:
             raise ValueError('report_source_execution_identity_missing')
-        # New sources are rebuilt from original records; legacy archives stay immutable.
         report_id = 'source_v2_' + _sha(_json([task_id, attempt_id]))
         folder = self._path(report_id)
         receipt = folder / 'manifest.json'

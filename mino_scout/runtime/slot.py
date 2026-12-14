@@ -1,12 +1,3 @@
-"""Managed logical slot identity, virtual device mapping, and drain coordination.
-
-Allows an external host orchestrator (e.g. cc-mobile EdgePool) to run MinoScout
-inside ephemeral cloud/edge VMs without causing device ID explosion:
-  - MINO_SLOT_NODE_ID       : stable 16-char [a-z0-9] logical node_id across VM rotations
-  - MINO_HOST_INSTANCE_ID   : ephemeral host/VM instance id (audit metadata only)
-  - MINO_VM_IMAGE_DIGEST    : optional container/VM image digest (audit metadata only)
-  - MINO_VDEV_MAP           : JSON array mapping physical adb targets to fixed logical SNs
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -40,7 +31,6 @@ def _now_iso() -> str:
 
 
 def slot_node_id() -> str:
-    """Return validated MINO_SLOT_NODE_ID or empty string when unmanaged."""
     raw = str(os.environ.get("MINO_SLOT_NODE_ID") or "").strip().lower()
     if not raw:
         return ""
@@ -79,7 +69,6 @@ def _activation_state() -> dict[str, Any]:
 
 
 def slot_role() -> str:
-    """Return the effective active, standby or retired role (empty when unmanaged)."""
     if not slot_managed():
         return ""
     activation = _activation_state()
@@ -94,12 +83,10 @@ def slot_role() -> str:
 
 
 def is_standby() -> bool:
-    """True when managed slot is pre-warmed as standby and has not yet been activated."""
     return slot_managed() and slot_role() in {"standby", "retired"}
 
 
 def slot_generation() -> int:
-    """Return monotonic host-assigned slot generation (0 when unset)."""
     if not slot_managed():
         return 0
     act = _activation_state()
@@ -139,7 +126,6 @@ def _normalize_tags(raw: Any) -> tuple[str, ...]:
 
 
 def vdev_mappings() -> list[VDevMapping]:
-    """Parse and validate MINO_VDEV_MAP JSON array."""
     raw = str(os.environ.get("MINO_VDEV_MAP") or "").strip()
     if not raw:
         return []
@@ -180,7 +166,6 @@ def vdev_mappings() -> list[VDevMapping]:
 
 
 def resolve_adb_serial(sn: str) -> str:
-    """Translate a logical virtual device SN back to its physical ADB target."""
     key = str(sn or "").strip()
     if not key:
         return ""
@@ -204,16 +189,6 @@ def web_pool_tags() -> list[str]:
 
 
 def apply_vdev_mappings(devices: list[Any], *, scout_id: str) -> list[Any]:
-    """Rewrite discovered devices according to slot management rules.
-
-    When neither MINO_SLOT_NODE_ID nor MINO_VDEV_MAP is set, returns devices untouched.
-    When managed:
-      - Only mapped Android ADB targets are reported, rewritten to fixed logical_sn
-        with device_kind='virtual_slot' and pool_tags. Unmapped dynamic devices are dropped.
-      - Mapped Android targets not currently visible in `adb devices` are reported as
-        disconnected so the fixed slot roster stays deterministic.
-      - Web slot `web{scout_id}` is tagged with device_kind='virtual_slot' and web pool_tags.
-    """
     managed = slot_managed()
     mappings = vdev_mappings()
     if not managed and not mappings:
@@ -230,7 +205,6 @@ def apply_vdev_mappings(devices: list[Any], *, scout_id: str) -> list[Any]:
         if plat == "android":
             mapping = adb_by_target.get(str(dev.sn or "").strip())
             if mapping is None:
-                # Strict managed mode: drop unmapped dynamic devices to prevent ID explosion.
                 continue
             matched_targets.add(mapping.target)
             out.append(replace(
@@ -259,9 +233,6 @@ def apply_vdev_mappings(devices: list[Any], *, scout_id: str) -> list[Any]:
             ))
 
     return out
-
-
-# ---------------- Drain & live slot status files (zero-port IPC) ----------------
 
 
 def drain_file() -> Path:
@@ -537,7 +508,6 @@ def write_live_slot_status(
             try:
                 _atomic_write_json(path, payload, durable=False)
             except OSError:
-                # A failed replacement may leave the previous zero-count receipt on disk.
                 path.unlink(missing_ok=True)
                 raise
     except (OSError, ValueError) as exc:
@@ -601,7 +571,6 @@ def read_slot_status(*, records_root: Path | None = None, account_profile: str =
         else resolve_records_root(account_profile=account_profile, allow_missing=True)
     )
     manifest = records_statistics(resolved_root, account_profile=resolved_profile)
-    # Ordinary Scouts have no slot state to acknowledge; their REGISTERED plus a fresh heartbeat suffices.
     state_ok = not (managed or marker) or (
         live.get("state_confirmed") is True and live.get("state") == ("draining" if draining else "online")
         and live.get("confirmed_request_id") == marker.get("drain_request_id", "")
@@ -639,7 +608,6 @@ def read_slot_status(*, records_root: Path | None = None, account_profile: str =
 
 
 def wait_for_drain(*, timeout_sec: float = 900.0, poll_sec: float = 0.5, max_status_age_sec: float = 30.0, drain_request_id: str = "", reason: str = "cli_drain") -> dict[str, Any]:
-    """Request drain and wait for a fresh, instance-matched receipt with 0 active/admitting/pending-sync work."""
     from mino_scout.service import read_pid
 
     req = request_drain(reason=reason, drain_request_id=drain_request_id)
@@ -651,7 +619,6 @@ def wait_for_drain(*, timeout_sec: float = 900.0, poll_sec: float = 0.5, max_sta
     while True:
         live = _read_json(slot_status_file())
         running = _same_process(live, read_pid())
-        # Running daemon MUST produce a fresh, instance-matched receipt acknowledging this exact drain request.
         live_inst = str(live.get("host_instance_id") or "").strip()
         live_req_id = str(live.get("drain_request_id") or "").strip()
         live_updated = float(live.get("updated_ts") or 0.0)

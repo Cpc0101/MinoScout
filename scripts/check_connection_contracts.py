@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline connection/summary contracts in disposable records; no network or devices."""
 from __future__ import annotations
 
 import asyncio
@@ -45,7 +44,6 @@ def admission():
     timer.join()
     assert not events
     case._latched_error = None
-    # Disconnection/reconnection between actions must not erase the binding fence.
     from mino_scout.server_comm.script_records import ScriptRecords
     changed = threading.Event()
     manager = object.__new__(ScriptRecords)
@@ -71,7 +69,6 @@ def admission():
     case._latched_error = None
     del case.core._record_connection_changed
     connected.clear()
-    # Advance only the admission clock; no real minute-long sleep.
     with patch.object(runtime.time, 'monotonic', side_effect=[0, 61]):
         try:
             app._begin_action('tap', {})
@@ -222,10 +219,8 @@ async def outbox(root):
         transport._request = request
         await transport._sync_records()
         assert bool(store.pending()) == (mode != 'valid')
-    # ACKed terminal facts remain local, without re-enqueuing or unsealing.
     assert store.status('task', 'attempt')['sealed']
     assert store.status('task', 'attempt')['resource_isolated']
-    # A running snapshot is in flight while a newer terminal summary is published.
     store.create('race', 'attempt', meta, 'hash')
     store.start('race', 'attempt')
     while store.status('race', 'attempt')['summary_version'] < 748:

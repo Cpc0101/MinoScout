@@ -1,4 +1,3 @@
-"""Stable capability snapshot identity; declarations only, no device or storage I/O."""
 from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 import hashlib

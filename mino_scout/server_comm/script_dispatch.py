@@ -1,13 +1,3 @@
-"""接受脚本运行载荷。核对 run、确认渠道程序，自己拉取脚本仓库，再执行脚本。
-
-Nexus 只下发仓库地址、分支、提交和设备；仓库由 Scout 用本机 git 凭据拉取。
-不解析用例业务，不选择下一步点哪里，也不在这次运行里下载安装包。
-
-回调沿用现有 EXECUTE，不新增消息类型：
-script.lease 核对这次 run 仍占用本节点和本 sn；
-script.session 把 tool/result 交给 Nexus，截图放在 event 的 image_* 里；
-script.callback 的 op 只取 account、note、step、fail。验证码和模型在本节点完成。
-"""
 from __future__ import annotations
 
 import shutil

@@ -1,16 +1,3 @@
-"""执行侧数据模型。
-
-port(scout): 源自 MiniOrangeServer `server/services/ai/regression/schemas.py`，
-**只搬 Scout 真正用到的三个**：`PlanEvent`、`EventResult`、`CapturedScreen`。
-
-上游那个文件还有 `PlanResult` / `ReplanResult` / `AgentDecision` / `CaseSpec` /
-`RunReport` 等等 —— 那些是 LLM 的输入输出和编排结果，归 Nexus。
-
-`EventStatus` **不在这里定义**，从 `mino_scout.server_comm.protocol` import —— 一个定义、一处维护，
-且 protocol.py 是零依赖的（守门脚本要用裸 python3 跑）。
-
-字段与上游逐字一致（含 `extra="allow"`），这样搬来的 executor 代码不用改。
-"""
 from __future__ import annotations
 
 from typing import Any, Optional
@@ -23,14 +10,6 @@ __all__ = ["EventStatus", "PlanEvent", "EventResult", "CapturedScreen"]
 
 
 class PlanEvent(BaseModel):
-    """一个待执行的动作。
-
-    上游是「规划出的单个事件」，由 AI 产出。在拆分后的架构里它由 Nexus 从
-    `EXECUTE` 载荷构造后下发 —— 对 Scout 而言它就是「这一步要做什么」。
-
-    `extra="allow"` 是刻意保留的：协议 §7 规定接收方必须忽略不认识的字段，
-    Nexus 加字段时 Scout 不该崩。
-    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -44,8 +23,6 @@ class PlanEvent(BaseModel):
     ai_reasoning: str = Field("", description="Nexus 为什么选这条；Scout 原样回填进 EventResult")
     label: str = Field("", description="审计文案，例：『点击一键登录按钮』")
 
-    # ---- 以下是拆分新增，上游没有 ----
-    # Scout 不读能力目录，所以执行所需的一切由 Nexus 塞进来（CLAUDE.md §1 约束 3）
     executor_order: list[str] = Field(default_factory=list, description="唯一执行器；Scout 只执行这一个，不 fallback")
     low_level: dict[str, Any] = Field(default_factory=dict, description="抄自能力目录 YAML")
     selected_impl: dict[str, Any] = Field(default_factory=dict, description="impl 元数据")
@@ -53,11 +30,6 @@ class PlanEvent(BaseModel):
 
 
 class EventResult(BaseModel):
-    """单个动作执行后的结果。
-
-    字段与上游逐字一致 —— Nexus 侧的 trace、覆盖度、时间线都按这个形状读。
-    `status` 是五态（小写），语义见 docs/PROTOCOL.md §4.6.1。
-    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -83,16 +55,10 @@ class EventResult(BaseModel):
     started_at: str = ""
     finished_at: str = ""
 
-    # ---- 拆分新增：fallback 链的逐次记录，回填进 RESULT.attempts ----
     attempts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CapturedScreen(BaseModel):
-    """一帧屏幕。
-
-    port(scout): 源自 `server/services/regression/screen.py` 的同名 dataclass，
-    改成 pydantic 以便直接进 `RESULT` 载荷。字段名保持一致。
-    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -105,7 +71,6 @@ class CapturedScreen(BaseModel):
     path: str = Field("", description="Scout 本地落盘路径，用后即删")
     error: str = ""
     elapsed_ms: int = 0
-    # 字段名沿用协议（历史命名），与远程通道无关：存平台侧截图诊断。
     remote_detail: dict[str, Any] = Field(default_factory=dict)
 
     def has_image(self) -> bool:

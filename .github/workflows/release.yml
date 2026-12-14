@@ -1,6 +1,5 @@
 name: Release Scout
 
-# Candidate dispatch builds artifacts only; tags publish after every native build passes.
 on:
   push:
     branches: ['main']
@@ -62,8 +61,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 在各自平台原生冻结：macOS Apple Silicon + Windows x64 + Linux x64。
-        # Linux 用 ubuntu-22.04（glibc 2.35），比 ubuntu-latest 兼容更多发行版。
         os: [macos-latest, windows-latest, ubuntu-22.04]
 
     steps:

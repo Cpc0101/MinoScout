@@ -1,4 +1,3 @@
-"""Offline fail-closed fixtures for owned script-source scratch GC."""
 from __future__ import annotations
 
 import json
@@ -112,13 +111,11 @@ def main():
         check_verified_preparation_crashes(base / "crash-fixture" / "execution")
         store = RecordStore(base / "execution")
 
-        # A terminal, acknowledged, isolated-free record authorizes deletion.
         _, lease = attempt(store, "terminal-ok", workspace=True)
         approved = orphan(lease)
         assert gc.collect(store, OWNER) == [approved.name]
         assert not approved.exists()
 
-        # A live OS lock is authoritative even when the record looks terminal.
         _, live = attempt(store, "live-lock", workspace=True)
         marker_path = live.path / "manifest.json"
         marker = json.loads(marker_path.read_text())
@@ -141,7 +138,6 @@ def main():
         assert gc.collect(store, OWNER) == []
         assert active.is_dir()
 
-        # Unknown writes, isolated resources and unacknowledged outbox rows fail closed.
         _, lease = attempt(store, "unknown", unknown=True, workspace=True)
         unknown = orphan(lease)
         _, lease = attempt(store, "active-write", active_write=True, workspace=True)
@@ -153,7 +149,6 @@ def main():
         assert gc.collect(store, OWNER) == []
         assert unknown.is_dir() and active_write.is_dir() and isolated.is_dir() and pending.is_dir()
 
-        # A symlink anywhere in a candidate prevents recursive deletion.
         _, lease = attempt(store, "symlink", workspace=True)
         linked = orphan(lease)
         sentinel = base / "sentinel"
@@ -166,7 +161,6 @@ def main():
             assert gc.collect(store, OWNER) == []
             assert sentinel.read_text() == "keep"
 
-        # Unknown marker versions and malformed SQLite shards remain untouched.
         _, lease = attempt(store, "old-marker", workspace=True)
         old_marker = orphan(lease)
         value = json.loads((old_marker / "manifest.json").read_text())
@@ -190,7 +184,6 @@ def main():
         assert gc.collect(store, OWNER) == []
         assert old_marker.is_dir() and bad.is_dir()
 
-        # The lock remains exclusive across a spawned process; a restart can reap the orphan.
         _, lease = attempt(store, "cross-process", workspace=True)
         cross = orphan(lease)
         ctx = mp.get_context("spawn")

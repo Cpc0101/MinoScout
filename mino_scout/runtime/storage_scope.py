@@ -1,4 +1,3 @@
-"""Authenticated storage namespaces captured by each manager and spawned worker."""
 from __future__ import annotations
 
 from contextlib import contextmanager

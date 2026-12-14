@@ -1,7 +1,3 @@
-"""跑 def run(case)。设备动词走本机渠道。账号和视觉判断回调 Nexus。
-
-验证码用本节点 Gmail，文本模型用本节点保存的密钥。不安装渠道程序，不读能力目录。YAML 只解析。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -15,7 +11,6 @@ from typing import Any, Callable, Optional
 from mino_scout.platform.web.viewports import DEFAULT_WEB_RESOLUTION, normalize_web_resolution
 from mino_scout.platform.web.web_keyboard import normalize_key, normalize_key_value
 
-# Keep the script_exec import surface for existing SDK and tooling consumers.
 from mino_scout.runtime import script_actions, script_assertions, script_device, script_evidence, script_lifecycle
 from mino_scout.runtime.script_actions import _HIDDEN, _WEB_DEVICE_CAPABILITIES, _public, guard_record_write
 from mino_scout.runtime.script_config import (
@@ -46,7 +41,6 @@ _WEB_PERMISSIONS = {"geolocation", "notifications", "clipboard-read", "clipboard
 
 
 def _normalize_web_options(value: dict[str, Any] | None) -> dict[str, Any]:
-    """Validate the stable browser environment contract shared with Nexus."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -135,7 +129,6 @@ def _reject_frame(frame: Any) -> None:
 
 
 class _FrameScope:
-    """iframe 内部的操作域。选择器只在目标 frame 的文档里解析。"""
 
     def __init__(self, app: "Case", chain: list[str]):
         self._app = app
@@ -156,7 +149,6 @@ class _FrameScope:
         return self._app._web("input", params, text=str(text or ""))
 
     def fill(self, label: str, text: str, timeout_ms: int = 5000) -> ActionResult:
-        """按字段文案填空，不要求先拿到 css。aria-label/placeholder/label 任一命中即可。"""
         params = self._params(selector_text=str(label or ""), text=str(text or ""), timeout_ms=int(timeout_ms))
         return self._app._web("input", params, text=str(text or ""))
 
@@ -184,7 +176,6 @@ class _FrameScope:
 
 
 def run(core, payload, root: Path, *, deadline: float, stop) -> dict[str, Any]:
-    """执行一份已经落盘的脚本包。异常留在返回值里。"""
     return script_lifecycle.run(core, payload, root, deadline=deadline, stop=stop, case_factory=Case)
 
 
@@ -193,7 +184,6 @@ def _run_locked(core, payload, root: Path, *, deadline: float, stop) -> dict[str
 
 
 class Case:
-    """一次运行的共享上下文。设备动作在 case.init(...) 返回的 App 上。"""
 
     def __init__(self, core, payload, root: Path, *, deadline: float, stop, debug_source: str | None = None):
         self.core = core
@@ -292,7 +282,6 @@ class Case:
         if self._recorder:
             from mino_scout.runtime.records import scrub
             config_doc = parse_yaml((root / "config.yaml").read_text(encoding="utf-8")) if (root / "config.yaml").is_file() else {}
-            # Register OTP/password values before any free text is persisted.
             config_snapshot = scrub(config_doc)
             from mino_scout.runtime.workspaces import source_snapshot
             _, files, _ = source_snapshot(root)
@@ -304,7 +293,6 @@ class Case:
 
     @property
     def authoring(self) -> bool:
-        """Exploration requires a debug lane, not a script-declared purpose alone."""
         return self._debug and not self._execution_contract and self._model_gate.run_purpose == "authoring"
 
     def _bind_source(self, path: Path, *, source=None, sidecar=None):
@@ -364,7 +352,6 @@ class Case:
         return script_assertions.record_assertion(self, checker, status, evidence)
 
     def repo_otp_code(self) -> str:
-        """本次运行应用在 config.yaml 里的固定验证码；没有则空串。"""
         key = self.app_key
         if key and key in self.config._apps:
             return str(self.config._apps[key].otp_code or "")
@@ -496,7 +483,6 @@ class Case:
             raise ScriptHalt("运行已取消", reason_code="cancelled")
 
     def _require_web_capability(self, capability: str) -> None:
-        """Enforce the frozen per-run Web capability grant before any effect."""
         if self._platform != "web" or capability in self._web_capabilities:
             return
         self._guard()
@@ -520,7 +506,6 @@ def _shared(name: str) -> property:
 
 
 class App:
-    """被测应用。所有会碰设备的动作都在这里。由 case.init(case.config.<KEY>) 得到。"""
 
     core = _shared("core")
     run_id = _shared("run_id")
@@ -567,17 +552,14 @@ class App:
 
     @property
     def case(self) -> "Case":
-        """这个 app 所属的运行上下文；app.expect 用它写证据。"""
         return self._case
 
     @property
     def web_resolution(self) -> str:
-        """本用例固定的 Web canonical 分辨率；非 Web 应用为空串。"""
         return self._web_resolution
 
     @property
     def web_resolution_label(self) -> str:
-        """运行时证据使用的展示名，例如 1080P、2K、3K/4K。"""
         if not self._web_resolution:
             return ""
         from mino_scout.platform.web.viewports import WEB_VIEWPORTS
@@ -586,12 +568,10 @@ class App:
 
     @property
     def identity(self) -> dict[str, str]:
-        """Stable actor/context/page attribution for this browser session."""
         return self._web_identity()
 
     @property
     def network(self):
-        """Web request/response observation API; one expectation is one bounded window."""
         from mino_scout.runtime.web_api import _Network
 
         if self._platform in {'android', 'ios'}:
@@ -603,19 +583,16 @@ class App:
 
     @property
     def clipboard(self):
-        """Web clipboard read/write/assert API without persisting clipboard contents."""
         from mino_scout.runtime.web_api import _Clipboard
 
         return _Clipboard(self)
 
     @property
     def expect(self):
-        """Callable page/business expectation plus deterministic Web expect.* helpers."""
         from mino_scout.runtime.web_api import _Expectation
 
         return _Expectation(self)
 
-    # ---- 启停
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
@@ -646,7 +623,6 @@ class App:
 
     def save_auth(self, account, *, identity_control: str, identity_field: str = "username",
                   ttl_seconds: int = 3600, timeout_ms: int = 20000) -> ActionResult:
-        """Explicit preparation only: verify the leased identity, then save its snapshot."""
         self._case._require_web_capability("auth_snapshot")
         from mino_scout.platform.web.auth import save
         return save(self, account, identity_control, identity_field, ttl_seconds, timeout_ms)
@@ -655,11 +631,6 @@ class App:
         return self._device("close_app", {"package": self._package, "bundle": self._package, "bundle_id": self._package})
 
     def reset_context(self) -> ActionResult:
-        """Web: close the current browser context and launch a fresh unauthenticated one.
-
-        Clears client-side cookies/storage without injecting saved auth snapshots.
-        Does not revoke server-side sessions or replace explicit product logout assertions.
-        """
         if self._platform != "web":
             raise ScriptAbort("reset_context 仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         closed = self.close()
@@ -671,11 +642,6 @@ class App:
         return launched
 
     def inspect_interactive(self, *, offset: int = 0, limit: int = 15, selector: str = "") -> ActionResult:
-        """Web: read-only, privacy-redacted paginated interactive DOM candidate inspector.
-
-        Includes roleless <a>, <button>, <input>, <textarea>, <select>, ARIA buttons/links/tabs
-        and tabindex/onclick elements, without reading input values or raw href query strings.
-        """
         if self._platform != "web":
             raise ScriptAbort("inspect_interactive 仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         if type(offset) is not int or offset < 0:
@@ -771,9 +737,7 @@ class App:
     def foreground(self) -> ActionResult:
         return self._device("get_foreground_app", {})
 
-    # ---- 操作
     def bind(self, control: str, **values: Any) -> str:
-        """Resolve selector placeholders from explicit business values."""
         self._guard()
         from mino_scout.runtime.locator_binding import bind_cell
         try:
@@ -836,7 +800,6 @@ class App:
         return self._device("press_key", {"key": raw})
 
     def key_down(self, key: str) -> ActionResult:
-        """Hold one Web key until key_up or the execution cleanup runs."""
         if self._platform != "web":
             raise ScriptAbort("长按按键仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         try:
@@ -846,7 +809,6 @@ class App:
         return self._device("key_down", {"key": normalized})
 
     def key_up(self, key: str) -> ActionResult:
-        """Release a Web key held through key_down or hold_key."""
         if self._platform != "web":
             raise ScriptAbort("长按按键仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         try:
@@ -856,7 +818,6 @@ class App:
         return self._device("key_up", {"key": normalized})
 
     def hold_key(self, key: str, function: Optional[Callable[[], Any]] = None) -> Any:
-        """Run a callback while one Web key is held, releasing it on every exit path."""
         if self._platform != "web":
             raise ScriptAbort("长按按键仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         if not callable(function):
@@ -888,7 +849,6 @@ class App:
         return self._device("read_device_data", {"key": str(key or "sim")})
 
     def exec(self, script: str, timeout_ms: int = 30000, language: str = "") -> ActionResult:
-        """在该渠道上执行一段命令。设备层兜底的唯一出口。"""
         import hashlib
 
         body = str(script or "")
@@ -898,19 +858,16 @@ class App:
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         return self._device("exec_script", params, extra={"script_sha256": digest, "script_length": len(body)})
 
-    # ---- Web 专有
     def reload(self) -> ActionResult:
         return self._device("reload_page", {})
 
     def focus(self, control: str) -> ActionResult:
-        """Focus one Web control through its published locator contract."""
         if self._platform != "web":
             raise ScriptAbort("焦点控件操作仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         self._case._require_web_capability("keyboard_focus")
         return self._device("focus_element", self._locate(str(control or ""), "focus_element"))
 
     def hover(self, control: str, *, timeout_ms: int = 5000) -> ActionResult:
-        """Move the real Web pointer over one uniquely resolved control."""
         if self._platform != "web":
             raise ScriptAbort("鼠标悬浮仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:
@@ -921,7 +878,6 @@ class App:
 
     def drag_control(self, source: str, target: str, *, mode: str = "mouse",
                      duration_ms: int = 500, steps: int = 0) -> ActionResult:
-        """Drag between two independently resolved Web controls."""
         if self._platform != "web":
             raise ScriptAbort("控件拖拽仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         mode_v = str(mode or "mouse").strip().lower()
@@ -945,7 +901,6 @@ class App:
         return self._device("drag_control", params)
 
     def forward(self, *, timeout_ms: int = 15000) -> ActionResult:
-        """Move the current page forward without inventing a target URL."""
         if self._platform != "web":
             raise ScriptAbort("页面前进仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         if type(timeout_ms) is not int or not 1000 <= timeout_ms <= 120000:
@@ -953,7 +908,6 @@ class App:
         return self._device("forward_page", {"timeout_ms": timeout_ms})
 
     def navigate(self, uri: str, *, timeout_ms: int = 15000) -> ActionResult:
-        """Navigate within the current origin through the public Web contract."""
         if self._platform != "web":
             raise ScriptAbort("页面导航仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         if not isinstance(uri, str) or not uri.strip():
@@ -963,7 +917,6 @@ class App:
         return self._device("navigate_page", {"uri": uri, "timeout_ms": timeout_ms})
 
     def current_url(self) -> str:
-        """Read the committed current URL as evidence, without asserting it."""
         if self._platform != "web":
             raise ScriptAbort("URL 读取仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         result = self._device("read_url", {})
@@ -976,7 +929,6 @@ class App:
         return self.network.environment()
 
     def set_permission(self, permission: str, state: str, *, origin: str = "") -> ActionResult:
-        """Set one supported browser permission; denied must be configured at context creation."""
         if self._platform != "web":
             raise ScriptAbort("浏览器权限仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         name = str(permission or "").strip()
@@ -997,7 +949,6 @@ class App:
         return self._device("set_web_permission", params)
 
     def set_geolocation(self, latitude: float, longitude: float, *, accuracy: float = 0) -> ActionResult:
-        """Apply a deterministic browser geolocation to the current context."""
         if self._platform != "web":
             raise ScriptAbort("地理位置仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         return self._device("set_geolocation", {
@@ -1007,7 +958,6 @@ class App:
     def set_page_time(self, *, fixed_time=None, fast_forward_ms: int | None = None,
                       run_for_ms: int | None = None, pause_at=None,
                       resume: bool = False) -> ActionResult:
-        """Set/fast-forward/run/pause/resume Playwright's page clock."""
         if self._platform != "web":
             raise ScriptAbort("页面时间控制仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         selected = sum((fixed_time is not None, fast_forward_ms is not None, run_for_ms is not None,
@@ -1063,14 +1013,12 @@ class App:
             _reject_frame(frame)
         return self._device("wait_screen_ready", params)
 
-    # ---- 观察
     def screenshot(self, *, full_page: bool = True,
                    screenshot_params: Optional[dict[str, Any]] = None) -> ActionResult:
         self._guard()
         self._require_channel()
         params = dict(screenshot_params or {})
         if self._platform == "web":
-            # Web 默认截取完整文档；调用方仍可用 full_page=False 只截当前视口。
             if "full_page" not in params and "fullPage" in params:
                 params["full_page"] = bool(params.pop("fullPage"))
             params.setdefault("full_page", bool(full_page))
@@ -1147,7 +1095,6 @@ class App:
         return result
 
     def frame(self, selectors: Any) -> "_FrameScope":
-        """把跨源 iframe 当成普通作用域用：frame(...).input(css, text)。"""
         if self._platform != "web":
             raise ScriptAbort("frame 层级仅支持 Web", reason_code="web_capability_platform_invalid", status="blocked")
         chain = _frame_chain(selectors)
@@ -1168,7 +1115,6 @@ class App:
         return params
 
     def tap_node(self, node: Any) -> ActionResult:
-        """点 hierarchy 观察到的节点。跨源 iframe 内节点带 frame_path，按 frame 作用域点击。"""
         return self._web("tap", self._node_params(node))
 
     def handle_native_dialog(self, *, owner_package: str, window_title: str,
@@ -1287,7 +1233,6 @@ class App:
         return self._web("scroll", params)
 
     def fill_node(self, node: Any, text: str, *, press_enter: bool = False) -> ActionResult:
-        """把 hierarchy 观察到的节点当输入框写入；<select> 走 select_option。"""
         params = self._node_params(node)
         params["text"] = str(text or "")
         if press_enter:
@@ -1295,7 +1240,6 @@ class App:
         return self._web("input", params, text=str(text or ""))
 
     def observe(self, control: str = "", *, field: str = "visible", text: str = "") -> ActionResult:
-        """Read an exact UI signal for a flow; unknown facts remain unknown, without assertions."""
         from mino_scout.runtime.deterministic import observe
         return observe(self, control, field, text)
 
@@ -1345,7 +1289,6 @@ class App:
 
         return vlm_frame(self, index, prompt, verdict=verdict)
 
-    # ---- 内部
     def _web_identity(self) -> dict[str, str]:
         actor = str(getattr(self, "_actor", "") or "")
         if self._platform != "web" or not actor:
@@ -1383,7 +1326,6 @@ class App:
                                       allow_latched=allow_latched, allow_failed=allow_failed)
 
     def _network_guard(self):
-        # Convert the runtime's cancellation halt to an executor-readable exception.
         try:
             self._guard()
         except ScriptHalt as exc:
@@ -1457,7 +1399,6 @@ class App:
             return locate(self, selector)
         value = str(selector.get("value") or "")
         name = str(selector.get("name") or "")
-        # 一个控件可以同时带多把选择器：按顺序喂给解析器，命中哪把算哪把。
         extra = [s for s in (cell.get("selectors") or []) if isinstance(s, dict) and str(s.get("kind") or "")]
         if not self.case.authoring and (selector.get("name_regex") or extra):
             raise ScriptAbort("正式执行需要冻结的单一定位，不能探索正则／备用候选",
@@ -1499,7 +1440,6 @@ class App:
         if not params:
             raise ScriptAbort("locator_missing", reason_code="locator_missing")
         if self._platform == "web" and not self.case.authoring:
-            # Exact text resolves one node instead of trying different role/label chains.
             params["require_unique"] = True
         if cell.get("require_unique"):
             if index is not None:
@@ -1512,7 +1452,6 @@ class App:
             if cell.get(key):
                 params[key] = cell[key]
         if extra and isinstance(params.get("target"), dict):
-            # 备用选择器挂在 target 上，解析器按 resource_id → text → content_desc 的顺序试。
             fallback = dict(params["target"])
             for row in extra:
                 key = str(row.get("kind") or "")
@@ -1522,7 +1461,6 @@ class App:
             params["target"] = fallback
         if index is not None:
             if self._platform != "android":
-                # 其他渠道的执行器还不消费 index；静默忽略会让人以为点到了第 N 个。
                 raise ScriptAbort(
                     f"{self._platform} 渠道暂不支持 index 选择第几个控件",
                     reason_code="declined",

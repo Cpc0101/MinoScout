@@ -1,4 +1,3 @@
-"""Windows 键盘焦点。"""
 from __future__ import annotations
 
 import ctypes

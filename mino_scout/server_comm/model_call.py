@@ -1,4 +1,3 @@
-"""用例脚本的文本 / 视觉模型。配置来自 ``~/.mino/config.toml``。"""
 from __future__ import annotations
 
 import asyncio
@@ -134,8 +133,6 @@ async def _request_bytes(url, key, payload, empty_message, *, deadline, scope, c
     from mino_scout.runtime.script_contract import ScriptAbort
 
     try:
-        # One absolute budget covers quota, I/O and all retries. Check stop while
-        # awaiting headers as well as while waiting for quota or streaming.
         async with asyncio.timeout(_remaining(deadline)):
             check()
             task = asyncio.create_task(_send(url, key, payload, empty_message, deadline=deadline, scope=scope, check=check))
@@ -152,7 +149,7 @@ async def _request_bytes(url, key, payload, empty_message, *, deadline, scope, c
                     with suppress(asyncio.CancelledError):
                         await task
                 elif not task.cancelled():
-                    task.exception()  # Retrieve a concurrent completion on timeout.
+                    task.exception()
     except ModelRateError as exc:
         raise _rate_error(exc) from None
     except TimeoutError as exc:
@@ -164,7 +161,6 @@ async def _request_bytes(url, key, payload, empty_message, *, deadline, scope, c
 
 def _run_transport(url, key, payload, empty_message, *, deadline, scope, check):
     def run():
-        # Not waiting on default-executor teardown keeps a stuck OS resolver out of the caller's deadline.
         with closing(asyncio.new_event_loop()) as loop:
             return loop.run_until_complete(_request_bytes(url, key, payload, empty_message,
                                                           deadline=deadline, scope=scope, check=check))

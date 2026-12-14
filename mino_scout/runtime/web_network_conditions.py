@@ -1,4 +1,3 @@
-"""Scoped Web faults restore through the same bound Playwright executor."""
 from copy import deepcopy
 from mino_scout.platform.network.contract import conditions
 from mino_scout.platform.web.network_conditions import NORMAL

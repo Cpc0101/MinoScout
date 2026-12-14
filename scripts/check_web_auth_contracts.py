@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline browser-lane contract smoke; no browser or target is launched."""
 from __future__ import annotations
 import copy
 import json
@@ -34,7 +33,7 @@ def check():
     for secret in ("fixture-cookie-secret", "fixture-local-secret", "fixture-session-secret"):
         assert secret not in json.dumps(scrub({"credential": credential}))
         assert secret not in sanitize("exception contained " + secret)
-    assert sanitize("session") == "session"  # Cookie names are not registered as secrets.
+    assert sanitize("session") == "session"
 
     calls = []
     class CDP:
@@ -151,7 +150,7 @@ def check():
         app.launch("/orders")
         assert "credential" not in devices[-1][1]
         app.launch()
-        assert devices[-1][1]["url"] == base  # Backward compatibility.
+        assert devices[-1][1]["url"] == base
         assert "uri_direct" in required_capabilities and "auth_snapshot" in required_capabilities
     finally:
         script.observe_control, playwright_hub.get_hub = old_observe, old_hub

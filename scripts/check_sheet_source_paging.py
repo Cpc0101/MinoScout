@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Compatibility check command for the retired sheet reader's native replacement."""
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))

@@ -30,7 +30,6 @@ import okio.Okio;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Test-build-only OkHttp transport instrumentation; no certificates or response mutation. */
 public final class MinoNetwork implements Interceptor, AutoCloseable {
     private static final int BODY_LIMIT = 131072;
     private static final int LOG_LIMIT = 524288;

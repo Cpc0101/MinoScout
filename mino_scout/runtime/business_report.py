@@ -1,4 +1,3 @@
-"""Compact business projection. Raw events remain diagnostic evidence."""
 from __future__ import annotations
 
 _AUTOMATION = {"investigation_no_progress", "inconclusive", "locator_exploration_denied", "authoring_requires_debug", "assertion_downgrade_denied", "workspace_version_conflict", "locator_missing", "control_unknown", "locator_not_found", "locator_ambiguous", "method_unknown",
@@ -16,7 +15,6 @@ def _short(value, limit=800):
 
 
 def _describe(row):
-    """Describe recorded checks without another model request or hiding failed checks."""
     expected, actual = row.get("expected"), row.get("actual")
     checker = row.get("checker")
     if isinstance(expected, dict) and isinstance(actual, dict):
@@ -74,7 +72,6 @@ def build_report(meta, outcome, events):
     for clause in expectations:
         ref = str(clause.get("id") or "")
         observed = [(seq, row) for seq, row in assertions if row.get("source_ref") == ref]
-        # A later passing page assertion must never hide an earlier business failure.
         failed = [(seq, row) for seq, row in observed if row.get("status") == "fail"]
         unknown = [(seq, row) for seq, row in observed if row.get("status") not in {"pass", "fail"}]
         chosen = (failed or unknown or observed)

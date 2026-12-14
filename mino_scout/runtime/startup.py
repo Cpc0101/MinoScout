@@ -1,4 +1,3 @@
-"""Process-wide environment initialized before Scout starts networking."""
 from __future__ import annotations
 
 import os
@@ -9,7 +8,6 @@ TLS_BUNDLE_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
 
 
 def _certifi_bundle() -> Path:
-    """Return certifi's CA file, with the frozen-install path as a fallback."""
     try:
         import certifi
 
@@ -26,12 +24,6 @@ def _certifi_bundle() -> Path:
 
 
 def configure_tls_environment() -> dict[str, str]:
-    """Pin Python HTTPS clients to certifi without overriding a valid custom CA.
-
-    launchd does not inherit an interactive shell's environment. Setting these
-    variables in-process makes manual runs and service launches behave the same.
-    Existing values are preserved when they point to a readable CA file.
-    """
     bundle = _certifi_bundle()
     configured: dict[str, str] = {}
     for key in TLS_BUNDLE_ENV_KEYS:

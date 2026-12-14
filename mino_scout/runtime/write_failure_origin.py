@@ -1,4 +1,3 @@
-"""First uncertain-write reference; no verdict, release or replay decision."""
 from __future__ import annotations
 
 

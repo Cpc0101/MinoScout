@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise real spawn, fragment clocks, cancellation and isolated outputs off-target."""
 import multiprocessing
 import os
 import sys
@@ -123,7 +122,6 @@ def run():
             current = _wait(lambda: read(identity, 'first'),
                             lambda x: x['active_command'] is not None
                             and Path(x['output_workspace'], 'hard-timeout-entered').is_file())
-            # Expire the persisted monitor deadline only after the child reaches its blocking call.
             with store._db('clocks') as db:
                 changed = db.execute("UPDATE debug_commands SET started_at=? WHERE attempt_id=? AND request_id=? AND state='running'",
                                      (time.time() - 10, 'clocks', 'block'))
@@ -143,7 +141,6 @@ def run():
             assert sealed['reason_code'] == 'cancelled', sealed
             assert sealed['command']['result']['status'] == 'cancelled', sealed
             assert sealed['command']['result']['reason_code'] == 'cancelled', sealed
-            # A queued cancellation is settled in the queue transaction, never taken by a worker.
             store.create('queue', 'queue', dict(execution_kind='debug', owner_user_id='owner'), 'fixture')
             store.start('queue', 'queue')
             debug_commands.submit(store, 'queue', 'queue', dict(client_request_id='cancel-before-start', code='raise RuntimeError()', timeout_sec=1))

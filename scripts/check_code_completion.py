@@ -1,4 +1,3 @@
-"""Disposable Scout integration: frozen objects and resumable recipes; no business target."""
 from copy import deepcopy
 import http.server
 import json
@@ -49,7 +48,6 @@ def main():
                 assert result['status'] == 'blocked', (scenario,result)
                 assert result['reason_code'] == {'wrong_object':'verification_object_mismatch','missing_trigger':'verification_trigger_missing','wrong_trigger_control':'verification_trigger_missing','memory_on_prep':'knowledge_assertion_mapping_missing'}[scenario],result
             print('PASS:',scenario)
-        # Real loopback HTTP responses and real Scout response registration; no fabricated signals.
         state = {'phase':'absent','job':'job99','original':'old','submits':0,'resumes':0,'cleanups':0}
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -88,7 +86,6 @@ def main():
         again=case.preparation.run('prepare1',version='v1',account_ref='account1',inspect=inspect,
             prepare=crash,resume=lambda cp:case.api.post(url+'/resume'))
         assert state['submits']==1 and state['resumes']==1 and again['status']=='complete'
-        # Scheduled resume binds original node/account/task/attempt/job, even in a new run.
         origin = {'task_id':ready['original_task_id'],'attempt_id':ready['original_attempt_id'],'node_id':'offline','job_id':'job99','account_ref':'account1'}
         core,payload,_=record(store,root)
         payload.execution_contract['resume_origin']=origin
@@ -111,13 +108,11 @@ def main():
         assert cleaned['cleanup_status']=='complete' and cleaned['business_status']=='complete' and state['cleanups']==1
         case.preparation.cleanup('prepare1',version='v1',account_ref='account1',inspect=inspect,restore=lambda cp:case.api.delete(url+'/cleanup'))
         assert state['cleanups']==1
-        # inspect writes are rejected before reaching the HTTP server.
         case=make_case()
         try:case.preparation.run('bad-read',version='v1',account_ref='account1',inspect=lambda cp:case.api.post(url+'/prepare'),prepare=crash)
         except R.ScriptAbort as exc:assert exc.reason_code=='recipe_inspection_wrote'
         else:raise AssertionError('inspect wrote')
         assert state['submits']==1
-        # An absent read after an interrupted submission must never submit again.
         case=make_case()
         state['phase']='absent'
         unknown=case.preparation.run('prepare1',version='v1',account_ref='account1',inspect=inspect,prepare=crash,timeout_ms=0)

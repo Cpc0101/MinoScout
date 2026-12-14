@@ -1,9 +1,3 @@
-"""Scout-local plugin secret storage.
-
-Secrets are stored only in profile-scoped private files owned by the current
-user. No operating-system credential service is used. See ``file_secrets`` for
-permissions, locking, and atomic writes.
-"""
 from __future__ import annotations
 
 from mino_scout.plugins.file_secrets import locked_account

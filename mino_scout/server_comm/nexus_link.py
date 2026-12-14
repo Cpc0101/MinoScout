@@ -1,4 +1,3 @@
-"""Scout 把脚本里的账号、验证码和模型请求交给 Nexus。"""
 from __future__ import annotations
 
 import math
@@ -6,7 +5,6 @@ from typing import Any
 
 
 class NexusCallbackError(RuntimeError):
-    """Local transport diagnosis; never implies a callback can be replayed."""
 
     CODES = frozenset({"nexus_unreachable", "nexus_disconnected", "nexus_timeout",
                        "nexus_transport_error", "nexus_invalid_reply", "nexus_invalid_budget",
@@ -61,7 +59,7 @@ def pipe_call(pipe, request, timeout):
         if not isinstance(message, dict):
             raise NexusCallbackError("nexus_invalid_reply")
         if message.get("callback_request_id") != request_id:
-            continue  # A late reply cannot satisfy the next callback.
+            continue
         if message.get("callback_error"):
             raise NexusCallbackError(message["callback_error"])
         raw = message.get("reply")
@@ -120,7 +118,6 @@ def call(case, capability: str, params: dict[str, Any], timeout: float) -> dict[
     account_call = capability == "case.account" or (capability == "script.callback" and params.get("op") == "account")
     recorder = getattr(case, "_recorder", None)
     if recorder is not None and not account_call and capability not in {"asset.list", "web_auth_get"}:
-        # Persist intent before a callback whose effects have not been certified read-only.
         recorder.append("external/callback_intent", {"capability_id": capability})
     ask = getattr(case.core, "nexus_call", None)
     if not callable(ask):

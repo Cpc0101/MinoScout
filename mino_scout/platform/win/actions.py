@@ -1,4 +1,3 @@
-"""Windows 渠道动作。启动标识是 EXE 路径或 AUMID，修饰键 primary 为 ctrl，meta 为 win。"""
 from __future__ import annotations
 
 import json
@@ -135,14 +134,6 @@ def launch(runtime, sdk, driver, params, hint, run_id, obs):
 
 
 def install(path: str, *, params: dict | None = None) -> str:
-    """装 Windows 包。
-
-    - `.msi`：`msiexec /i … /qn`（静默），可用 `params.install_args` 追加参数。
-    - `.exe`：默认**静默尝试**（`/S`、`/silent`、`/verysilent` 逐个试），成功后返回；
-      都不认时用 `params.install_args=["/quiet"]` 这类显式参数，或 `interactive=true`
-      退回前台执行（此时 Scout 只能确认“进程已启动”，不能确认装成功）。
-    - `.appx`/`.msix`：`Add-AppxPackage`。
-    """
     extra = dict(params or {})
     target = str(path or "").strip()
     if not target:
@@ -180,7 +171,6 @@ def _install_appx(target: str, extra: dict) -> str:
 
 
 def _install_exe(target: str, extra: dict) -> str:
-    """先试静默；全部非零时按用户是否声明静默决定回退。"""
     explicit = _extra_args(extra)
     interactive = bool(extra.get("interactive"))
     attempts = [explicit] if explicit else ([] if interactive else list(_SILENT_FLAGS))
@@ -224,7 +214,6 @@ def _run_install(command: list[str], extra: dict, *, wait: bool = True):
 
 
 def uninstall(params: dict) -> dict:
-    """Windows 卸载：`.msi` 走 `msiexec /x`，产品标识走注册表查询后的同样命令。"""
     extra = dict(params or {})
     target = str(extra.get("path") or extra.get("package") or extra.get("product_code") or "").strip()
     if not target:

@@ -1,4 +1,3 @@
-"""Offline IME admission smoke: no real ADB, Nexus or business scripts."""
 from __future__ import annotations
 
 import multiprocessing

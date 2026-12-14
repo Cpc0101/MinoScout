@@ -1,7 +1,3 @@
-"""MinoNexus ⇄ MinoScout shared wire contract; stdlib only.
-
-Contract: the synchronized Nexus/Scout protocol documents and this module.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -16,7 +12,6 @@ ExecutionMode = Literal["agent", "v5"]
 
 
 def execution_mode(value: Any) -> ExecutionMode:
-    """Validate the current product mode; never infer it from a contract version."""
     if not isinstance(value, str) or value not in ("agent", "v5"):
         raise ValueError("execution_mode_unsupported")
     return value
@@ -31,24 +26,6 @@ class MsgType(str, Enum):
 
 
 class EventStatus(str, Enum):
-    """事件执行终态。取值与上游 MiniOrangeServer 的
-    server/services/ai/regression/schemas.py::EventStatus 逐字一致（小写），
-    以免搬迁时到处做名字翻译。
-
-    **V7 合同：EXECUTE 只选定一个 executor，任何状态都结束本次尝试。**
-    Scout 不做 fallback、不改序、不追加通道；换路是 Nexus 的决策。
-
-    | status   | 语义 |
-    |----------|------|
-    | pass     | 做成了 |
-    | blocked  | 需要人介入（Scout 不问人，上报 Nexus） |
-    | declined | 我不适合做这条，让位 —— 不算故障 |
-    | fail     | 真故障（设备报错、超时、元素找不到） |
-    | skipped  | 本次未执行（前置不满足等） |
-
-    `declined` 与 `fail` 的区别只在**是否算故障**（污染失败统计与归因），
-    不在"要不要换通道"。
-    """
 
     PASS = "pass"
     FAIL = "fail"
@@ -57,8 +34,6 @@ class EventStatus(str, Enum):
     DECLINED = "declined"
 
 
-# 框架层 capability_id。N→S 是节点指令，S→N 是节点事件，形状与设备能力相同。
-# Strategy is task metadata; actual point_policy remains node/coordinate.
 OBSERVATION_STRATEGIES = ("visual", "dom_preferred")
 OBSERVATION_CONTRACT_VERSION = 1
 
@@ -69,8 +44,6 @@ NODE_COMMAND_CAPS = frozenset({
     "node.config_export", "node.config_import",
     "node.tools", "node.tool_task_submit", "node.tool_task_get",
 })
-# 事件白名单已删除：Scout 发什么事件由发送侧决定，Nexus 收到后按自己的
-# `resources/node_registry.py:_NODE_EVENT_HANDLERS` 查表处理；处理不了的回 FAIL。
 
 OBSERVE_CAPS = {
     "screenshot": "screenshot",
@@ -83,12 +56,9 @@ OBSERVE_CAPS = {
 }
 
 
-# ---------------- 载荷 ----------------
-
-
 @dataclass
 class ExecutorManifest:
-    id: str  # adb | remote | ios_wda | playwright
+    id: str
     available: bool
     provides: list[str] = field(default_factory=list)
     reason: str = ""
@@ -124,14 +94,12 @@ class Register:
     studio_id: str = ""
     executors: list[ExecutorManifest] = field(default_factory=list)
     devices: list[DeviceManifest] = field(default_factory=list)
-    # None：旧 Scout 没报。空列表也会编码出去，用来和「没这个字段」区分。
     plugins: Optional[list[dict[str, Any]]] = None
     plugins_ready: Optional[bool] = None
-    tool_tasks_version: int = 0  # explicit download-centre contract, not a version guess
-    record_api_version: int = 0  # 1: durable script.submit and Scout-local record APIs
+    tool_tasks_version: int = 0
+    record_api_version: int = 0
     plugin_warning: str = ""
     runtime_environment: str = ""
-    # None：旧节点没报运行能力。不能用版本号猜测是否支持当前焦点输入。
     runtime_capabilities: Optional[list[dict[str, Any]]] = None
     host: dict[str, Any] = field(default_factory=dict)
     scout_process_generation: str = ""
@@ -184,13 +152,13 @@ class Heartbeat:
     host: dict[str, Any] = field(default_factory=dict)
     plugins: Optional[list[dict[str, Any]]] = None
     plugins_ready: Optional[bool] = None
-    tool_tasks_version: int = 0  # explicit download-centre contract, not a version guess
+    tool_tasks_version: int = 0
     record_api_version: int = 0
     plugin_warning: str = ""
     runtime_environment: str = ""
     runtime_capabilities: Optional[list[dict[str, Any]]] = None
     executors: Optional[list[ExecutorManifest]] = None
-    executor_snapshot_version: int = 0  # missing/unsupported; sender must explicitly set 1
+    executor_snapshot_version: int = 0
     scout_process_generation: str = ""
     node_connection_generation: str = ""
     capability_revision: str = ""
@@ -205,20 +173,19 @@ class Heartbeat:
 
 @dataclass
 class Execute:
-    """能力调用与框架指令的统一请求。N→S 或 S→N。"""
 
     run_id: str
     step_idx: int
     sn: str
     capability_id: str
     params: dict[str, Any] = field(default_factory=dict)
-    executor_order: list[str] = field(default_factory=list)  # device actions require exactly one selected executor
+    executor_order: list[str] = field(default_factory=list)
     low_level: dict[str, Any] = field(default_factory=dict)
     selected_impl: dict[str, Any] = field(default_factory=dict)
     device_hint: dict[str, Any] = field(default_factory=dict)
     timeout_sec: float = 30.0
     device_id: str = ""
-    platform: str = ""  # mac | win | android | ios | web | api
+    platform: str = ""
     execution_contract_version: str = ""
     binding_id: str = ""
     binding_revision: int = 0
@@ -239,7 +206,6 @@ class Attempt:
 
 @dataclass
 class Result:
-    """EXECUTE 的应答，靠信封的 reply_to 区分是哪一条。"""
 
     run_id: str
     status: EventStatus
@@ -260,10 +226,6 @@ class Result:
 
 @dataclass
 class ScriptRun:
-    """脚本运行载荷。只含冻结字段，经现有 EXECUTE.params 往返，不是新的消息类型。
-
-    Scout 自己按 repo_url / branch / revision 拉取脚本仓库；Nexus 不打包文件。
-    """
 
     run_id: str
     session_id: str
@@ -367,7 +329,6 @@ def native_ios_slot(sn: str) -> str:
 
 
 def supports_features(features: Any, required: tuple[str, ...]) -> bool:
-    """An additive announcement must include the stable contract's baseline."""
     return (isinstance(features, list) and len(features) <= 64
             and all(isinstance(item, str) and 0 < len(item) <= 128 for item in features)
             and len(set(features)) == len(features) and set(required).issubset(features))
@@ -380,7 +341,7 @@ CASE_RESULT_HISTORY_MAX = 100
 RECORD_API_VERSION = 1
 RECORD_RESOURCE_STATUS_CAPABILITY = "record.resource_status"
 RECORD_RESOURCE_STOP_CONTRACT = "script_resource_stop.v1"
-RECORD_REPORT_VERSION = 1  # Optional bounded business projection in record.sync.
+RECORD_REPORT_VERSION = 1
 SCRIPT_RUN_FIELDS = ("run_id", "session_id", "case_id", "sn", "platform", "repo_url", "branch", "revision", "script_path",
                      "task_id", "attempt_id", "owner_user_id", "execution_timeout_sec", "phase_budgets", "inputs", "source_context", "execution_kind", "workspace", "debug_origin",
                      "web_capabilities", "expected_build", "execution_contract", "execution_unit_id", "matrix_variant_id", "testing_owner_user_id")
@@ -388,11 +349,6 @@ _SCRIPT_RUN_FIELDS = SCRIPT_RUN_FIELDS
 
 
 def normalize_case_tags(value: Any) -> list[str]:
-    """Normalize case-selection tags identically in Nexus and Scout.
-
-    Filters use include-any/exclude-any semantics after case-insensitive
-    deduplication. Display spelling is preserved for the first occurrence.
-    """
     if value is None:
         return []
     if isinstance(value, str):
@@ -419,7 +375,6 @@ def normalize_case_tags(value: Any) -> list[str]:
 
 
 def validate_execution_selection(value: Any) -> dict[str, Any]:
-    """Validate the immutable plan returned by a Nexus case run."""
     if not isinstance(value, dict):
         raise ValueError("execution_selection_invalid")
     required = {"filters", "matched_count", "selected_case_ids", "skipped", "source_revision", "selected_case_revisions"}
@@ -465,11 +420,6 @@ def validate_execution_selection(value: Any) -> dict[str, Any]:
 
 
 def validate_failure_analysis(value: Any) -> dict[str, Any]:
-    """Validate a bounded history-analysis projection.
-
-    This checks the transport shape and invariants. It does not claim that
-    the observations were collected or that the failures are reproducible.
-    """
     if not isinstance(value, dict) or set(value) != {"groups", "incomparable", "summary"}:
         raise ValueError("failure_analysis_invalid")
     groups = value["groups"]
@@ -513,7 +463,6 @@ def validate_failure_analysis(value: Any) -> dict[str, Any]:
 
 
 def validate_runtime_data(value: Any, *, max_bytes: int = 16384) -> dict[str, Any]:
-    """Portable bounded business values; never page handles or credentials."""
     import json
     if not isinstance(value, dict):
         raise ValueError("runtime_data_invalid")
@@ -562,7 +511,6 @@ def validate_source_context(value: Any) -> dict[str, Any]:
 
 
 def validate_web_capabilities(value: Any) -> list[str]:
-    """Validate and freeze the Web capabilities granted to one script run."""
     if not isinstance(value, list) or len(value) > 20:
         raise ValueError("web_capabilities_invalid")
     out: list[str] = []
@@ -593,7 +541,6 @@ def dump_script_run(payload: ScriptRun) -> dict[str, Any]:
 
 
 def load_script_run(raw: dict[str, Any]) -> ScriptRun:
-    """未知字段忽略。缺冻结字段则拒绝。"""
     if not isinstance(raw, dict):
         raise ValueError("script_run_invalid")
     known = {name: raw[name] for name in _SCRIPT_RUN_FIELDS if name in raw}
@@ -690,7 +637,6 @@ def execution_digest(value):
 
 
 def expectation_obligations(text):
-    """Conservative clause splitting; identifiers retain the original E reference."""
     import re
     result = {}
     for index, line in enumerate((line.strip() for line in text.splitlines() if line.strip()), 1):
@@ -705,7 +651,6 @@ def expectation_obligations(text):
 
 
 def validate_verification_plan(plan, source):
-    """Closed, source-bound object/trigger plans. Review provenance is explicit, not inferred."""
     import re
     from copy import deepcopy
     originals = {p['id']: {'id': p['id'], 'source_ref': ref, 'text': p['text']}
@@ -872,16 +817,12 @@ PAYLOAD_BY_TYPE: dict[MsgType, type] = {
     MsgType.RESULT: Result,
 }
 
-# ACK 必须的消息（发送方超时未收到应答需按 docs/PROTOCOL.md §6 重试）
 ACK_REQUIRED: frozenset[MsgType] = frozenset(
     {
         MsgType.REGISTER,
         MsgType.EXECUTE,
     }
 )
-
-
-# ---------------- 信封与编解码 ----------------
 
 
 @dataclass
@@ -934,7 +875,6 @@ _HINT_CACHE: dict[type, dict[str, Any]] = {}
 
 
 def _resolve_hints(cls: type) -> dict[str, Any]:
-    """dataclass 的 f.type 在 `from __future__ import annotations` 下是字符串，这里解析成真类型。"""
     if cls not in _HINT_CACHE:
         import typing
 
@@ -950,7 +890,7 @@ def _decode(tp: Any, value: Any) -> Any:
     if origin is dict:
         return dict(value or {})
     args = get_args(tp)
-    if origin is not None and type(None) in args:  # Optional[X]
+    if origin is not None and type(None) in args:
         if value is None:
             return None
         return _decode(next(a for a in args if a is not type(None)), value)
@@ -959,12 +899,11 @@ def _decode(tp: Any, value: Any) -> Any:
     if is_dataclass(tp):
         hints = _resolve_hints(tp)
         kwargs = {n: _decode(t, value[n]) for n, t in hints.items() if n in (value or {})}
-        return tp(**kwargs)  # 未知字段按 §7 忽略
+        return tp(**kwargs)
     return value
 
 
 def dumps(env: Envelope) -> dict[str, Any]:
-    """Envelope → 可 json.dumps 的 dict。"""
     return {
         "v": env.v,
         "type": env.type.value,
@@ -976,7 +915,6 @@ def dumps(env: Envelope) -> dict[str, Any]:
 
 
 def loads(raw: dict[str, Any]) -> Envelope:
-    """dict → Envelope。未知 type 抛 UnknownMessageType，调用方应记 warn 并忽略（§7）。"""
     if not isinstance(raw, dict):
         raise ValueError("envelope_invalid")
     version = raw.get("v")
@@ -1009,7 +947,7 @@ class UnsupportedProtocolVersion(ValueError):
 
 
 class UnknownMessageType(Exception):
-    """收到未知 type。按 docs/PROTOCOL.md §7，接收方记 warn 并忽略，不可关连接。"""
+    pass
 
 
 @dataclass
@@ -1038,7 +976,6 @@ class ImEnvelope:
 
 
 def supports_flow_feature(capabilities: Any, feature: str) -> bool:
-    """Additive runtime advertisement; record API v1 alone is insufficient."""
     return isinstance(capabilities, list) and any(
         isinstance(row, dict) and row.get("id") == "case.flow"
         and type(row.get("contract_version")) is int and row["contract_version"] == 1

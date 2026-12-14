@@ -152,7 +152,6 @@ def read_api(node_id, params):
                 raise ValueError("source_api_project_mismatch")
             if session:
                 if record.get("session_id") is None:
-                    # The scoped endpoint establishes membership when metadata is omitted.
                     if snapshot_index == 1:
                         inferred_sessions["null" if "session_id" in record else "missing"] += 1
                     record["session_id"] = session

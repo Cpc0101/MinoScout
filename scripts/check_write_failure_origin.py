@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable Scout evidence index and navigation diagnostics; no live device."""
 import sys
 import tempfile
 import time

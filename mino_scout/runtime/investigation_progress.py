@@ -1,4 +1,3 @@
-"""Authoring progress counts semantic facts, never screenshot bytes or verdicts."""
 import hashlib
 import json
 import math
@@ -28,7 +27,6 @@ def fingerprint(facts):
 
 
 class FragmentProgress:
-    """Count unchanged recorded reads across debug fragments, not polling iterations."""
     def __init__(self):
         self.groups = {}
 
@@ -38,8 +36,6 @@ class FragmentProgress:
                 or any(a.get('status') == 'fail' for a in assertions)
                 or outcome.get('phase') in {'snapshot', 'static_check', 'load_code', 'source'}):
             return None
-        # Producer records are immutable copies. Images, timestamps and user-supplied
-        # names are not progress. A successful business assertion ends this probe.
         records = [r for r in case._result_observations.values()
                    if case._observations.get(r['observation_id'], {}).get('serial', 0) > first_serial]
         facts = []
@@ -49,8 +45,6 @@ class FragmentProgress:
                      'structured', 'text', 'url', 'focused', 'environment', 'auth') if k in data}
             if not value:
                 continue
-            # Large hierarchies use a full canonical digest rather than a truncated
-            # tree that could hide genuine changes.
             def semantic(value):
                 if isinstance(value, dict):
                     return {k: semantic(v) for k, v in value.items() if k not in {'node_ref', 'observation_id', 'artifact_id', 'timestamp', 'ts', 'captured_at', 'image_base64', 'bounds', 'rect', 'x', 'y', 'width', 'height', 'center', 'polygon', 'backend_node_id', 'runtime_id'}}
@@ -92,7 +86,6 @@ class FragmentProgress:
                 outcome.update(status='blocked', reason_code='investigation_no_progress',
                                summary='连续调查未产生新增事实；保留原始断言，读取新事实或继续独立路径')
         return row
-
 
 
 def context_key(case, *, source_ref=None, identity=None):

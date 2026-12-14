@@ -1,4 +1,3 @@
-"""脚本向 Nexus 写入账号、步骤、失败和证据。验证码和模型在本节点完成。"""
 from __future__ import annotations
 
 from typing import Any
@@ -178,7 +177,6 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
         code = str(code or "").strip()
         if not code:
             raise MailOtpError('otp_mail_code_not_found')
-        # Register before reporting or any further callback can expose the value.
         remember_otp(code)
         tracker.finish('succeeded')
         _record_gmail_wait(case, t0, remain_ms, diagnostics, progress)
@@ -195,13 +193,11 @@ def _gmail_code(case, policy=None, *, to_address=None, account_id="", request=No
 
 
 def otp_status(case, *, request=None):
-    """Read existing OTP progress; never prepare a request or fetch another code."""
     from mino_scout.server_comm.otp_progress import snapshot
     return snapshot(case, request=request)
 
 
 def _record_gmail_wait(case, started: float, wait_ms: int, diagnostics: dict, progress: dict, error: str = "") -> None:
-    """把这次邮箱取码的耗时和轮询情况写进执行记录。不含验证码、邮箱地址和密码。"""
     import time
 
     report = getattr(case, "_report", None)
@@ -229,16 +225,10 @@ def _record_gmail_wait(case, started: float, wait_ms: int, diagnostics: dict, pr
     try:
         report("otp", result, "core", int((time.monotonic() - started) * 1000))
     except Exception:
-        # A sealed record must not replace the original cancellation/timeout.
         pass
 
 
 def _otp_source(case, account):
-    """取验证码：账号自带码 → Nexus 登录策略 → 旧脚本仓固定码 → 人工。
-
-    Nexus 策略支持固定码、邮箱收信和人工。脚本仓 otp.code 只保留为旧仓库兼容兜底，
-    新项目应在 Nexus 项目环境配置 login_policies，不把验证码策略写进脚本仓。
-    """
     from mino_scout.runtime.script_contract import ScriptAbort
 
     case._guard()
@@ -299,7 +289,6 @@ def otp(case, account=None, *, request=None) -> str:
 
 
 def otp_mail(case, *, slot="default", request=None) -> str:
-    """Use an already leased slot; bare calls keep the legacy node-mailbox path."""
     case._guard()
     wanted_slot = _account_slot(slot)
     accounts = getattr(case, "_accounts_by_slot", None)
@@ -314,8 +303,6 @@ def otp_mail(case, *, slot="default", request=None) -> str:
             reason_code="resource_account_missing",
             status="blocked",
         )
-    # Old scripts called otp_mail() without leasing. Preserve that node-configured
-    # IMAP path only when no slot account exists; never lease implicitly here.
     return _gmail_code(case, {}, request=request)
 
 
@@ -330,7 +317,6 @@ def vlm(case, prompt: str, verdict: str = "") -> str:
     from mino_scout.server_comm.model_call import see
 
     case._guard()
-    # This API means the current screen. Historical frames require vlm_frame.
     case.screenshot()
     return _visual_assertion(case, prompt, verdict, see)
 

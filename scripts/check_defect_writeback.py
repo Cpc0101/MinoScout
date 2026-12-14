@@ -1,4 +1,3 @@
-"""Isolated publication smoke using HTTP fixtures, sealed records and durable reconciliation."""
 from __future__ import annotations
 import http.server
 import json
@@ -118,14 +117,12 @@ def run():
             store.update_metadata('run1', attempt, {'run_purpose': 'regression', **overrides})
             store.finish('run1', attempt, {'status': 'fail', 'reason_code': 'assertion_failed', 'summary': 'API mismatch', 'execution_started': 'yes'})
         try:
-            # Finish automatically enqueues both providers, independently of report rendering.
             state['jira']['fault'] = state['meego']['fault'] = 'create'
             failed('attempt1')
             outbox = DefectOutbox('owner')
             assert len(outbox.list('run1')) == 2
             outbox.flush(profiles)
             assert all(item['state'] == 'unknown' for item in outbox.list('run1'))
-            # Reconciliation recovers commits despite a lost create response.
             outbox.flush(profiles)
             assert all(item['state'] == 'synced' for item in outbox.list('run1'))
             assert all(item['creates'] == 1 for item in state.values())
@@ -139,27 +136,23 @@ def run():
                 assert all(item['state'] == 'synced' for item in outbox.list('run1'))
             sync(store, 'owner', 'run1')
             assert all(item['creates'] == 1 and len(item['comments']) == len(item['attachments']) == 3 for item in state.values())
-            # Authoring, preparation, infrastructure and another owner's profiles never publish.
             failed('authoring', run_purpose='authoring')
             failed('prepare', source_context={'purpose': 'prepare'})
             failed('other-owner', testing_owner_user_id='another-owner')
             assert len(outbox.list('run1')) == 6
             assert draft(store, 'run1', 'authoring') is None and draft(store, 'run1', 'prepare') is None
-            # Uncertain writes must survive failing read reconciliation and profile edits.
             with outbox.db() as db:
                 sample = dict(db.execute('SELECT * FROM jobs LIMIT 1').fetchone())
                 db.execute('UPDATE jobs SET state="unknown",issue="",checked_at=0 WHERE id=?', (sample['id'],))
             original = profiles['jira']['base_url']; profiles['jira']['base_url'] = 'http://127.0.0.1:1'
             outbox.flush(profiles)
             profiles['jira']['base_url'] = original
-            # Simulate missing search evidence; it cannot authorize another create.
             old = state[sample['profile']]['creates']; state[sample['profile']]['creates'] = 0
             outbox.flush(profiles)
             assert next(row for row in outbox.list('run1') if row['id'] == sample['id'])['state'] == 'unknown'
             state[sample['profile']]['creates'] = old
             outbox.flush(profiles)
             assert all(item['creates'] == 1 for item in state.values())
-            # Throttling persists across a new outbox instance, without another HTTP request.
             with outbox.db() as db:
                 job = dict(db.execute('SELECT * FROM jobs WHERE profile="jira" LIMIT 1').fetchone())
                 db.execute('UPDATE jobs SET state="pending",issue="",next_at=0 WHERE id=?', (job['id'],))
@@ -170,7 +163,6 @@ def run():
             DefectOutbox('owner').flush(profiles)
             assert len(requests) == calls
             with outbox.db() as db: db.execute('UPDATE jobs SET state="unknown",next_at=0 WHERE id=?',(job['id'],))
-            # Both processes run the actual Scout authenticated outbox daemon; no manual sync RPC.
             command = [sys.executable, str(Path(__file__).with_name('check_defect_daemon.py')), '--records', str(root/'records'),
                        '--task', 'run1', '--owner', 'owner', '--count', '6']
             for _ in range(2): subprocess.run(command, check=True, timeout=25, capture_output=True)

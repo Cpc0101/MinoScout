@@ -1,8 +1,6 @@
-"""Adapter for current UI execution receipts; no device or policy decisions."""
 from __future__ import annotations
 from typing import Any
 
-# Only these framework/read implementations are known not to mutate UI.
 READS = frozenset({
     "write_stop_status", "probe", "probe_device_state", "screenshot", "hierarchy",
     "get_foreground_app", "get_app_version", "wait_screen_ready", "read_web_auth",
@@ -12,12 +10,8 @@ READS = frozenset({
     "read_focused", "read_url", "mobile_network_read",
 })
 
-# Configuration is a leased framework write, not a UI/business action or assertion.
 FRAMEWORK_CONFIGS = frozenset({"mobile_network_control", "network_conditions_set", "network_conditions_close"})
 
-# 装包/卸载的成败由 adb / devicectl 给出终态，不是「界面效果未知」。
-# 它们仍是写动作（要串行、要受 stop 检查），但不该按界面写去封存资源：
-# 签名不对、包缺失这类明确失败只应报 FAIL，不能把设备判成结果未知。
 PACKAGE_WRITES = frozenset({"install", "install_apk", "install_app", "uninstall_app"})
 
 
@@ -37,14 +31,12 @@ def started(raw: Any) -> str:
 
 
 def normalize_ui_result(result, *, capability_id: str, run_id: str, step_idx: int):
-    """Consume explicit producer receipts; an arbitrary PASS proves no boundary."""
     if not ui_write(capability_id):
         return result
     from mino_scout.schemas import EventStatus
     detail = dict(result.raw_response or {})
     boundary = started(detail)
     if str(capability_id or "") in PACKAGE_WRITES:
-        # 只有「说不清有没有开始」才算未知；明确了失败的装包就是失败。
         unsafe = boundary == "unknown"
     else:
         unsafe = boundary == "unknown" or (result.status is not EventStatus.PASS and boundary != "no")

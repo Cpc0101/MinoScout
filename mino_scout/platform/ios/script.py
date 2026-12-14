@@ -1,4 +1,3 @@
-"""iOS 用例脚本里的定位，以及在连接设备的本机上执行命令。"""
 from __future__ import annotations
 
 import os

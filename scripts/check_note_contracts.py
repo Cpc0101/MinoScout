@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Note contracts with disposable Scout records; no device or network access."""
 import sys
 import json
 import tempfile

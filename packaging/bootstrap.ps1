@@ -1,4 +1,4 @@
-﻿# Mino Scout 远程安装（Windows）。Workbench 复制的 PowerShell 命令。
+﻿
 param(
   [Parameter(Mandatory = $true)][string]$Token,
   [string]$NexusUrl = "http://mino.local:50104",

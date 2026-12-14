@@ -1,4 +1,3 @@
-"""Offline OTP broker proof: eight real spawn workers and fake IMAP."""
 from __future__ import annotations
 
 import contextlib
@@ -71,7 +70,6 @@ class FakeMailbox:
         if method == "SEARCH":
             with self._lock:
                 self.searches.append((time.monotonic(), args[0]))
-                # Include out-of-range UIDs to emulate n:* oddities.
                 return "OK", [b" ".join(str(n).encode() for n in self.messages)]
         assert method == "FETCH"
         rows = []
@@ -285,7 +283,7 @@ def no_plain_cache():
     assert repeat.status == P.EventStatus.BLOCKED and repeat.raw_response == {"reason_code": "otp_result_consumed"}
     assert direct.call_count == 1
     redaction.remember_otp("961034")
-    redaction.remember("961034")  # Subsequent sensitive input cannot cache raw OTP again.
+    redaction.remember("961034")
     assert "961034" not in redaction._values
     assert "961034" not in redaction.sanitize("code=961034 / adjacent=09610340")
 

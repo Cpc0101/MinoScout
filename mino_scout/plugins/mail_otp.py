@@ -1,4 +1,3 @@
-"""从收信邮箱取验证码。走标准 IMAP（隐式 TLS），不绑定邮箱服务商。"""
 from __future__ import annotations
 
 import email
@@ -26,7 +25,6 @@ _OTP_CONTEXT_RE = re.compile(
     r"\s*(?:(?:is|为|是)\s*)?[:：=\-\s]*[\"'“‘]?(\d{4,8})(?!\d)",
     re.IGNORECASE,
 )
-# 过滤只用得到这些头；命中过滤条件的邮件才取正文。
 _HEADER_FIELDS = "DATE FROM SUBJECT TO DELIVERED-TO X-ORIGINAL-TO ENVELOPE-TO"
 _SCAN_LIMIT = 40
 _IO_TIMEOUT_S = 25.0
@@ -44,7 +42,7 @@ class MailOtpError(Exception):
 
 
 class _WindowExpired(Exception):
-    """等待窗口到期。不是传输故障，按窗口内的邮件情况归类。"""
+    pass
 
 
 def _transport_error(exc, phase):
@@ -57,7 +55,6 @@ def _transport_error(exc, phase):
     if isinstance(exc, TimeoutError):
         return ('otp_imap_connect_timeout' if phase == 'connect' else 'otp_imap_read_timeout'), True
     if isinstance(exc, imaplib.IMAP4.error):
-        # Provider responses can contain account text. Only classify known signals.
         text = " ".join(str(value)[:512] for value in exc.args[:2]).lower()
         if ("[limit]" in text or "too many simultaneous connections" in text
                 or "too many connections" in text or "rate limit exceeded" in text
@@ -78,13 +75,11 @@ def _transport_error(exc, phase):
 
 
 def normalize_app_password(raw: str) -> str:
-    """应用专用密码常按 4 组显示，粘贴会带空格：16 个字母的去掉空白，其余密码原样保留。"""
     text = str(raw or "").strip()
     return re.sub(r"\s+", "", text) if _GROUPED_APP_PASSWORD_RE.fullmatch(text) else text
 
 
 def parse_imap_host(raw: str) -> tuple[str, int]:
-    """`imap.example.com` 或 `imap.example.com:993`。只接受主机名，不接受协议头和路径。"""
     host, sep, port_text = str(raw or "").strip().partition(":")
     port = _IMAP_TLS_PORT
     if sep:
@@ -97,7 +92,6 @@ def parse_imap_host(raw: str) -> tuple[str, int]:
 
 
 def _tls_context() -> ssl.SSLContext:
-    """校验服务器证书和主机名。CA 与 Scout 其他出站连接同源：已配置的 SSL_CERT_FILE，否则 certifi。"""
     from mino_scout.runtime.startup import configure_tls_environment
 
     try:
@@ -108,7 +102,6 @@ def _tls_context() -> ssl.SSLContext:
 
 
 def _announce_client(mail) -> None:
-    """服务器声明支持 ID 时报上客户端名（RFC 2971）。网易系邮箱不先报就拒绝打开收件箱。"""
     if "ID" not in (getattr(mail, "capabilities", None) or ()):
         return
     try:
@@ -116,7 +109,7 @@ def _announce_client(mail) -> None:
     except imaplib.IMAP4.abort:
         raise
     except imaplib.IMAP4.error:
-        pass  # 服务器不接受这条声明：不影响已完成的登录，后续命令照常
+        pass
 
 
 def extract_otp_from_text(text: str, *, subject: str = "") -> str:
@@ -126,15 +119,11 @@ def extract_otp_from_text(text: str, *, subject: str = "") -> str:
     codes = set(OTP_BODY_RE.findall(body))
     subject_codes = set(OTP_BODY_RE.findall(str(subject or "")))
     if _OTP_HINT_RE.search(str(subject or "")) and subject_codes:
-        # A unique subject code must also occur in the visible body. Conflicting
-        # subject/body values must not fall back to another body candidate.
         if len(subject_codes) == 1:
             code = next(iter(subject_codes))
             return code if code in codes else ""
         return ""
     contextual = set(_OTP_CONTEXT_RE.findall(body))
-    # Without a confirming subject, keep distinct body numbers ambiguous.
-    # A lone number still needs a code label: a copyright year is not an OTP.
     if len(codes) == 1 and contextual == codes:
         return next(iter(codes))
     if not contextual and _OTP_HINT_RE.search(str(subject or "")) and len(codes) == 1:
@@ -144,7 +133,6 @@ def extract_otp_from_text(text: str, *, subject: str = "") -> str:
 
 
 class _MailText(HTMLParser):
-    """Read text content, excluding markup and non-body code/styles."""
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.hidden = []
@@ -183,7 +171,6 @@ def _decode_mime_header(value: str) -> str:
             try:
                 parts.append(frag.decode(enc or "utf-8", errors="replace"))
             except LookupError:
-                # 头里是未编码的 8 位字节，或声明了不认识的字符集：按 UTF-8 读，不让一封邮件打断取码。
                 parts.append(frag.decode("utf-8", errors="replace"))
         else:
             parts.append(str(frag))
@@ -191,7 +178,6 @@ def _decode_mime_header(value: str) -> str:
 
 
 def _message_datetime(msg: email.message.Message) -> Optional[datetime]:
-    # 头里带未编码的 8 位字节时 msg.get 返回的不是 str，先解成文本再解析。
     raw = _decode_mime_header(msg.get("Date") or "")
     if not raw:
         return None
@@ -265,7 +251,6 @@ def _collect_text_parts(msg: email.message.Message) -> str:
 
 
 def _imap_since_date(since_ts: Optional[float]) -> str:
-    """SEARCH SINCE 只比日期，且按服务器自己的时区算。往前多取一天，准确时间由邮件头再筛。"""
     if since_ts is None:
         since_ts = time.time() - 3600
     dt = datetime.fromtimestamp(float(since_ts) - 30 - 86400, tz=timezone.utc)
@@ -315,8 +300,6 @@ def _open_inbox(host: str, port: int, inbox_address: str, password: str, *, guar
         raise MailOtpError("otp_broker_unavailable")
     stats['phase'] = 'connect'
     mail = _BoundedIMAP(host, port, ssl_context=_tls_context(), timeout=io_timeout())
-    # imaplib maintains a private buffer of recent commands (including LOGIN).
-    # With debug off it is unnecessary; never retain a credential there.
     mail.debug = 0
     mail._log = lambda _line: None
     try:
@@ -329,7 +312,6 @@ def _open_inbox(host: str, port: int, inbox_address: str, password: str, *, guar
         guard(mail)
         typ, _ = mail.select("INBOX", readonly=True)
         if typ != "OK":
-            # imaplib 对 NO 不抛错；不拦下来，后面的 SEARCH 会报成别的阶段。
             raise imaplib.IMAP4.error("INBOX is not available")
     except BaseException:
         _close(mail)
@@ -338,7 +320,6 @@ def _open_inbox(host: str, port: int, inbox_address: str, password: str, *, guar
 
 
 def _literals_by_uid(rows) -> dict[bytes, bytes]:
-    """把 UID FETCH 的应答整理成 {uid: 字面量}。UID 可能在字面量之前或之后。"""
     rows = list(rows or [])
     out: dict[bytes, bytes] = {}
     for index, row in enumerate(rows):
@@ -353,10 +334,8 @@ def _literals_by_uid(rows) -> dict[bytes, bytes]:
 
 
 def _single_literal(rows, uid: bytes) -> Optional[bytes]:
-    """单封 UID FETCH 的字面量。应答里认不出 UID 时，只有一段字面量就用它。"""
     indexed = _literals_by_uid(rows)
     if indexed:
-        # An explicit different UID cannot satisfy this request boundary.
         return indexed.get(uid)
     literals = [bytes(row[1]) for row in (rows or [])
                 if isinstance(row, tuple) and len(row) >= 2 and isinstance(row[1], (bytes, bytearray))]
@@ -372,7 +351,6 @@ def _mailbox_number(mail, field: str) -> int:
 
 def capture_otp_boundary(*, inbox_address: str, imap_host: str, app_password: str,
                          should_stop=None, max_wait_ms: int = 15000, progress: Optional[dict] = None) -> dict:
-    """Read UIDVALIDITY/UIDNEXT before the script requests a new code. Never sends mail."""
     end = time.monotonic() + max(0, max_wait_ms) / 1000
     stats = progress if progress is not None else {}
     mail = None
@@ -421,12 +399,6 @@ def _poll_inbox(
     consumed_messages: Optional[set[str]] = None,
     min_uid: int = 1,
 ) -> str:
-    """在已打开的连接上看一遍新邮件。
-
-    先批量取过滤用的头，命中收件人/发件人/主题/时间窗口的才取正文。`seen` 是已有定论、
-    不再看的邮件；头或正文没取回来的不进 `seen`，下一轮重取。`in_window` / `matched`
-    按邮件去重计数。三个集合只在一次取码请求内有效，不跨请求、不跨用例。
-    """
     guard(mail)
     stats['phase'] = 'search'
     if refresh:
@@ -438,8 +410,6 @@ def _poll_inbox(
         raise imaplib.IMAP4.error("UID SEARCH failed")
     if not data or not data[0]:
         return ""
-    # Bound each batch, not the entire search window. Later polls continue past
-    # already classified mail, including messages for other shared-inbox users.
     candidates = data[0].split()
     if any(not uid.isdigit() or int(uid) < 1 for uid in candidates):
         raise imaplib.IMAP4.error("UID SEARCH returned invalid identifiers")
@@ -456,16 +426,15 @@ def _poll_inbox(
     for uid in sorted(fresh, key=int, reverse=True):
         raw = headers.get(uid)
         if raw is None:
-            continue  # 这封的头没取回来：不下结论，下一轮再取
+            continue
         msg = email.message_from_bytes(raw)
         if since_ts is not None:
             mdt = _message_datetime(msg)
             if mdt is not None and mdt.timestamp() > time.time() + 30:
-                continue  # 发件时间超前：先不下结论，后面的轮询再看
+                continue
             if mdt is None or mdt.timestamp() < float(since_ts) - 30:
                 seen.add(uid)
                 continue
-        # 只统计时间窗口内的邮件：窗口外的旧邮件不算“收到了但过滤不匹配”。
         in_window.add(uid)
         stats["messages"] = len(in_window)
         if (not _from_allowed(msg, from_allowlist) or not _subject_ok(msg, subject_contains)
@@ -480,7 +449,7 @@ def _poll_inbox(
             raise imaplib.IMAP4.error("UID body FETCH failed")
         body = _single_literal(rows, uid)
         if not body:
-            continue  # 正文没取回来：不下结论，下一轮再取
+            continue
         seen.add(uid)
         fingerprint = hashlib.sha256(body).hexdigest()
         if consumed_messages is not None and fingerprint in consumed_messages:
@@ -517,14 +486,6 @@ def fetch_otp_via_imap(
     consumed_messages: Optional[set[str]] = None,
     mailbox_boundary: Optional[dict] = None,
 ) -> str:
-    """在等待窗口内从收件箱取验证码。`imap_host` 是 `主机` 或 `主机:端口`，留空用 Gmail，只走隐式 TLS。
-
-    整个请求复用一条只读连接，只有传输故障才重连（全程最多两次）。窗口到期按邮件情况
-    归类为未收到 / 过滤不匹配 / 正文无验证码，不报成传输超时。
-
-    `diagnostics` 只写协议约定的 connection_attempts / reconnects / error_code / phase；
-    `progress` 是本机诊断用的计数（polls / messages / matched），不进协议载荷。
-    """
     allow = [str(x).strip() for x in (from_allowlist or []) if str(x).strip()]
     if mailbox_boundary is not None and (not isinstance(mailbox_boundary, dict) or any(
             type(mailbox_boundary.get(key)) is not int or mailbox_boundary[key] < 1 for key in ("uid_validity", "min_uid"))):
@@ -609,13 +570,10 @@ def fetch_otp_via_imap(
                     diagnostics.update(error_code=error_code, phase=phase)
                     raise MailOtpError('otp_wait_stopped', diagnostics=diagnostics) from None
                 if isinstance(exc, TimeoutError) and remaining() <= 0.05:
-                    # 读超时被压到了剩余窗口：这是窗口到期，不是传输故障。
                     break
                 diagnostics.update(error_code=error_code, phase=phase)
                 transport_failures += 1
                 last_error_code = error_code
-                # At most two reconnections over the entire request; success does not
-                # reset this budget. No email sends and no parent-operation replay.
                 if not retryable or transport_failures > 2 or remaining() <= 0:
                     raise MailOtpError(error_code, diagnostics=diagnostics) from None
                 diagnostics['reconnects'] += 1

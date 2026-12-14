@@ -1,4 +1,3 @@
-"""Sanitize copies at output boundaries; never transform execution inputs."""
 from __future__ import annotations
 
 import hmac
@@ -18,7 +17,6 @@ _digit_run = re.compile(r"[0-9]{4,}")
 _MIN_COLD_SECRET_LEN = 12
 _COLD_SUFFIX_MAX_LEN = 16
 class _FingerprintSet:
-    """Fixed memory, append-only; false positives only cause additional redaction."""
     def __init__(self):
         self.bits = bytearray(65536)
 
@@ -51,8 +49,6 @@ def _remember_cold(value: str) -> None:
     size = min(_COLD_SUFFIX_MAX_LEN, len(value))
     if size not in _cold_suffixes:
         _cold_suffixes[size] = _FingerprintSet()
-    # Suffixes of tokens/JWTs/API keys carry high entropy unlike shared prefixes
-    # such as "Bearer ", "eyJhbGci", "sk-proj-", or "https://".
     _cold_suffixes[size].add(value[-size:])
 
 _keys = {"password", "passwd", "secret", "secret_value", "api_key", "access_token", "authorization"}
@@ -67,7 +63,6 @@ def remember(value: Any) -> None:
         with _lock:
             if digest not in _otp_hashes:
                 if value in _values:
-                    # Refresh recency in LRU order.
                     del _values[value]
                     _values[value] = None
                 elif len(value) > 4096:
@@ -85,7 +80,6 @@ def remember(value: Any) -> None:
 
 
 def remember_otp(value: Any) -> None:
-    """Keep a bounded keyed fingerprint for worker log sanitization, not the code."""
     global _otp_hashes, _ordered_values, _has_cold_otps
     if not isinstance(value, str) or not _otp_pattern.fullmatch(value):
         return
@@ -128,8 +122,6 @@ def sanitize(value: Any) -> Any:
     global _ordered_values
     if isinstance(value, str):
         with _lock:
-            # Reuse the immutable ordering until a new secret is registered.
-            # Every string still acquires the lock and sees the latest snapshot.
             if _ordered_values is None:
                 _ordered_values = tuple(sorted(_values, key=len, reverse=True))
             secrets = _ordered_values

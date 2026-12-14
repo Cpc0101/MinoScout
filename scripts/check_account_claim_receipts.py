@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline SDK claim identity/fence checks using only a disposable record store."""
 from pathlib import Path
 import sys
 import tempfile
@@ -46,7 +45,7 @@ def main():
         case._account_claim_sequence = 0
         first, second = callbacks.account(case), callbacks.account(case)
         assert first.claim_request_id != second.claim_request_id
-        assert first.claim_receipt_supported is False  # A legacy success is not a durable server receipt.
+        assert first.claim_receipt_supported is False
         assert [req.params["claim_ordinal"] for req in captured] == [1, 2]
         assert all(req.params["outer_request_id"] == "outer" for req in captured)
         def lost(request, timeout):
@@ -66,7 +65,6 @@ def main():
         independent = account_claims.identify(restored, "independent-slot")
         assert independent["claim_request_id"] != claim and independent["outer_request_id"] == "another-outer"
         assert set(account_claims._pending(restored)) == {"default", "independent-slot"}
-        # The existing transport matcher ignores a late reply even if run/step match.
         request = captured[-1]
         class Pipe:
             def send(self, message):

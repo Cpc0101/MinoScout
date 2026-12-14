@@ -1,4 +1,3 @@
-"""HTTPS 下载（冻结包内 urllib 常缺 CA，统一走 httpx + certifi）。"""
 from __future__ import annotations
 
 from pathlib import Path

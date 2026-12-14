@@ -1,4 +1,3 @@
-"""Web 页 DOM 快照 → 协议 `accessibility_json` 节点列表（非安卓 UI hierarchy）。"""
 from __future__ import annotations
 
 import time
@@ -66,7 +65,6 @@ def _frame_geometry(frame: Any) -> tuple[str, dict[str, float] | None]:
             }
             return {x:e.clientLeft,y:e.clientTop,width:e.offsetWidth,height:e.offsetHeight,axis};
         }""") or {}
-        # Rotation in an ancestor frame also changes this frame's coordinate basis.
         parent = getattr(frame, "parent_frame", None)
         if parent is not None and getattr(parent, "parent_frame", None) is not None:
             parent_state, _ = _frame_geometry(parent)
@@ -232,7 +230,6 @@ def _collect_cross_origin_frames(
     observation: dict[str, Any],
     *, root_frame: Any = None, scope_root: Any = None,
 ) -> None:
-    """逐文档采集所有子 frame；URL 不用于判断文档是否可读取。"""
     selectors_cache: dict[int, list[str]] = {}
     frames_collected = 0
     frames_failed: list[str] = []

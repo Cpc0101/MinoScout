@@ -1,4 +1,3 @@
-"""One bounded evidence index for every frozen expectation atom."""
 from mino_scout.runtime.secret_redaction import sanitize
 
 

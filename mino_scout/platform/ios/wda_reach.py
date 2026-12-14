@@ -1,9 +1,3 @@
-"""Per-device WDA reachability: USB iproxy + CoreDevice LAN tunnel.
-
-WDA routes are scoped to the selected hardware identity. USB routes are held
-by a process-local iproxy and a cross-process port lease; CoreDevice routes use
-the selected device's tunnel IP.
-"""
 from __future__ import annotations
 
 import atexit
@@ -194,7 +188,6 @@ _USBMUX_CACHE: dict[str, tuple[float, set[str]]] = {}
 
 
 def usbmux_udids(*, network: bool = False) -> set[str]:
-    """UDIDs visible to libimobiledevice (USB or ``idevice_id -n``)."""
     kind = "n" if network else "l"
     cached = _USBMUX_CACHE.get(kind)
     now = time.monotonic()
@@ -262,8 +255,6 @@ def _reserve_port(root: Path, port: int) -> int | None:
         return None
     keep = False
     try:
-        # The lease is needed through listener verification. An unmanaged
-        # listener can still prevent bind, even though it holds no Scout lock.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             if os.name == "nt":
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -285,7 +276,6 @@ def _marker(root: Path, port: int) -> Path:
 
 
 def _write_lease(root: Path, lease: _Lease) -> None:
-    # One staging path per port, serialized by the held lifetime lock.
     staged = root / f"{lease.port}.lease.tmp"
     fd = os.open(staged, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -344,12 +334,10 @@ def _owner_uid(process, uid) -> bool:
 
 
 def _orphan(lease: _Lease):
-    """Check every component; an inaccessible or recycled PID is never proof."""
     if not lease.child_pid or lease.child_pid == os.getpid() or lease.parent_pid == os.getpid():
         return None
     try:
         psutil.Process(lease.parent_pid).create_time()
-        # Even a reused parent PID or an unreaped zombie is not a kill grant.
         return None
     except psutil.NoSuchProcess:
         pass
@@ -374,7 +362,6 @@ def _process_gone(process) -> bool:
 
 
 def _reap_orphan(root: Path, port: int, *, udid_hash=None, device_port=None) -> int | None:
-    """Return the ordinary bind-checked lifetime lease after verified cleanup."""
     if os.name != "posix" or not hasattr(os, "getuid"):
         return None
     janitor = None
@@ -390,13 +377,10 @@ def _reap_orphan(root: Path, port: int, *, udid_hash=None, device_port=None) -> 
         if process is None or _read_lease(root, port) != lease:
             return None
         deadline = time.monotonic() + _ORPHAN_DEADLINE_SEC
-        # psutil guards against PID reuse immediately before signalling.
         process.terminate()
         try:
             process.wait(timeout=min(.12, max(0.0, deadline - time.monotonic())))
         except psutil.TimeoutExpired:
-            # A reparented zombie is not ours to waitpid/reap, but it cannot
-            # keep a listener or descriptor once the kernel closes it.
             pass
         while True:
             fd = _reserve_port(root, port) if _process_gone(process) else None
@@ -420,8 +404,6 @@ def _valid_udid(value: str) -> bool:
 
 def _start_proxy(cmd, fd, *, gated):
     if gated:
-        # The parent arms this pipe only after committing the full identity.
-        # EOF on SIGKILL cannot start iproxy; exec preserves PID, age and lock.
         return subprocess.Popen(
             ["/bin/sh", "-c", 'IFS= read -r ready && [ "$ready" = ready ] || exit 1; exec "$@" </dev/null',
              "scout-iproxy-gate", *cmd],
@@ -440,7 +422,6 @@ def _listening(forward: _Forward) -> bool:
 
 
 def _close_forward(forward: _Forward) -> None:
-    """Caller owns the forward table lock. Do not release a live listener's lease."""
     if _FORWARDS.get(forward.key) is not forward:
         return
     forward.closing = True
@@ -527,7 +508,6 @@ def _proxy_route(forward: _Forward) -> WdaRoute:
 
 
 def ensure_iproxy(hardware_udid: str, *, device_port: int | None = None, network: bool = False) -> WdaRoute:
-    """Reserve an exclusive loopback port and verify this device's spawned listener."""
     udid = str(hardware_udid or "").strip()
     if not _valid_udid(udid):
         raise RuntimeError("iproxy 硬件 UDID 无效")
@@ -637,7 +617,6 @@ def _direct_routes(link: dict[str, Any]):
 
 
 def resolve_wda_route(link: dict[str, Any], *, start_forward: bool = True) -> WdaRoute:
-    """Resolve only addresses belonging to the requested device."""
     core_id = str(link.get("udid") or link.get("core_id") or "").strip()
     hardware = str(link.get("hardware_udid") or "").strip() or core_id
     if not hardware:

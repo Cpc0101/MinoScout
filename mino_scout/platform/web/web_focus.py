@@ -1,9 +1,7 @@
-"""Web 页焦点：穿透 open shadowRoot 与同源 iframe，供 DOM 采集与输入前聚焦。"""
 from __future__ import annotations
 
 from typing import Any
 
-# 只读。返回当前最深层可编辑焦点；没有则 editable_ready=false。
 _JS_ACTIVE_FOCUS = """
 () => {
   const SKIP_TYPE = { hidden: 1, checkbox: 1, radio: 1, button: 1, submit: 1, file: 1, image: 1 };
@@ -71,8 +69,6 @@ _JS_ACTIVE_FOCUS = """
 }
 """
 
-# 只定位，不改焦点。先看命中栈，再在本文档里找包含该点或离该点最近的可见输入框。
-# iframe 由 Python 按帧再调一次，避免跨 frame 的 ElementHandle 丢失。
 _JS_LOCATE_EDITABLE = """
 (xy) => {
   const x = Number(xy && xy.x);
@@ -214,7 +210,6 @@ def _locate_in_frame(frame: Any, x: int, y: int, field: str, mode: str) -> Any:
 
 
 def _frame_local(frame: Any, px: int, py: int) -> tuple[int, int] | None:
-    """点落在该 frame 内时返回 frame 内坐标。"""
     try:
         host = frame.frame_element()
         box = host.bounding_box() if host is not None else None
@@ -232,7 +227,6 @@ def _frame_local(frame: Any, px: int, py: int) -> tuple[int, int] | None:
 
 
 def locate_editable_at(page: Any, x: int, y: int, field: str = "", *, allow_near: bool = True) -> Any:
-    """先在落点所在帧里命中输入框。allow_near 为假时不再找最近的另一只输入框。"""
     px, py = int(x), int(y)
     hint = str(field or "")
     main = getattr(page, "main_frame", None) or page

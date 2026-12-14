@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Execution contract regressions in disposable records, with synthetic device facts."""
 from copy import deepcopy
 import json
 import os
@@ -64,7 +63,6 @@ def main():
         _,_,channel,_=execute('wrong build before business write',build='2.0',expected='blocked',reason='tested_build_mismatch')
         assert not channel.writes
         execute('correct build',build='1.0')
-        # Stale and mutated signal facts are tested through actual Case instances.
         core,payload,_=record(store,root)
         with patch_source(return_value={'complete':True,'table':[['C1',SOURCE['preconditions'],SOURCE['steps'],SOURCE['expectations']]]}):
             case=R.Case(core,payload,root,deadline=0,stop=threading.Event())
@@ -75,7 +73,6 @@ def main():
         except R.ScriptAbort as exc: assert exc.reason_code=='observation_stale'
         else: raise AssertionError('stale observation accepted')
         results.append({'scenario':'mutation ignored and stale observations rejected','status':'passed'})
-        # Registered network/focused receipts cannot be replaced by mutable or made-up fields.
         result=R.ActionResult(ok=True,status='pass',summary='Synthetic observation',data={'receipt':{'status':200}})
         case._report('network_expect_wait',result,'synthetic',1,app=app.key)
         result.data['receipt']['status']=500
@@ -100,13 +97,11 @@ def main():
         (root/'tests/REQ/C1.py').write_text('from mino_scout.runtime.script_exec import Case\n'+HEADER+GOOD)
         assert admission_check(root,'tests/REQ/C1.py')['passed'] is False
         results.append({'scenario':'documented public observations allowed; private Scout imports rejected','status':'passed'})
-        # Symbol-sensitive matching and strict formatting stay deterministic.
         from mino_scout.runtime import deterministic as D
         assert D.loose_text('-10%',['+10%'])=='' and D.loose_text('$25.99',['$2599'])==''
         app._case._latched_error=None
         for wanted,actual,strict in [('-10%','+10%',True),('$25.99','$2599',True),('Foo Bar','foobar',True)]:
             with patch.object(D,'read_condition',return_value=(False,{'observed':[actual]},True)):
-                # Use a fresh actual observation id, not a hand-made successful assertion.
                 app.hierarchy()
                 try: D.verify(app,'text',wanted,strict=strict)
                 except R.ScriptAbort as exc: assert exc.reason_code=='assertion_failed'
@@ -115,7 +110,6 @@ def main():
         results.append({'scenario':'strict format and significant price/discount symbols','status':'passed'})
         from mino_scout.runtime.debug_checkpoints import save, progress
         from mino_scout.runtime import debug_commands as commands
-        # Checkpoint staleness is measured against reachable imports, not unrelated cases.
         (root/'flows').mkdir(); (root/'flows/__init__.py').write_text(''); (root/'flows/shared.py').write_text('VALUE = 1\n')
         (root/'模型.json').write_text('{}')
         (root/'tests/REQ/C1.py').write_text('from flows.shared import VALUE\n'+HEADER+GOOD)
@@ -133,7 +127,6 @@ def main():
         (root/'flows/shared.py').write_text('VALUE = 2\n')
         assert progress(store,ident,ident)['stale']==1
         results.append({'scenario':'independent case does not stale checkpoint; shared dependency does','status':'passed'})
-        # A real local git branch move cannot change the fixed execution commit.
         gitroot=base/'git';gitroot.mkdir()
         def git(*args): return subprocess.check_output(['git',*args],cwd=gitroot,stderr=subprocess.DEVNULL).decode().strip()
         git('init','-b','main');git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')

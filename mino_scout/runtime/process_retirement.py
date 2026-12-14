@@ -1,8 +1,3 @@
-"""Evidence that the Scout process which issued an old write no longer runs.
-
-Only proves the executing process (and its runtime children) are gone; it never
-proves the write outcome. Nexus still keeps the original unknown verdict.
-"""
 from __future__ import annotations
 
 import os
@@ -11,7 +6,6 @@ from pathlib import Path
 
 
 def _runtime_root() -> str:
-    # Installed builds keep every runtime child (playwright driver, browsers) under the bundle dir.
     if not getattr(sys, "frozen", False):
         return ""
     return str(Path(sys.executable).resolve().parent) + os.sep
@@ -24,7 +18,6 @@ def _device_adb(argv: list[str], sn: str) -> bool:
 
 
 def foreign_runtime_processes(sn: str) -> int:
-    """Count live runtime processes not owned by this Scout; -1 when it cannot be determined."""
     root = _runtime_root()
     if not root:
         return -1
@@ -55,7 +48,6 @@ def process_started_at() -> float:
 
 def retired_evidence(guard, run_id: str, step_idx: int, sn: str) -> dict:
     if guard.owns(run_id, step_idx):
-        # This process executed the action itself; only same-process proof applies.
         return {**guard.stop_evidence(run_id, step_idx, sn), "mode": "same_process", "action_present": True}
     guard.stop(run_id, "recovery_review", {}, terminal=True)
     from mino_scout.service import run_lock_held

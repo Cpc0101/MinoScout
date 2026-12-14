@@ -1,4 +1,3 @@
-"""Literal case policy; every generated-model request passes this gate."""
 from __future__ import annotations
 
 import ast
@@ -113,7 +112,6 @@ class ModelGate:
 
 
 def validate_model_usage(root, trees):
-    """Follow repository imports and hooks; runtime remains authoritative for dynamic calls."""
     findings = []
     for path, tree in trees.items():
         if "tests" not in path.relative_to(root).parts or not any(isinstance(n, ast.FunctionDef) and n.name == "run" for n in tree.body):

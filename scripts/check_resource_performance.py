@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Measure disposable process inspection and closed-page retention, without target UI."""
 from __future__ import annotations
 
 import argparse
@@ -122,7 +121,6 @@ def summary_scan(folder):
             return {'calls': 20, 'cpu_ms': round((time.process_time() - cpu) * 1000, 3),
                     'query_plan': plan, 'assertions': result['assertions']}
     before = measure()
-    # Reopening through the create path also upgrades an existing task schema.
     with store._db('history', create=True):
         pass
     after = measure()

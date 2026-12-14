@@ -1,4 +1,3 @@
-"""Page definitions, anchor matching and locator evidence from an existing observation."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -24,7 +23,6 @@ def pages_from_snapshot(files):
 
 
 def _load_pages(root: Path) -> dict[str, dict[str, dict]]:
-    """pages/<APP_KEY>/<page>.yaml → {APP_KEY: {page_key: 文档}}。"""
     pages: dict[str, dict[str, dict]] = {}
     folder = root / "pages"
     if not folder.is_dir():
@@ -44,19 +42,11 @@ def _load_pages(root: Path) -> dict[str, dict[str, dict]]:
 
 
 def _visible_nodes(page: dict) -> list[dict[str, Any]]:
-    """这一屏的结构化节点；没有时返回空列表，调用方退回文字锚点。"""
     nodes = page.get("_live_nodes") if isinstance(page.get("_live_nodes"), list) else []
     return [n for n in nodes if isinstance(n, dict)]
 
 
 def _anchors_match(page: dict, text: str) -> bool:
-    """页面锚点命中判定。
-
-    states[].anchors 里的一组全部出现才算在这一页（老规则，保留）。
-    另外支持两种更具体的形式，缺参数时再用它们：
-      states[].any   —— 任一出现即可
-      states[].nodes —— [{kind, value}]，按界面节点精确比对
-    """
     states = page.get("states") if isinstance(page.get("states"), list) else []
     checked = False
     for state in states:
@@ -105,10 +95,6 @@ _LOCATOR_KEYS = ("resource_id", "text", "content_desc", "class", "role", "clicka
 
 
 def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
-    """界面树里写页面定位要用的字段。沿用本次 hierarchy 已经读到的节点，不另采一份。
-
-    没有文案的可点控件（图片按钮、贴图）也留下，带上 class 和 bounds。
-    """
     raw = fields.get("nodes")
     if not isinstance(raw, list):
         extra = fields.get("extra") if isinstance(fields.get("extra"), dict) else {}
@@ -151,7 +137,6 @@ def _locator_nodes(fields: dict) -> list[dict[str, Any]]:
         if not (labeled or row.get("clickable") or row.get("editable")):
             continue
         if row.get("frame_selectors"):
-            # iframe 内控件单独留额度，避免被主文档节点挤掉。
             if len(framed) < 80:
                 framed.append(row)
             continue

@@ -1,4 +1,3 @@
-"""Authentication preparation and URI entry on the Scout browser lane."""
 from __future__ import annotations
 
 import json
@@ -50,7 +49,6 @@ def _selector(app, control):
 
 
 def _verify_identity(app, control, value, timeout_ms, *, ready=False):
-    """Exact identity match; preparation checks never count as business assertions."""
     from mino_scout.platform.web.script import observe_control
     selector = _selector(app, control)
     end = time.monotonic() + timeout_ms / 1000
@@ -163,7 +161,6 @@ def launch(app, uri, account, auth, identity_control, identity_field, ready_cont
                        "business_verified": False}
         if isinstance(exc, ScriptAbort):
             exc.details["auth_preparation"] = diagnostics
-        # Missing/ambiguous controls, transport faults and cancellation do not prove stale auth.
         if stage == "identity" and reason == "web_auth_identity_mismatch":
             try:
                 app._callback("script.callback", {"op": "web_auth_invalidate", **lease,
@@ -174,7 +171,6 @@ def launch(app, uri, account, auth, identity_control, identity_field, ready_cont
         try:
             _report_failure(app, started, diagnostics)
         except Exception:
-            # Reporting must not replace the original execution/unknown-write error.
             if isinstance(exc, ScriptAbort):
                 exc.details["auth_preparation"]["diagnostic_recorded"] = False
         raise
@@ -189,8 +185,6 @@ def _report_failure(app, started, diagnostics):
 def register_secrets(value):
     from mino_scout.runtime.secret_redaction import remember
     def remember_value(secret):
-        # Short preference values such as "1" must not corrupt unrelated evidence.
-        # The complete credential structure is always opaque at output boundaries.
         if isinstance(secret, str) and len(secret) >= 8:
             remember(secret)
     state = value.get("storage_state") or {}
@@ -223,7 +217,6 @@ def save(app, account, identity_control, identity_field, ttl_seconds, timeout_ms
     if origin(page.url) != expected_origin:
         raise _abort("当前页面不属于账号环境", "web_auth_origin_mismatch")
     try:
-        # Pinned Playwright 1.49 supports cookies/localStorage; IndexedDB is not exported.
         state = page.context.storage_state()
         host = urlsplit(expected_origin).hostname
         state["cookies"] = [c for c in state["cookies"] if host == c["domain"].lstrip(".").lower() or

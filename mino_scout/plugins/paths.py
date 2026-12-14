@@ -1,4 +1,3 @@
-"""账号插件存储。未归属的旧文件保留原位，新账号从独立空目录开始。"""
 from __future__ import annotations
 
 import hashlib

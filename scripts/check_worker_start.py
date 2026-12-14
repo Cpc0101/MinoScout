@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check the actual worker submit path; all records live in a disposable directory."""
 import multiprocessing
 import sys
 from pathlib import Path
@@ -57,7 +56,6 @@ def _park_at_shutdown(root, payload, _req, pipe, stop, _connected, _changed, _in
     assert store.start(task, attempt)
     assert stop.wait(10)
     assert store.status(task, attempt)["cancel_requested"]
-    # Simulate the old worker's generic event reason after cooperative stop.
     pipe.send({"kind": "result", "outcome": {"status": "blocked", "reason_code": "script_timeout",
               "execution_started": "unknown", "resource_isolated": True}})
     pipe.close()

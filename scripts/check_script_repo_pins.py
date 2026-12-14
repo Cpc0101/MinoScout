@@ -1,4 +1,3 @@
-"""Offline Git pinned-object repair, archive and cross-process lock smoke."""
 from __future__ import annotations
 
 import io
@@ -90,7 +89,6 @@ def pins(root):
         assert fetch.call_count == 1 and fetch.call_args.kwargs["repair"] is True
     assert script_repo._pin_state(cache, sha) == "ready"
 
-    # A valid zlib stream at the wrong object hash is not a valid pinned file.
     loose.parent.mkdir(parents=True, exist_ok=True)
     if loose.exists():
         loose.chmod(0o600)
@@ -130,7 +128,6 @@ def pins(root):
     assert actual == sha and (dest / "fixture").read_text() == "original"
     git(cache, "replace", "-d", sha)
 
-    # Extraction failure only cleans the newly allocated destination.
     def truncated(_cache, _sha, archive):
         archive.write(b"broken archive")
 
@@ -234,7 +231,7 @@ def memory_bound(root):
             for _ in range(size):
                 stream.write(block)
         shas.append(commit(source, str(size)))
-    assert script_repo.resolve_revision(str(source), branch="main") == shas[-1]  # Warm the clone outside measurement.
+    assert script_repo.resolve_revision(str(source), branch="main") == shas[-1]
     code = """
 import json, sys, tracemalloc
 from pathlib import Path

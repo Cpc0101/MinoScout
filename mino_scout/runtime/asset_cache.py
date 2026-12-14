@@ -1,4 +1,3 @@
-"""Account-isolated local asset library and durable registration spool."""
 from __future__ import annotations
 
 import hashlib
@@ -116,7 +115,6 @@ class AssetCache:
                 continue
             handle = self._scratch_lock(directory / "in-use.lock")
             if handle is not None:
-                # A dead worker releases its OS lock; no active input copy is evicted.
                 handle.close()
                 try:
                     shutil.rmtree(directory)
@@ -140,7 +138,6 @@ class AssetCache:
 
     def _room(self, extra):
         self._reclaim_scratch()
-        # The library is the only copy. Never evict it to make room.
         if self._used() + extra > self.quota:
             raise AssetTransferError("asset_cache_quota_exceeded_pending_preserved")
 
@@ -181,7 +178,6 @@ class AssetCache:
             return self._copy_locked(asset, destination, guard), True
 
     def copy_verified(self, asset, destination, guard=lambda: None):
-        """Copy a library file out to a case attempt. The copy is not part of the library quota."""
         self._manifest(asset)
         with self.locked(guard):
             return self._copy_locked(asset, destination, guard), True
@@ -242,7 +238,6 @@ class AssetCache:
             raise AssetTransferError("asset_spool_id_invalid")
 
     def commit(self, ident, guard=lambda: None):
-        """Move the spooled bytes into the durable library before Nexus records the reference."""
         self._ident(ident)
         with self.locked(guard):
             metadata = self.root / "pending" / (ident + ".json")

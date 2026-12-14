@@ -1,4 +1,3 @@
-"""Connection credentials and storage scopes in isolated directories, without devices."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os

@@ -1,4 +1,3 @@
-"""Web 用例脚本里的定位和页面动作。"""
 from __future__ import annotations
 
 from typing import Any
@@ -6,7 +5,6 @@ import uuid
 
 
 def observe_control(app, selector):
-    """Read exact CSS/test-id facts through the existing browser lane."""
     from mino_scout.platform.web.playwright_hub import get_hub
     from mino_scout.runtime.script_contract import ActionResult, ScriptAbort
     app._guard()

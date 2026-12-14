@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check Web capacity admission and durable cancel fencing using a synthetic worker."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
@@ -78,7 +77,7 @@ def main():
             replies = list(workers.map(submit, (req, req)))
         assert all(reply.data["state"] == "accepted" for reply in replies)
         assert replies[0].data == replies[1].data and manager._launch_admitted.call_count == 1
-        assert submit(query).data == replies[0].data  # Recover a lost submission ACK by querying the original ID.
+        assert submit(query).data == replies[0].data
         conflict = replace(req, params={**req.params, "revision": "b"*40})
         assert submit(conflict).error == "attempt_parameters_conflict"
         assert manager._launch_admitted.call_count == 1
@@ -90,7 +89,7 @@ def main():
         fenced = submit(cancel)
         assert P.script_admission_matches(fenced.data, "cancelled_before_accept", late_scope)
         pool.release_external(scope["attempt_id"])
-        manager.store = RecordStore(Path(path) / "records")  # Reopen durable state.
+        manager.store = RecordStore(Path(path) / "records")
         assert submit(late).data == fenced.data and submit(cancel).data == fenced.data
         assert submit(replace(cancel, params={**cancel.params, "session_id": "wrong"})).error == "attempt_parameters_conflict"
         assert manager._launch_admitted.call_count == 1 and pool.capacity()["lanes_free"] == 1

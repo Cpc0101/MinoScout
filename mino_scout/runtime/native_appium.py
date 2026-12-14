@@ -1,5 +1,3 @@
-"""Opt-in iOS Appium slots; the endpoint is assigned locally, never by a caller."""
-
 import http.client
 import json
 import os

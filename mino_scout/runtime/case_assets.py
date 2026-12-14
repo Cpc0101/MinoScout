@@ -1,4 +1,3 @@
-"""Three file states: this task's output, the reusable library, and this case's input copy."""
 from __future__ import annotations
 
 import re
@@ -29,7 +28,7 @@ class CaseAssets:
         try:
             self.close()
         except Exception:
-            pass  # OS locks release on process exit; the next worker reclaims only dead scratch.
+            pass
 
     def _call(self, op, params):
         self.case._guard()
@@ -50,7 +49,6 @@ class CaseAssets:
         raise ScriptAbort(message, reason_code=exc.code, status="blocked") from None
 
     def _record(self, event, data):
-        # Transfer tickets never enter execution evidence or runtime outputs.
         self.case.data._record("asset/" + event, data)
 
     def find(self, kind, *, attributes=None, limit=50):
@@ -63,7 +61,6 @@ class CaseAssets:
         return root
 
     def _generated_file(self, path):
-        """A file this task just wrote. Previous library files and case input copies are not sources."""
         root = self._output_root()
         source = Path(path)
         if source.is_symlink() or not source.is_file():
@@ -76,7 +73,6 @@ class CaseAssets:
         return source
 
     def _case_copy(self, asset_id, version, filename):
-        """Where this case execution reads its own copy. Not the library and not the generator task."""
         if not isinstance(filename, str) or not filename or any(c in filename for c in ("/", "\\", "\x00")) or filename in (".", ".."):
             raise AssetTransferError("asset_manifest_invalid")
         if not _SEGMENT.fullmatch(str(asset_id)) or type(version) is not int or version < 1:
@@ -99,7 +95,6 @@ class CaseAssets:
         if (kind and asset["kind"] != kind) or any(asset["attributes"].get(k) != v for k, v in (attributes or {}).items()):
             from mino_scout.runtime.script_contract import ScriptAbort
             raise ScriptAbort("资产版本不满足用例声明的类型或属性", reason_code="asset_requirements_mismatch", status="blocked")
-        # This attempt gets its own copy. The library and the task that generated the file stay unchanged.
         try:
             destination = self._case_copy(asset_id, version, asset["filename"])
             path, hit = self._store().copy_verified(asset, destination, self.case._guard)
@@ -130,7 +125,6 @@ class CaseAssets:
         self.case._guard()
         manifest = {"asset_id": asset_id, "version": version, "filename": Path(path).name,
                     "kind": kind, "title": title or asset_id, "attributes": attributes or {}, "source": {**(source or {}), "task_id": self.case.run_id, "case_id": self.case._case_id, "app_id": self.case.app_id}}
-        # Queue stores only sanitized metadata and file bytes, never a signed URL.
         from mino_scout.runtime.records import scrub
         if scrub(manifest) != manifest:
             from mino_scout.runtime.script_contract import ScriptAbort
@@ -158,7 +152,6 @@ class CaseAssets:
         return reference
 
     def flush(self):
-        """Retry registration for files already committed in this Scout's library."""
         self.case._guard()
         try:
             store = self._store()

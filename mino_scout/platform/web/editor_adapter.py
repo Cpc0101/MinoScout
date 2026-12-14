@@ -1,4 +1,3 @@
-"""Explicit editor adapters: keyboard writes, model reads, no DOM model mutation."""
 from __future__ import annotations
 
 import hashlib

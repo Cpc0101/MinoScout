@@ -1,4 +1,3 @@
-"""Side-effect admission for an explicit bound Execute, independent of transport."""
 from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict
@@ -34,7 +33,7 @@ class BindingGuard:
 
     def validate(self, req):
         if not any(getattr(req, key, None) for key in _FIELDS):
-            return ""  # An old contract remains old; never infer a binding for it.
+            return ""
         if req.execution_contract_version != "execution_binding.v1":
             return "execution_contract_unsupported"
         if (any(not isinstance(getattr(req, key), str) or not getattr(req, key) for key in _FIELDS if key != "binding_revision")
@@ -58,8 +57,6 @@ class BindingGuard:
             manifest = next((row for row in self.executors if row["id"] == order[0]), None)
             if not manifest or manifest.get("available") is not True:
                 return "bound_executor_unavailable"
-            # Bound plugin dispatch has one named read implementation. Device
-            # executors and requires_caps cannot impersonate this host channel.
             if req.capability_id.startswith("plugin.") or order[0] == "host_plugin":
                 if (req.capability_id != "plugin.gmail.fetch_otp" or order != ["host_plugin"]
                         or req.low_level != {}):

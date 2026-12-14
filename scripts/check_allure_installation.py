@@ -1,4 +1,3 @@
-"""Real pinned npm renderer installation into a disposable runtime root."""
 import json
 import os
 import sys
@@ -18,7 +17,6 @@ def run():
         mtime=entry.stat().st_mtime_ns
         assert AllureReports.install_renderer(root=target)==result
         assert entry.stat().st_mtime_ns==mtime
-        # Inject installer interruption before publication; old state remains intact.
         import mino_scout.runtime.allure_reports as module
         failed=root/'failed'; failed.mkdir(); (failed/'marker').write_text('preserve')
         original=module.subprocess.run

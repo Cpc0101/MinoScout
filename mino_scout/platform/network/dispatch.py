@@ -1,4 +1,3 @@
-"""Mobile files are read only by the selected native device executor."""
 import importlib
 import time
 from mino_scout.executors.base import make_event_result, now_iso

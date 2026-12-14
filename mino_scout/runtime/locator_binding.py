@@ -1,4 +1,3 @@
-"""Bind business values to selector templates without keeping stale UI handles."""
 from __future__ import annotations
 from copy import deepcopy
 import re
@@ -18,7 +17,6 @@ def _lookup(values, path):
 
 
 def _css_value(value):
-    # Hex escapes work in both CSS identifiers and quoted attribute values.
     return "".join(char if char.isascii() and (char.isalpha() or char in "_-") or char.isascii() and char.isdigit() and index > 0
                    else f"\\{ord(char):x} " for index, char in enumerate(value))
 

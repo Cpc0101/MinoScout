@@ -1,4 +1,3 @@
-"""Real HTTP pagination fixtures for read-only Jira/Meego duplicate and occurrence checks."""
 import http.server
 import json
 import sys

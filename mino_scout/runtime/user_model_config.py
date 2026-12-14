@@ -1,14 +1,3 @@
-"""``~/.mino/config.toml``（开发环境也可 ``~/.mino-dev/config.toml``）。
-
-::
-
-    [providers.umodelverse]
-    base_url = "https://api.modelverse.cn/v1"
-    api_key = "YOUR_API_KEY"
-    model = "deepseek-v4-pro"
-
-多 provider 时用 ``[model] provider = "..."`` 或 ``MINO_MODEL_PROVIDER``。
-"""
 from __future__ import annotations
 
 import os
@@ -37,7 +26,6 @@ def config_toml_path() -> Path:
     primary = _mino_home() / "config.toml"
     if primary.is_file():
         return primary
-    # 开发态可共用正式目录下的一份，减少重复维护。
     shared = Path.home() / ".mino" / "config.toml"
     if not getattr(sys, "frozen", False) and shared.is_file():
         return shared
@@ -45,7 +33,6 @@ def config_toml_path() -> Path:
 
 
 def load_provider(name: str | None = None) -> dict[str, str]:
-    """返回 ``base_url`` / ``api_key`` / ``model``。缺配置抛 ``ValueError``。"""
     path = config_toml_path()
     if not path.is_file():
         raise ValueError(f"未找到模型配置文件：{path}（请按 [providers.*] 编写 config.toml）")
@@ -91,7 +78,6 @@ def load_provider(name: str | None = None) -> dict[str, str]:
 
 
 def require_provider() -> dict[str, str]:
-    """给 model_call 用：失败信息面向用例。"""
     try:
         return load_provider()
     except ValueError as exc:

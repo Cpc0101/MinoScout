@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise durable quarantine, version races and the real CLI redrive."""
 import asyncio
 from contextlib import redirect_stdout
 import io

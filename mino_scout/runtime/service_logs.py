@@ -1,4 +1,3 @@
-"""Capture service stdout/stderr (including native writes) with bounded retention."""
 from __future__ import annotations
 
 import os
@@ -46,7 +45,6 @@ class BoundedStream:
 
 def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False) -> int:
     directory.mkdir(parents=True, exist_ok=True)
-    # 2 streams × (1 active + 3 backups) × 8 MiB = 64 MiB.
     sinks = []
     child = None
     previous = {}
@@ -65,7 +63,6 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
             if pipes:
                 sys.stdout.flush()
                 sys.stderr.flush()
-                # Release launchd's original log descriptors, including pinned rotated inodes.
                 for fd, (_, write) in zip((1, 2), pipes):
                     os.dup2(write, fd)
                 streams = [os.fdopen(read, 'rb') for read, _ in pipes]
@@ -90,7 +87,6 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
                     sink.write(data)
             except Exception as exc:
                 failures.append(exc)
-                # Disk failure reports via system logging, outside the failed sink.
                 try:
                     if capture_parent:
                         import syslog
@@ -119,7 +115,6 @@ def supervise(argv: list[str], directory: Path, *, capture_parent: bool = False)
             thread.start()
         code = child.wait()
         if capture_parent:
-            # Close parent pipe writers so both drainers observe EOF.
             sys.stdout.flush()
             sys.stderr.flush()
             with open(os.devnull, 'wb') as null:

@@ -1,9 +1,3 @@
-"""Bounded Web evidence collected inside the Playwright session.
-
-The recorder observes requests, responses, page errors and the effective browser
-environment.  Network timing is correlation with a registered action window; it
-does not claim that the action caused a response.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -68,7 +62,7 @@ def _json_field(value: Any, path: str) -> tuple[bool, Any]:
     return True, current
 
 
-_MAX_PAGE_CLOCK_EPOCH_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z
+_MAX_PAGE_CLOCK_EPOCH_MS = 4_102_444_800_000
 
 
 def _fixed_time_ms(value: Any) -> int | None:
@@ -138,7 +132,6 @@ class NetworkExpectation:
             max(0.0, self.registered_mono - observability.started_mono) * 1000
         )
         self.cancelled = False
-        # A response to an earlier in-flight request is outside this action.
         self.registered_request_seq = observability._request_seq
         self.registered_dropped_responses = observability.dropped_responses
         self.registered_page = observability.page
@@ -175,7 +168,6 @@ class NetworkExpectation:
 
 
 class WebObservability:
-    """One recorder per actor/context/page session."""
 
     def __init__(self, page: Any, identity: dict[str, str], requested_options: dict[str, Any],
                  evidence_sink=None) -> None:
@@ -201,7 +193,6 @@ class WebObservability:
         self._context = page.context
         from mino_scout.platform.web.network_conditions import NetworkConditions
         self.network_conditions = NetworkConditions(self)
-        # Context events include requests from newly opened tabs.
         self._context.on("request", self._on_request)
         self._context.on("response", self._on_response)
         self._context.on("requestfinished", self._on_request_finished)
@@ -424,7 +415,6 @@ class WebObservability:
             out["format"] = "binary_or_text"
             return out
         out["format"] = "json"
-        # Keep only explicitly allowed fields, never the whole business payload.
         out["fields"] = {path: {"found": found, "value": _redact_json(value) if found else None}
                          for path in fields for found, value in [_json_field(parsed, path)]}
         for path in fields:
@@ -526,7 +516,6 @@ class WebObservability:
                         f"network_expectation_timeout method={expectation.method or '*'} "
                         f"path={expectation.path or '*'} occurrence={expectation.occurrence or 'unique'}"
                     )
-                # Sync Playwright dispatches callbacks only while its event loop runs.
                 self.page.wait_for_timeout(min(50, max(1, int((deadline - time.monotonic()) * 1000))))
         finally:
             self.expectations.pop(expectation.id, None)
@@ -575,9 +564,7 @@ class WebObservability:
         return {"requested": _redact_json(self.requested_options), "observed": _redact_json(observed)}
 
 
-
 def validate_context_options(options: dict[str, Any] | None) -> dict[str, Any]:
-    """Validate options that must fail before a BrowserContext is created."""
     opts = dict(options or {})
     permissions = opts.get("permissions")
     if permissions is not None:
@@ -589,8 +576,6 @@ def validate_context_options(options: dict[str, Any] | None) -> dict[str, Any]:
         for state in permissions.values():
             state_v = str(state or "").strip().lower()
             if state_v == "denied":
-                # Playwright's Chromium API cannot reliably force denied; prompt
-                # means no grant and lets the page's real permission behavior run.
                 raise ValueError("web_permission_denied_unsupported")
             if state_v not in {"granted", "prompt"}:
                 raise ValueError("web_permission_invalid")
@@ -607,7 +592,6 @@ def validate_context_options(options: dict[str, Any] | None) -> dict[str, Any]:
     return opts
 
 def apply_context_options(context: Any, page: Any, options: dict[str, Any] | None) -> None:
-    """Apply page clock before the first navigation. Context options are passed on creation."""
     clock = (options or {}).get("page_clock")
     if not isinstance(clock, dict):
         return

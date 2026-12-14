@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check debug lifecycle contracts in disposable workers, with no target actions."""
 import multiprocessing
 import sys
 import tempfile

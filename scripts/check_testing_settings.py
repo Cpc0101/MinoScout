@@ -1,4 +1,3 @@
-"""Owner-local profile patches and concurrent atomic persistence in temporary homes."""
 import json
 import multiprocessing
 import os

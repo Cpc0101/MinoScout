@@ -1,4 +1,3 @@
-"""One serialized formal script attempt. The entry point supplies the concrete Case factory."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -15,7 +14,6 @@ _RUN_LOCK = threading.Lock()
 
 
 def run(core, payload, root: Path, *, deadline: float, stop, case_factory: Callable) -> dict[str, Any]:
-    """执行一份已经落盘的脚本包。异常留在返回值里。"""
     with _RUN_LOCK:
         from mino_scout.runtime.model_policy import declarations
         import ast
@@ -148,8 +146,6 @@ def _report_outcome(case, outcome):
     assertions = case._assertions
     counts = {"total": len(assertions), "pass": sum(r["status"] == "pass" for r in assertions),
               "fail": sum(r["status"] == "fail" for r in assertions), "unknown": sum(r["status"] not in {"pass", "fail"} for r in assertions)}
-    # The durable path builds the final report from full events at RecordStore.finish.
-    # Legacy synchronous nodes still return a bounded business projection.
     meta = {"source_snapshot": case._source_snapshot, "source_hash": case._source_hash,
             "run_purpose": case._model_gate.run_purpose, "source_context": case._source_context,
             "contract_hash": case._contract_hash, "source_text_hash": (case._execution_contract or {}).get('source_text_hash', '')}

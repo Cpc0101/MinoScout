@@ -1,4 +1,3 @@
-"""只跑插件目录里的固定入口。不用 shell 字符串，不提权。"""
 from __future__ import annotations
 
 import os
@@ -83,7 +82,6 @@ def run_entry(
         if not mode & 0o111:
             entry.chmod(mode | 0o755)
     limit = min(_MAX_TIMEOUT, max(1.0, float(timeout_sec or _MAX_TIMEOUT)))
-    # 安装脚本允许更长，由调用方传入，这里只拦住单次 CLI。
     if entry_name in ("install.sh", "install.ps1", "uninstall.sh", "uninstall.ps1"):
         limit = max(1.0, float(timeout_sec or 600.0))
     env = _base_env()

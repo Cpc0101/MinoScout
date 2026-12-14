@@ -1,4 +1,3 @@
-"""Offline retirement smoke: temporary owner storage, denied I/O, mock-only Jira."""
 from __future__ import annotations
 
 import ast
@@ -193,7 +192,6 @@ def run():
         require(not defects.sync(store, owner, task, coordinate=deny)['items'], 'Meego sync auto-enqueued')
         checks.append('finish_recover_sync_do_not_enqueue_meego')
 
-        # Seed the old schema, including unknown phases and future retry deadlines.
         outbox.path.unlink()
         with sqlite3.connect(outbox.path) as db:
             db.execute('CREATE TABLE jobs (id TEXT PRIMARY KEY, profile TEXT NOT NULL, draft TEXT NOT NULL, '
@@ -221,7 +219,6 @@ def run():
                         'original-unknown', '', evidence.name, 'unverified-old-hash', 2.5, 0))
         outbox = defects.DefectOutbox(owner)
         before = rows(outbox)
-        # Status is native-required even before the daemon's first retirement pass.
         reader = SimpleNamespace(owner=owner, origin=origin, store=store)
         reader._owner = lambda supplied: require(supplied == owner, 'RPC owner mismatch')
         reader._resolve = lambda params: (task, 'initial')
@@ -242,7 +239,6 @@ def run():
             preserved(outbox, retired)
         checks.append('old_schema_native_projection_preserves_all_states_issue_reason_evidence_and_retry')
 
-        # Run the actual authenticated postrun daemon twice, without external callbacks.
         original_flush = defects.DefectOutbox.flush
         for _ in range(2):
             completed = threading.Event()
@@ -265,7 +261,6 @@ def run():
         require(not list((AssetCache(owner).root / 'postrun').glob('*.json')), 'retirement broke postrun/startup')
         checks.append('authenticated_postrun_daemon_restart_no_http_or_coordination')
 
-        # Retirement stays latched when a profile is deleted or its name becomes Jira.
         settings.update({'defect_profiles': {'old-meego': None, 'disabled-meego': jira}})
         defects.sync(store, owner, task, coordinate=deny)
         preserved(outbox, retired)
@@ -350,7 +345,6 @@ def run():
             require(len(mock_requests) == count, 'Jira replayed a completed occurrence')
             require(fixture['creates'] == 1 and len(fixture['comments']) == len(fixture['attachments']) == 3,
                     'Jira duplicate issue/comment/evidence')
-            # Eligibility/owner checks still exclude non-regression records.
             for attempt, override in (('authoring', {'run_purpose': 'authoring'}),
                                       ('prepare', {'source_context': {'purpose': 'prepare'}}),
                                       ('other-owner', {'testing_owner_user_id': 'other-owner'})):
@@ -386,7 +380,6 @@ def run():
             failed('jira-reused-name')
             reused = next(row for row in rows(current).values()
                           if row['profile'] == 'disabled-meego' and row['provider'] == 'jira')
-            # A delayed daemon snapshot still calls this profile Meego.
             current.flush(profiles)
             require(rows(current)[reused['id']]['retirement_reason'] == '', 'stale config retired a new Jira job')
             projection = next(item for item in current.list(task, profiles=profiles) if item['id'] == reused['id'])

@@ -1,4 +1,3 @@
-"""Isolate project imports and run project/case hooks for disk and captured sources."""
 from __future__ import annotations
 
 import ast
@@ -11,7 +10,6 @@ from mino_scout.runtime.script_contract import ScriptAbort, _BANNED
 
 
 class _BlockImports:
-    """只拦住脚本仓库自己写的 import。Scout 执行时的渠道导入照常放行。"""
 
     def __init__(self, root: Path):
         self._root = Path(root).resolve()
@@ -27,7 +25,6 @@ class _BlockImports:
 
 
 def _issued_by_script(root: Path) -> bool:
-    """import 语句所在文件在脚本仓库里，才算脚本自己在连设备。"""
     hook = Path(__file__).resolve()
     frame = sys._getframe(1)
     while frame is not None:

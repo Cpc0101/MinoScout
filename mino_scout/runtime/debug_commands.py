@@ -1,4 +1,3 @@
-"""Durable fragment requests in the existing task evidence database."""
 from __future__ import annotations
 
 import ast
@@ -33,7 +32,6 @@ def view(row, *, now=None):
 
 
 def projection(db, attempt, *, now=None):
-    """Read from the same transaction as the attempt summary, including legacy records."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='debug_commands'").fetchone():
         return None
     row = db.execute("SELECT * FROM debug_commands WHERE attempt_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (attempt,)).fetchone()
@@ -51,7 +49,7 @@ def submit(store, task, attempt, params, *, accept_new=True):
     if len(code.encode()) > 128 * 1024:
         raise ValueError("debug_code_too_large")
     if code:
-        ast.parse(code)  # Syntax errors never enter the device queue.
+        ast.parse(code)
     timeout = params.get("timeout_sec", 60)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= 3600:
         raise ValueError("debug_timeout_invalid")
@@ -100,7 +98,6 @@ def current(store, task, attempt, request_id=""):
 
 
 def status(store, task, attempt, request_id=""):
-    """One SQLite snapshot for the session, selected receipt and current command."""
     with store._db(task) as db:
         _table(db)
         db.execute("BEGIN")
@@ -117,8 +114,6 @@ def take(store, task, attempt):
         query = "SELECT * FROM debug_commands WHERE attempt_id=? AND state='queued' ORDER BY created_at LIMIT 1"
         if not db.execute(query, (attempt,)).fetchone():
             return None
-        # The read probe takes no writer lock; reselect after acquiring it so
-        # another worker or cancellation cannot consume the same command.
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(query, (attempt,)).fetchone()
         if not row:
@@ -132,7 +127,6 @@ def take(store, task, attempt):
 
 
 def close_idle(store, task, attempt):
-    """Fence new submissions only when no fragment owns the session."""
     with store._db(task) as db:
         _table(db)
         db.execute("BEGIN IMMEDIATE")

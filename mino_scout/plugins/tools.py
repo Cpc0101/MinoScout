@@ -1,4 +1,3 @@
-"""Read-only facts for the download centre; no dependency preparation here."""
 from __future__ import annotations
 
 import json

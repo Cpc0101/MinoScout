@@ -1,4 +1,3 @@
-"""Android 用例脚本里的定位。"""
 from __future__ import annotations
 
 

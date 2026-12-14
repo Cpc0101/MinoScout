@@ -1,8 +1,3 @@
-"""脚本仓库：Scout 自己拉取项目的用例仓库，在指定提交上取出一份干净副本。
-
-Nexus 只下发仓库地址、分支和（可选）提交，不打包、不检查、不保存令牌。私有仓库用本机
-git 自己的凭据（SSH agent / credential helper）。取不到时返回错误码，不弹认证。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -33,7 +28,6 @@ class RepoError(ValueError):
 
 
 def checkout(repo_url: str, branch: str = "", revision: str = "", *, destination: Path | None = None) -> tuple[Path, str]:
-    """返回（副本目录, 实际提交）。revision 为空取分支最新；目录保留策略由调用方决定。"""
     url = str(repo_url or "").strip()
     if not url or url.startswith("-"):
         raise RepoError("script_repo_missing", "没有脚本仓库地址")
@@ -69,7 +63,6 @@ def resolve_revision(repo_url, branch='', revision=''):
 
 
 def locate_script(root: Path, case_id: str, script_path: str = "") -> str:
-    """用例脚本的仓库内相对路径。给了路径就用它，否则找 tests/**/<case_id>.py。"""
     base = Path(root).resolve()
     given = str(script_path or "").strip().replace("\\", "/")
     if given:
@@ -92,7 +85,6 @@ _SCRIPT_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
 
 def list_requirement(root: Path, requirement_id: str) -> list[dict[str, str]]:
-    """tests/<需求ID> 目录下直接放置的用例脚本。渠道后缀和不合法文件名跳过。"""
     rid = str(requirement_id or "").strip()
     if not _SCRIPT_ID.fullmatch(rid):
         raise RepoError("script_path_invalid", "需求 ID 不合法")
@@ -121,8 +113,6 @@ def _cache_dir(url: str) -> Path:
 
 @contextmanager
 def _lock(cache: Path):
-    # The lock must be a stable sibling: clone publishes the Git directory by
-    # rename, and a spawn worker must never lock an inode another worker replaces.
     try:
         cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(cache.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -194,10 +184,7 @@ def _resolve_fresh(url: str, cache: Path, branch: str, revision: str) -> str:
     if state_after == "ready":
         return sha
     if "bad" in {state, state_after}:
-        # A corrupt loose object can shadow valid data in an incoming pack.
         return _stage_pin(url, cache, sha)
-    # Not all servers allow requesting an object by SHA. Refresh advertised
-    # refs without replacing a healthy clone merely missing the requested pin.
     _sync(url, cache)
     state_after = _pin_state(cache, sha)
     if state_after == "ready":
@@ -215,8 +202,6 @@ def _pin_state(cache: Path, sha: str) -> str:
     proc = _git(["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], cwd=cache, local=True)
     if proc.returncode or proc.stdout.strip() != sha.encode("ascii"):
         return "bad" if _GIT_OBJECT_ERROR.search(proc.stderr) else "missing"
-    # -1 selects this commit and its complete tree without verifying unrelated
-    # history. Git can report an object hash mismatch on stderr with rc=0.
     verify = _git([*_STREAM_LARGE, "rev-list", "--verify-objects", "--max-count=1", "--no-object-names", sha],
                   cwd=cache, stdout=subprocess.DEVNULL, local=True)
     return "bad" if verify.returncode or _GIT_OBJECT_ERROR.search(verify.stderr) else "ready"
@@ -240,7 +225,6 @@ def _stage_pin(url: str, cache: Path, sha: str) -> str:
                 raise _missing_pin(sha)
         previous = None
         if cache.exists():
-            # Both renames are protected by the caller's stable sibling lock.
             previous = Path(temp) / "previous.git"
             cache.replace(previous)
         try:
@@ -272,8 +256,6 @@ def _archive(cache: Path, sha: str, archive) -> None:
 def _extract(archive, root: Path) -> None:
     with tarfile.open(fileobj=archive, mode="r|") as tar:
         while (member := tar.next()) is not None:
-            # Python 3.12 keeps member headers even in pipe mode. Links are
-            # never extracted, so no later entry needs this lookup cache.
             tar.members.clear()
             path = Path(member.name)
             if path.is_absolute() or member.name.startswith("/") or ".." in path.parts or not (member.isreg() or member.isdir()):

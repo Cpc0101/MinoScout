@@ -1,16 +1,3 @@
-"""系统睡眠抑制 —— Scout 是持续在线节点，机器必须醒着。
-
-挂在 `NodeTransport.run_forever` 上：开始接 Nexus 就 acquire，进程退出才
-release。重连窗口也压住。不绑 `active_runs`。
-
-| 平台 | 手段 | 说明 |
-|---|---|---|
-| macOS | `caffeinate -dims -w <pid>` | `-d` 显示器 idle；`-i` 系统 idle；`-m` 磁盘 idle；`-s` 系统睡眠断言（仅插电有效）；不保证阻止合盖或用户主动睡眠，也不保证 USB 供电 |
-| Windows | ES_CONTINUOUS \\| SYSTEM_REQUIRED \\| DISPLAY_REQUIRED | 心跳在长寿线程上重申 |
-| Linux | `idle:sleep:handle-lid-switch` | 无 systemd 时记 warn，不抑制 |
-
-`sync()` / `keepalive()` 发现子进程死了会重新拉起。
-"""
 from __future__ import annotations
 
 import ctypes
@@ -25,22 +12,18 @@ from mino_scout.tools.keep_alive.log import SLog
 
 TAG = "PowerGuard"
 
-# transport 生命周期持有。名称稳定，测试和 status 都认它。
 HOLDER_NEXUS = "nexus"
 
-# Windows SetThreadExecutionState 标志
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
 _ES_DISPLAY_REQUIRED = 0x00000002
 
 
 def macos_caffeinate_args(pid: int) -> list[str]:
-    """持续在线：抑制显示器、系统和磁盘空闲睡眠；-s 仅在 AC 有效。"""
     return ["-d", "-i", "-m", "-s", "-w", str(int(pid))]
 
 
 def macos_on_ac_power() -> bool:
-    """系统睡眠断言 -s 只在 AC 上生效。查不到时仍然传 -s。"""
     try:
         out = subprocess.run(
             ["pmset", "-g", "batt"],
@@ -57,15 +40,6 @@ def macos_on_ac_power() -> bool:
 
 
 class PowerGuard:
-    """引用计数式的睡眠抑制。线程安全，可重入。
-
-    用法：
-
-        guard = PowerGuard()
-        guard.acquire(HOLDER_NEXUS)   # 开始接 Nexus
-        ...
-        guard.release(HOLDER_NEXUS)   # 进程退出
-    """
 
     def __init__(self, *, noop: bool = False) -> None:
         self._lock = threading.RLock()
@@ -75,7 +49,6 @@ class PowerGuard:
         self._unavailable_reason = ""
         self._noop = noop
 
-    # ---------------- 对外 ----------------
 
     @property
     def active(self) -> bool:
@@ -103,11 +76,6 @@ class PowerGuard:
                 self._disengage()
 
     def sync(self, holders: list[str]) -> None:
-        """对齐 holder 集合；有 holder 时若子进程已死则重新拉起。
-
-        holder 集合没变也要做存活检查 —— 旧实现在这里直接 return，
-        caffeinate 被杀之后会静默失去抑制。
-        """
         with self._lock:
             want = set(holders or [])
             had = bool(self._holders)
@@ -120,7 +88,6 @@ class PowerGuard:
                 self._disengage()
 
     def keepalive(self) -> None:
-        """心跳 / 重连循环调用：有 holder 就保证抑制还在。"""
         with self._lock:
             if not self._holders:
                 return
@@ -136,7 +103,6 @@ class PowerGuard:
                 "child_alive": self._inhibition_alive(),
             }
 
-    # ---------------- 存活 ----------------
 
     def _inhibition_alive(self) -> bool:
         if self._noop:
@@ -160,7 +126,6 @@ class PowerGuard:
             return
         system = platform.system()
         if system == "Windows":
-            # 断言跟线程走。心跳在 asyncio 长寿线程上重申，避免 worker 退出带走。
             try:
                 self._engage_windows(refresh=True)
             except Exception as exc:
@@ -173,7 +138,6 @@ class PowerGuard:
         self._clear_dead_child()
         self._engage()
 
-    # ---------------- 各平台实现 ----------------
 
     def _engage(self) -> None:
         if self._noop:
@@ -187,7 +151,7 @@ class PowerGuard:
                 self._engage_windows()
             else:
                 self._engage_linux()
-        except Exception as exc:  # 抑制失败不该影响执行
+        except Exception as exc:
             self._unavailable_reason = f"{type(exc).__name__}: {exc}"
             SLog.w(TAG, f"睡眠抑制失败（任务照常跑，但机器可能睡）: {self._unavailable_reason}")
 
@@ -267,7 +231,6 @@ def get_guard() -> PowerGuard:
 
 
 def reset_guard(*, noop: bool = False) -> PowerGuard:
-    """测试用。把单例换成干净的（默认不真的 caffeinate）。"""
     global _guard
     with _guard_lock:
         if _guard is not None:

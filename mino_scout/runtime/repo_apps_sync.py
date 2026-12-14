@@ -1,11 +1,3 @@
-"""从本地已提交的脚本仓 config.yaml 同步应用身份清单到 Nexus。
-
-职责边界：
-- 只读取指定 commit 的 `config.yaml`（`git show <commit>:config.yaml`），绝不同步未提交草稿；
-- 本地先剥离 fixtures 等非身份字段，并拒绝任何疑似密钥字段，防止敏感信息离开本机；
-- 使用本机已注册 Scout 的 node_id + 长期节点凭证调用 Nexus `PUT /runtime/node/repo-apps`，
-  不新开 WebSocket 连接（不抢占运行中的 Scout daemon），也不需要用户/Agent 手工调 MCP `repo_apps_sync`。
-"""
 from __future__ import annotations
 
 import argparse
@@ -113,7 +105,6 @@ def _pick_identity(
 
 
 def extract_apps_payload(config_text: str) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
-    """解析 config.yaml 并只投影应用身份字段（platform / package / bundle_id / url / envs）。"""
     try:
         doc = parse_yaml(config_text)
     except Exception as exc:

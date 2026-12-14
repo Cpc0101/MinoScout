@@ -1,4 +1,3 @@
-"""Process-owned version and connection diagnostics. Never persists tokens."""
 from __future__ import annotations
 
 import json

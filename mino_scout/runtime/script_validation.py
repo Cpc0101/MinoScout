@@ -1,4 +1,3 @@
-"""Static cross-file checks. Never import or execute code from a script repository."""
 from __future__ import annotations
 
 import ast
@@ -62,7 +61,6 @@ def _exports(tree: ast.Module) -> tuple[set[str], bool]:
 
 
 def _assertion_calls(body: list[ast.stmt]) -> tuple[bool, bool, bool]:
-    """Known assertion versus unresolved helper; never execute the helper to decide."""
     possible, unresolved, business = False, False, False
     pending = list(body)
     known_observations = {"screenshot", "hierarchy", "note", "wait", "sample", "tap", "input", "launch", "close", "kill", "press", "swipe", "foreground", "hover"}

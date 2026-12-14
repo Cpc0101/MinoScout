@@ -1,19 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""adb 版 EXEC_SCRIPT 脚本库。
-
-命令形状沿用历史契约（params `{script, language, timeout_ms}`、script_id
-语义、回传 `{status, stdout, stderr, message}`），但脚本实现**全部用 adb 原语**，
-不 import 任何设备侧代理模块。
-
-language 支持：
-  - dsl   ：JSON {"steps":[{op...}]}，逐步映射成 adb 命令
-  - shell ：直接作为 adb shell 命令执行（可多行，按行执行）
-  - js    ：需要设备侧代理的 claw.* API，adb 无对应 → 返回 not_supported
-
-DSL op：
-  wake / sleep{ms} / key{key} / open_app_details{package} / foreground{expect} / shell{cmd}
-"""
 from __future__ import annotations
 
 import json
@@ -21,12 +6,10 @@ import time
 from typing import Any, Callable, Dict, List, Tuple
 
 from mino_scout.tools.keep_alive.log import SLog
-# 复用命令级执行器的 adb 调用与 keycode 映射（adb_command 不在模块顶层 import 本模块，无循环）
 from mino_scout.platform.android.adb_command import _adb_shell, _KEYEVENT_MAP, _ok, _err
 
 TAG = "AdbScript"
 
-# ---------------- 内建脚本（adb 原语重写，script_id 与历史命令层同名） ----------------
 _BUILTIN: Dict[str, Dict[str, Any]] = {}
 
 
@@ -90,10 +73,7 @@ def list_script_ids() -> List[str]:
     return sorted(_BUILTIN.keys())
 
 
-# ---------------- 解析（语义与历史命令层一致） ----------------
-
 def _flatten_params(params: Dict[str, Any] | None) -> Dict[str, Any]:
-    """摊平 {capability_id, params:{...}} 嵌套。"""
     p = dict(params or {})
     inner = p.get("params")
     if isinstance(inner, dict):
@@ -110,7 +90,6 @@ def resolve_adb_script(
     language: str = "",
     script_vars: Dict[str, Any] | None = None,
 ) -> Tuple[str, str]:
-    """返回 (body, language)。内联 script 优先；否则查 adb 内建脚本。未知 script_id 抛 ValueError。"""
     if script and str(script).strip():
         return str(script).strip(), (language or "dsl").strip().lower()
     sid = (script_id or "").strip()
@@ -123,10 +102,7 @@ def resolve_adb_script(
     return str(body).strip(), entry["language"]
 
 
-# ---------------- 执行 ----------------
-
 def run_adb_script(serial: str, params: Dict[str, Any] | None) -> Dict[str, Any]:
-    """执行 EXEC_SCRIPT（adb 渠道）。params：script/language/timeout_ms/script_id/script_vars。"""
     if not serial:
         return _err("adb serial 未解析")
     p = _flatten_params(params)

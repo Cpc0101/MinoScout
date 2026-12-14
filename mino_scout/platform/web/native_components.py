@@ -1,4 +1,3 @@
-"""Native browser events and HTML media through the leased Scout page."""
 from __future__ import annotations
 
 import base64
@@ -81,7 +80,6 @@ class _Operation:
                 "resource_isolated": False, "write_blocked": True,
                 "isolation_scope": "case_write_latch", "stop_confirmed": False}
         error = ScriptAbort("Web 组件操作未完成", reason_code=reason, status="blocked", details=data)
-        # The write latch precedes record I/O, which can itself fail.
         if self.writing:
             self.app.case._latched_error = self.app.case._latched_error or error
         try:
@@ -103,7 +101,6 @@ def _remove_listener(page: Any, event: str, handler: Any, *, strict: bool = Fals
     try:
         page.remove_listener(event, handler)
     except Exception:
-        # A live failed listener must not keep responding after its action returns.
         try:
             if operation is not None:
                 operation.hub.close_case(operation.app._sn, **operation.identity)
@@ -152,11 +149,9 @@ def tap_dialog(app: Any, *, css: str, expected_message: str, dialog_type: str = 
             if matched and accept:
                 dialog.accept(prompt_text=prompt_text if dialog_type=="prompt" else "")
             else:
-                # Cancel mismatching dialogs rather than accepting unknown prompts.
                 dialog.dismiss()
         except (Exception, ScriptHalt) as exc:
             callback_errors.append(exc)
-            # Closing only the owned lease releases an unresolved modal without answering it.
             try:
                 op.hub.close_case(app._sn, **op.identity)
             except Exception:

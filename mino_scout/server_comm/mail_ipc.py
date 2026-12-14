@@ -1,4 +1,3 @@
-"""Use the worker's existing typed local endpoint; requests never contain credentials."""
 from __future__ import annotations
 
 import threading
@@ -89,7 +88,6 @@ class JobMail:
                 box = BROKER.configured(self.core, owner=self.owner, origin=self.origin, override=inbox)
                 if availability:
                     return {"available": True}
-                # Prepare timeout and post-prepare token TTL are independent.
                 now = time.monotonic()
                 expires = min(args["expires"], now + 90.0)
                 with self._lock:
@@ -140,7 +138,6 @@ class JobMail:
 
 
 def client(call):
-    """Map typed pipe failures to the finite OTP diagnostic vocabulary."""
     from mino_scout.platform.android.u2_broker import UiAutomationFault
     from mino_scout.server_comm.otp_progress import _ERRORS
 
@@ -153,7 +150,6 @@ def client(call):
 
 
 def await_receipt(invoke, token, *, end, check, progress=None, diagnostics=None, preparing=False):
-    """Poll only local parent memory. IMAP cadence is independent of this loop."""
     try:
         while time.monotonic() < end:
             check()

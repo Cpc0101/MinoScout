@@ -1,10 +1,4 @@
-# !/usr/bin/env python
 # -*-coding:utf-8 -*-
-"""进程内 Playwright 会话：和 adb 一样由 MiniOrangeServer 调起，Chromium 是子进程。
-
-Playwright 的 sync API 必须在创建它的线程里用。CaseRunner 每个 sn 一条 worker
-线程，因此 Hub 按线程保存 Playwright / Browser，按 sn 保存当前 Context/Page。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -38,7 +32,6 @@ from mino_scout.tools.keep_alive.log import SLog
 
 TAG = "PlaywrightHub"
 
-# Backward-compatible globals now describe the configured default viewport.
 _DEFAULT_VIEWPORT = web_viewport(DEFAULT_WEB_RESOLUTION)
 VIEWPORT_W = int(_DEFAULT_VIEWPORT["width"])
 VIEWPORT_H = int(_DEFAULT_VIEWPORT["height"])
@@ -67,7 +60,6 @@ def browsers_dir() -> Path:
 
 
 def apply_browsers_path() -> Path:
-    """Point Playwright at the onedir copy (or Studio-installed) Chromium."""
     existing = str(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
     if existing:
         return Path(existing)
@@ -82,7 +74,6 @@ def apply_browsers_path() -> Path:
 
 
 def web_slot_sn(scout_id: str) -> str:
-    """Per-node Playwright sn: `web` + alphanumeric scout_id. Fixed for that install."""
     sid = "".join(c for c in str(scout_id or "").lower() if c.isalnum())
     if not sid: raise ValueError("web_node_identity_required")
     return f"web{sid}"
@@ -102,12 +93,6 @@ def normalize_web_identity(
     context_id: str = "",
     page_id: str = "",
 ) -> tuple[str, str, str]:
-    """Validate the optional actor/context/page identity used by multi-account runs.
-
-    Calling the browser API without an explicit identity keeps the legacy
-    ``sn::run_id`` session key.  Scripts that use ``case.init(actor=...)`` get a
-    stable, deterministic identity tuple instead.
-    """
     values = [str(actor or "").strip(), str(context_id or "").strip(), str(page_id or "").strip()]
     if not any(values):
         return "", "", ""
@@ -132,13 +117,10 @@ def _session_key(
     actor_v, context_v, _page_v = normalize_web_identity(actor, context_id, page_id)
     if not actor_v:
         return legacy
-    # A page selects an active tab; it does not own another BrowserContext.
-    # All tabs for one actor/context lease share cookies and storage.
     return f"{legacy}::actor={actor_v}::context={context_v}"
 
 
 def _browser_key(sn: str, resolution: str = DEFAULT_WEB_RESOLUTION) -> str:
-    """同一 Web 设备的不同分辨率不能复用带固定 window-size 的浏览器。"""
     return f"{_session_key(sn)}::{normalize_web_resolution(resolution)}"
 
 
@@ -175,13 +157,11 @@ def pick_goto_url(*candidates: Any) -> str:
 
 
 def headed_from_env() -> bool:
-    """仅 probe / 无 EXECUTE 时的本机缺省。跑用例时 headed 由 Nexus device_hint 决定。"""
     raw = str(os.environ.get("MINIORANGE_PLAYWRIGHT_HEADED", "1") or "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 
 def headed_from_hint(hint: dict | None, *, default_headed: bool = False) -> bool:
-    """读 EXECUTE.device_hint：headless=true → 无头；headed=false → 无头。缺省无头。"""
     extra = hint if isinstance(hint, dict) else {}
     if "headless" in extra:
         return not bool(extra.get("headless"))
@@ -190,16 +170,12 @@ def headed_from_hint(hint: dict | None, *, default_headed: bool = False) -> bool
     return default_headed
 
 
-# probe_playwright() 的"可用"状态名。上游用 "available" 而不是 "connected" ——
-# 语义是"包和 Chromium 都在"，不是"此刻正驱动着浏览器"。
-# 导成常量，避免调用方各写一遍字面量再写错（已经踩过一次）。
 PROBE_OK_STATE = "available"
 
 _QUIET_INSTALLED = False
 
 
 def is_playwright_closed_noise(message: str, *, extra: str = "", exc_name: str = "") -> bool:
-    """Playwright 关 page/browser 时 asyncio 会甩 TargetClosedError，不是业务故障。"""
     if exc_name == "TargetClosedError":
         return True
     text = f"{message} {extra}"
@@ -213,7 +189,6 @@ def is_playwright_closed_noise(message: str, *, extra: str = "", exc_name: str =
 
 
 def is_playwright_closed_exception(exc: Exception) -> bool:
-    """Whether a close operation failed only because the target was already gone."""
     return is_playwright_closed_noise(
         str(exc), extra=repr(exc), exc_name=type(exc).__name__
     )
@@ -236,7 +211,6 @@ class _PlaywrightClosedFilter(logging.Filter):
 
 
 def install_playwright_closed_quiet() -> None:
-    """进程级只滤 Playwright 关连接的噪音，不影响 transport 的 ConnectionClosedError。"""
     global _QUIET_INSTALLED
     if _QUIET_INSTALLED:
         return
@@ -262,7 +236,6 @@ def _stamp(path: Path, *, required=False, executable=False):
 
 
 def _playwright_env(name):
-    # These selectors can also be supplied by Playwright's npm environment.
     for key in (name, f"npm_config_{name.lower()}", f"npm_package_config_{name.lower()}"):
         if key in os.environ:
             return os.environ[key]
@@ -270,7 +243,6 @@ def _playwright_env(name):
 
 
 def _probe_generation() -> tuple:
-    """Fingerprint the installed launch inputs without loading or starting Playwright."""
     apply_browsers_path()
     spec = importlib.util.find_spec("playwright")
     if spec is None or not spec.origin:
@@ -292,8 +264,6 @@ def _probe_generation() -> tuple:
         relative_base = _playwright_env("INIT_CWD") or os.getcwd()
     launcher = Path(sys.executable)
     try:
-        # Only the public executable_path property resolves a browser. These
-        # pinned-release artifacts are used solely to invalidate that result.
         return (
             package, launcher, _stamp(launcher, required=True, executable=True),
             _stamp(launcher.parent / "runtime.lock"),
@@ -340,7 +310,6 @@ def _probe_result(receipt: _ProbeReceipt) -> tuple[str, dict]:
 
 
 def probe_playwright() -> tuple[str, dict]:
-    """Resolve once per launch generation and stat the executable on every probe."""
     global _probe_cache, _probe_inflight
     install_playwright_closed_quiet()
     try:
@@ -356,8 +325,6 @@ def probe_playwright() -> tuple[str, dict]:
             if old.path is not None:
                 stamp = _browser_stamp(old.path)
                 if stamp == old.executable or old.executable is None:
-                    # The path remains authoritative even if browser install
-                    # completes after a miss. No driver is needed to re-stat it.
                     _probe_cache = _ProbeReceipt(generation, old.path, stamp)
                     return _probe_result(_probe_cache)
             elif time.monotonic() < old.retry_at:
@@ -404,19 +371,10 @@ class PlaywrightHub:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         from weakref import WeakValueDictionary
-        # Live lanes/sessions hold their generation. Retired IDs need no tombstones.
         self._run_tokens: WeakValueDictionary[str, _LaneGeneration] = WeakValueDictionary()
-        # key_down is intentionally cross-event state.  It belongs to the
-        # actor/context lease and is released before that context is closed.
         self._pressed_keys: dict[str, set[str]] = {}
         self._pressed_key_owners: dict[str, int] = {}
-        # Serialize state checks together with Playwright keyboard/page actions.
-        # Each entry is retained until the last concurrent user exits so an
-        # operation can never hold a detached lock object.
         self._session_guards: dict[str, dict[str, Any]] = {}
-        # Timeout retirement happens off the owning Playwright thread. Keep
-        # those page/context handles and held keys for closure on the owning
-        # thread instead of dropping evidence or touching Playwright cross-thread.
         self._retired_sessions: list[dict[str, Any]] = []
 
     def _retain_session_guard(self, session: str) -> dict[str, Any]:
@@ -454,12 +412,6 @@ class PlaywrightHub:
         return {str(key) for key in (row.get("_held_keys") or set()) if str(key)}
 
     def _retire_rows_locked(self, rows: list[tuple[str, dict[str, Any] | None]]) -> None:
-        """Move invalidated sessions off the active table without losing cleanup.
-
-        This method never invokes Playwright and therefore may run on the timeout
-        coordinator. The owning Playwright thread releases retained keys while
-        closing the row in shutdown_thread().
-        """
         for session, row in rows:
             held = set(self._pressed_keys.pop(session, set()) or set())
             owner = int(self._pressed_key_owners.pop(session, 0) or 0)
@@ -486,7 +438,6 @@ class PlaywrightHub:
 
     @staticmethod
     def _quiet_thread_loop() -> None:
-        """能挂到正在跑的 loop 就挂；挂不到就靠 asyncio logger filter。"""
         import asyncio
 
         def handler(loop, context):
@@ -579,8 +530,6 @@ class PlaywrightHub:
             context.close()
         except BaseException as exc:
             if not (isinstance(exc, Exception) and is_playwright_closed_exception(exc)):
-                # Preserve the handle until its owner proves context or process
-                # teardown. This row pins the browser against size-cache eviction.
                 with self._lock:
                     self._retired_sessions.append({
                         "context": context, "page": page, "browser": browser, "observability": observability,
@@ -610,8 +559,6 @@ class PlaywrightHub:
         resolution = normalize_web_resolution(web_resolution)
         viewport = web_viewport(resolution)
         web_options = validate_context_options(web_options)
-        # A fresh context replaces only this actor/context. Other actors in the
-        # same run stay alive and retain their independent authentication.
         if not self.close_case(sn, run_id=run_id, actor=actor_v, context_id=context_v, page_id=page_v):
             raise RuntimeError("browser_context_close_unconfirmed")
         browser_key = _browser_key(sn, resolution)
@@ -637,14 +584,11 @@ class PlaywrightHub:
                 **({"storage_state": credential["storage_state"]} if credential else {}),
             )
         except BaseException:
-            # The backend may have created a context before its reply was lost.
             self._local.uncertain_browsers = getattr(self._local, "uncertain_browsers", set()) | {browser_key}
             raise
         page = observability = None
         try:
             page = context.new_page()
-            # Clock and listeners must exist before authentication injection or
-            # the first application request, otherwise early evidence is lost.
             apply_context_options(context, page, web_options)
             observability = WebObservability(
                 page,
@@ -654,8 +598,6 @@ class PlaywrightHub:
             )
             url = normalize_goto_url(base_url)
             if credential and credential.get("session_storage"):
-                # Chromium script exists only for the first navigation. Later logout,
-                # refresh and token rotation must not resurrect the saved baseline.
                 import json
                 cdp = context.new_cdp_session(page)
                 script = "const saved = " + json.dumps(credential["session_storage"], ensure_ascii=True) + ";" + \
@@ -699,16 +641,12 @@ class PlaywrightHub:
             run_id=str(run_id or ""),
         )
         if not published:
-            # The lane may expire while navigation/auth restoration is in flight.
-            # This result is not owned by any session, so close it on the thread
-            # that created it instead of returning a page that can never be found.
             self._close_unpublished_context(browser, context, page, observability, key=key, sn=sn, run_id=run_id)
             raise RuntimeError("web_lane_expired")
         SLog.i(TAG, f"case context ready sn={key} resolution={resolution} url={url or 'about:blank'}")
         return page
 
     def note_lane(self, run_id: str) -> None:
-        """本线程开始执行这条 run 时记下代次。超时换线程后再记一次新的。"""
         rid = str(run_id or "")
         with self._lock:
             token = self._run_tokens.get(rid)
@@ -718,11 +656,9 @@ class PlaywrightHub:
         self._local.lane_token = token
 
     def retire_lane(self, run_id: str) -> None:
-        """这条 run 的页面作废。旧线程稍后回来也不能把页面写回去。"""
         self._bump_runs([str(run_id or "")])
 
     def retire_owner(self, owner: int) -> None:
-        """Invalidate every page generation opened by a timed-out worker."""
         ident = int(owner or 0)
         if not ident:
             return
@@ -759,7 +695,6 @@ class PlaywrightHub:
                 self._retire_rows_locked(rows)
 
     def release_this_lane(self) -> bool:
-        """只关本线程启动的浏览器。别的线程上的页面不动。"""
         return self.shutdown_thread()
 
     def _lane_open(self, run_id: str) -> bool:
@@ -816,11 +751,9 @@ class PlaywrightHub:
             try:
                 document.dispose()
             except Exception:
-                # The context/page may already have closed.
                 pass
 
     def remember_focus(self, key, page, documents) -> bool:
-        """Hold at most one focus proof per currently owned context."""
         session = self._focus_session(key)
         with self._lock:
             row = self._sessions.get(session)
@@ -883,7 +816,6 @@ class PlaywrightHub:
         context_id: str = "",
         page_id: str = "",
     ) -> None:
-        """Press and retain one key for the actor/context lease."""
         actor_v, context_v, page_v = normalize_web_identity(actor, context_id, page_id)
         session = _session_key(sn, run_id, actor=actor_v, context_id=context_v, page_id=page_v)
         with self._session_guard(session):
@@ -895,8 +827,6 @@ class PlaywrightHub:
                 raise RuntimeError("web_session_missing")
             if key in held:
                 raise RuntimeError("web_key_already_down")
-            # Record before the Playwright call so a timeout retirement racing a
-            # blocked key_down still knows which key must be released on cleanup.
             with self._lock:
                 self._pressed_keys.setdefault(session, set()).add(key)
                 self._pressed_key_owners[session] = threading.get_ident()
@@ -922,7 +852,6 @@ class PlaywrightHub:
         context_id: str = "",
         page_id: str = "",
     ) -> None:
-        """Release a key that this lease explicitly pressed."""
         actor_v, context_v, page_v = normalize_web_identity(actor, context_id, page_id)
         session = _session_key(sn, run_id, actor=actor_v, context_id=context_v, page_id=page_v)
         with self._session_guard(session):
@@ -952,7 +881,6 @@ class PlaywrightHub:
         context_id: str = "",
         page_id: str = "",
     ) -> list[str]:
-        """Best-effort release for every key held by this actor/context lease."""
         actor_v, context_v, page_v = normalize_web_identity(actor, context_id, page_id)
         session = _session_key(sn, run_id, actor=actor_v, context_id=context_v, page_id=page_v)
         with self._session_guard(session):
@@ -1084,7 +1012,6 @@ class PlaywrightHub:
             pass
         p = dict(screenshot_params or {})
         cap_ms = max(2000, min(int(p.get("timeout_ms") or timeout_ms or 8_000), 30_000))
-        # Web 默认截取完整文档；显式 full_page=False 可退化为当前视口。
         full_page = bool(p["full_page"] if "full_page" in p else p.get("fullPage", True))
         clip = self._clip_from_params(p)
         kwargs: dict[str, Any] = {
@@ -1185,8 +1112,6 @@ class PlaywrightHub:
                         continue
             if target is None:
                 raise RuntimeError("未找到目标 Tab")
-            # Keyboard state is page-scoped in Playwright. Keep the same
-            # session guard from release through publishing the new page.
             self.release_pressed_keys(
                 sn, run_id=run_id, actor=actor_v, context_id=context_v, page_id=page_v
             )
@@ -1293,8 +1218,6 @@ class PlaywrightHub:
     def _close_session_row(self, session: str, row: dict[str, Any] | None) -> bool:
         if not row:
             with self._lock:
-                # A key set without a row is incomplete cleanup evidence; retain
-                # it so a later owner-thread shutdown can report it truthfully.
                 held = set(self._pressed_keys.get(session) or set())
             return not held
         page = row.get("page")
@@ -1374,9 +1297,6 @@ class PlaywrightHub:
                     if not is_playwright_closed_exception(exc):
                         row_closed = False
             if not row_closed:
-                # There is no usable page generation to retry through normal
-                # calls; retain the row for shutdown diagnostics until the
-                # browser process itself is confirmed closed.
                 row["_held_keys"] = failures
                 with self._lock:
                     self._retired_sessions.append(row)
@@ -1398,13 +1318,11 @@ class PlaywrightHub:
         context_id: str = "",
         page_id: str = "",
     ) -> bool:
-        """Close exactly one actor/context/page session."""
         actor_v, context_v, page_v = normalize_web_identity(actor, context_id, page_id)
         key = _session_key(sn, run_id, actor=actor_v, context_id=context_v, page_id=page_v)
         return self._close_keys([key])
 
     def close_run(self, sn: str, run_id: str = "", *, shutdown_browser: bool = False) -> None:
-        """Close every actor/context/page of this application and run."""
         rid = str(run_id or "")
         with self._lock:
             keys = [key for key, row in self._sessions.items()
@@ -1430,8 +1348,6 @@ class PlaywrightHub:
                 browser.close()
             except Exception as exc:
                 if not is_playwright_closed_exception(exc):
-                    # Retain the handle for final shutdown/review; losing it would
-                    # make a later cleanup falsely report that no browser remains.
                     continue
             try:
                 if not browser.is_connected():
@@ -1442,12 +1358,9 @@ class PlaywrightHub:
                     browsers.pop(key, None)
                     modes.pop(key, None)
                 else:
-                    # Retain ordinary failures for final shutdown/review; losing
-                    # the handle would hide a browser that is still alive.
                     continue
 
     def release_run(self, run_id: str) -> bool:
-        """任务 cancel / 结束：关闭该 run_id 下所有会话并返回关闭回执。"""
         rid = str(run_id or "").strip()
         if not rid:
             return True
@@ -1497,9 +1410,6 @@ class PlaywrightHub:
         if had_resources and not remaining and playwright_closed:
             self._local.uncertain_browsers = set()
             self._local.launch_uncertain = False
-            # page/context/flush errors are progressive diagnostics. Once the
-            # owning browser and Playwright instance are confirmed gone, their
-            # retained rows no longer describe a live resource.
             with self._lock:
                 self._retired_sessions = [
                     row for row in self._retired_sessions

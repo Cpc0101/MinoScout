@@ -1,4 +1,3 @@
-"""Scout 进程里完成的脚本动作。不进各个设备渠道。"""
 from __future__ import annotations
 
 import time
@@ -66,7 +65,6 @@ def on_page(case, page_key: str):
         raise ScriptAbort("control_unknown", reason_code="control_unknown")
     observed = case.hierarchy()
     fields = {"nodes": observed.data.get("nodes", []), "text": observed.data.get("text", "")}
-    # 结构化锚点用这一屏刚读到节点，不再另采一份。
     page = {**page, "_live_nodes": _locator_nodes(fields)}
     matched = _anchors_match(page, _visible_text(fields))
     case.case._assert("on_page", "pass" if matched else "fail", expected=page_key,
@@ -81,15 +79,10 @@ def on_page(case, page_key: str):
 
 
 def note(app, *messages: str, **fields) -> None:
-    """记一条证据。expect 用它标出这次判定用的是哪一种依据。"""
     app.case.nexus.note(*messages, **fields)
 
 
 def expect(app, *, page: str = "", prompt: str = "", verdict: str = "pass", allow_model: bool = False) -> str:
-    """Page identity and business expectations are separate assertions.
-
-    Only an inconclusive text observation may fall back to a fresh image.
-    """
     app._guard()
     text = str(prompt or "").strip()
     key = str(page or "").strip()
@@ -129,7 +122,6 @@ def expect(app, *, page: str = "", prompt: str = "", verdict: str = "pass", allo
 
 
 def screen_text(app) -> str:
-    """当前这一屏的可读文字，给文本判定用。"""
     data = app.hierarchy().data or {}
     lines: list[str] = []
     for node in data.get("nodes") or []:

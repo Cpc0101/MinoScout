@@ -1,4 +1,3 @@
-"""Evidence-based defect publication with a durable, owner-local reconciliation outbox."""
 from __future__ import annotations
 import hashlib
 import json
@@ -32,7 +31,6 @@ def validate_profiles(profiles, *, allow_legacy_meego=False):
             raise ValueError('defect_profile_invalid')
         if profile.get('provider') == 'meego':
             if allow_legacy_meego:
-                # Historical connection data is inert, not an executable profile.
                 continue
             raise ValueError(_NATIVE_REQUIRED)
         required = {'provider', 'base_url', 'project_key', 'enabled'}
@@ -305,8 +303,6 @@ class DefectOutbox:
         validate_profiles(profiles, allow_legacy_meego=True)
         with AssetCache(self.owner, root=self.root / '_locks').locked():
             with self.db() as db:
-                # A separate marker keeps uncertain writes and historical receipts intact.
-                # Retirement is independent of enabled, retry deadlines and batch limits.
                 db.execute('UPDATE jobs SET retirement_reason=? WHERE provider="meego" AND retirement_reason=""',
                            (_NATIVE_REQUIRED,))
                 for name, profile in profiles.items():
@@ -377,7 +373,6 @@ class DefectOutbox:
                     self._update(job['id'], state='synced', reason='', next_at=0)
                 except Exception as exc:
                     uncertain = getattr(exc, 'uncertain', False)
-                    # Failed reconciliation must never erase an earlier uncertain write.
                     if job['state'] in {'creating', 'unknown', 'commenting', 'comment_unknown', 'attaching', 'attachment_unknown'}:
                         state = job['state']
                     elif uncertain:
@@ -434,9 +429,9 @@ def enqueue_attempt(store, owner, task_id, attempt_id):
     if summary['owner_user_id'] != owner:
         raise PermissionError('record_owner_mismatch')
     if summary.get("execution_kind") == "native":
-        return  # Engineering results never enqueue a business defect, even during recovery.
+        return
     if summary.get('dynamic_account_proof'):
-        return  # A runtime allocation miss is not a test defect.
+        return
     meta = store.metadata(task_id, attempt_id)
     if meta.get('testing_owner_user_id') and meta['testing_owner_user_id'] != owner:
         return

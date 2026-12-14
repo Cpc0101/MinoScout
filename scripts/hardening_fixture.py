@@ -1,4 +1,3 @@
-"""Disposable Scout record fixture with synthetic device responses, never a real UI."""
 from pathlib import Path
 from types import SimpleNamespace
 from mino_scout.runtime import script_exec
@@ -74,7 +73,6 @@ def record(store, root, source=SOURCE, *, body=GOOD, header=HEADER, contract=Tru
 
 
 def patch_source(*, return_value):
-    """Inject captured raw cells into the offline source-snapshot seam."""
     from unittest.mock import patch
     from mino_scout.runtime import script_source
     def frozen(binding, node_id, script_id, *, execution_contract=None):

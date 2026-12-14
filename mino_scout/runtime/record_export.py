@@ -1,4 +1,3 @@
-"""Consistent offline SQLite evidence snapshots, including committed WAL pages."""
 from __future__ import annotations
 
 import hashlib
@@ -30,7 +29,6 @@ def export_database(root: Path, task_id: str, destination: Path) -> dict:
         if time.monotonic() >= deadline:
             raise TimeoutError("record_export_timeout")
     try:
-        # immutable=1 would ignore active WAL pages; never use it on the live source.
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=5)) as src:
             with closing(sqlite3.connect(target, timeout=5)) as dst:
                 src.backup(dst, pages=256, progress=progress, sleep=0.05)

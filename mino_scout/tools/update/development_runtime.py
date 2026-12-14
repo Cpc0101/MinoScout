@@ -1,4 +1,3 @@
-"""Source-only process entry. Never manages an installed Scout service."""
 from __future__ import annotations
 import os
 import subprocess

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline authoring progress and candidate semantics; no device or network."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +26,6 @@ def main():
     case._observations['obs']={'valid':True,'app':'sample'}
     with patch.object(D,'read_condition',return_value=(False,{'observed':['Ready']},True)):
         rejects('assertion_failed',lambda:D.verify(app,'text','READY'))
-    # A negative assertion passes only when producer observation is sufficient.
     for sufficient in (True,False):
         case,app=fixture()
         case._observations['obs']={'valid':True,'app':'sample'}
@@ -50,8 +48,6 @@ def main():
     case._debug_write_error=__import__('mino_scout.runtime.script_exec',fromlist=['ScriptAbort']).ScriptAbort('unknown',reason_code='write_outcome_unknown',status='blocked')
     rejects('write_outcome_unknown',lambda:flow.progress('entry',signal(case,value)))
     assert fingerprint(value)==fingerprint(dict(reversed(list(value.items()))))
-    # The formal context comes from the same registered business readback and
-    # earlier trigger, not from a free-standing calibration declaration.
     from mino_scout.runtime.verification_plan import bind_assertion
     context=dict(path_id='create',uncertainty='alias',app_id='app',platform='web',
                  environment='test',surface='domestic',build='b1',role='member',
@@ -99,8 +95,6 @@ def main():
     with patch('mino_scout.runtime.api_testing.httpx.Client') as transport:
         rejects('api_write_outcome_unknown',lambda:CaseApi(case).request('POST','https://fixture.invalid/change'))
         transport.assert_not_called()
-    # Context binding keeps primitive business assertions unchanged and takes
-    # role/tenant/locale/flags only from registered same-identity reads.
     from mino_scout.server_comm.protocol import execution_digest
     case, app=fixture(contract=True)
     case._tested_build='b1'

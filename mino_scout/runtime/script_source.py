@@ -1,4 +1,3 @@
-"""Resolve a script's CASE_SOURCE without importing or executing the script."""
 from __future__ import annotations
 
 import ast
@@ -12,15 +11,11 @@ from mino_scout.case_sources import _column_index
 from mino_scout.server_comm.protocol import execution_digest
 
 GROUPS = {"preconditions": "P", "steps": "S", "expectations": "E"}
-# A CASE_SOURCE v2 identity is the requirement, not the script directory or the
-# environment. Requirement-level checks compare these fields across every case
-# implementation so env forks and duplicate rewrites are caught before devices run.
 REQUIREMENT_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 CONTENT_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def source_sidecar_path(path: str | Path) -> str:
-    """Snapshot keys always use POSIX separators, including on Windows."""
     return Path(path).with_suffix(".yaml").as_posix()
 
 
@@ -127,12 +122,6 @@ def validate_binding(value: dict) -> None:
 
 
 def canonical_table(table: list[list]) -> list[list[str]]:
-    """Normalize a whole sheet read into a stable, environment-independent value.
-
-    Values are stringified and outer whitespace is stripped so the same logical
-    source read through OpenAPI or the Feishu CLI hashes identically. Trailing
-    wholly empty rows are dropped because they carry no case content.
-    """
     rows: list[list[str]] = []
     for row in table:
         if not isinstance(row, list):

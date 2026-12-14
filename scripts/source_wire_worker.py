@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable JSON-wire Scout worker; only the Figma HTTPS provider is simulated."""
 import contextlib
 import json
 import os

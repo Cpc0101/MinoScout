@@ -1,8 +1,3 @@
-"""WDA HTTP 会话。iOS 不走 adb，也不使用 Appium 客户端库。
-
-每台设备单独解析 WDA 地址：配置覆盖 → CoreDevice 隧道（局域网）→ USB iproxy。
-签名团队和 Runner bundle 仍来自环境，不写死某台设备。
-"""
 from __future__ import annotations
 
 import base64
@@ -223,8 +218,6 @@ class WdaClient:
             with exc:
                 detail = exc.read(1024).decode("utf-8", "replace")[:300]
             if exc.code == 404:
-                # The next explicit action may create a new session; do not
-                # replay a request which already reached the device.
                 self._forget_session(path)
             raise WdaError(f"WDA {method} {path} 失败：{detail or exc.code}") from exc
         except (RuntimeError, OSError) as exc:
@@ -250,8 +243,6 @@ _TUNNEL_LOCK = threading.Lock()
 _TUNNEL_INFLIGHT: set[tuple[str, str, str]] = set()
 _TUNNEL_TTL_SEC = 15.0
 _TUNNEL_CACHE_MAX = 128
-# 单台 `device info details` 实测 5–20s（隧道未建立时更久）。串行探测三台就能
-# 吃掉 30s+，所以这里做有界并发 + 短超时 + 失败退避，绝不让探测无限拖长。
 _DETAIL_TIMEOUT_SEC = 8.0
 _DETAIL_TOTAL_BUDGET_SEC = 12.0
 _DETAIL_CONCURRENCY = 4
@@ -273,7 +264,6 @@ _DEVICE_LIST_RETRY_AT = 0.0
 
 
 def client_for(udid: str) -> WdaClient:
-    """Return a WDA client bound to a **reachable** per-device URL."""
     key = str(udid or "").strip()
     if not key:
         raise WdaError("iOS 设备缺少 udid")
@@ -293,7 +283,6 @@ def client_for(udid: str) -> WdaClient:
 
 
 def device_wda_ready(link: dict[str, Any]) -> bool:
-    """True if any candidate URL for this device answers /status."""
     try:
         if resolve_wda_route(link):
             return True
@@ -303,17 +292,10 @@ def device_wda_ready(link: dict[str, Any]) -> bool:
 
 
 _ATTACHED = frozenset({"connected", "available", "paired"})
-# 有实际通路才可控。仅配对、无 transport 的是 Xcode 历史名单，装包/驱动都会失败。
 _LIVE_TRANSPORT = frozenset({"wired", "localnetwork", "usb"})
 
 
 def list_attached_devices(*, enrich: bool = True) -> list[dict[str, Any]]:
-    """用 devicectl 列出 iOS 设备，**逐台**判定能不能被本机驱动。
-
-    装包/卸载不经过 WDA，所以不把「本机 WDA 是否监听」当成所有设备的共同状态。
-    但「已配对」也不等于可控：没有 `transportType`、或 `tunnelState=unavailable`
-    的条目只是历史配对残留，会上报成假在线、下发必挂。
-    """
     reap_iproxy()
     rows = _devicectl_devices()
     items: list[dict[str, Any]] = []
@@ -331,7 +313,6 @@ def list_attached_devices(*, enrich: bool = True) -> list[dict[str, Any]]:
 
 
 def _enrich_tunnels(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Allow at most four background detail tasks across all inventory callers."""
     if not items:
         return []
     out = list(items)
@@ -399,7 +380,6 @@ def _note_detail_failure(key, detail: Any) -> None:
 
 
 def _enrich_tunnel(link: dict[str, Any], deadline: float | None = None) -> dict[str, Any]:
-    """Reuse a fresh tunnel only for the same CoreDevice/hardware/transport identity."""
     cached = _detail_cached(link)
     if cached is not None:
         return cached
@@ -447,7 +427,6 @@ def _enrich_tunnel_once(link, key, deadline):
     if not isinstance(result, dict):
         _note_detail_failure(key, "缺少 result")
         return link
-    # details result *is* the device object
     enriched = _row_to_link(result)
     if not enriched or _detail_key(enriched) != key or enriched["state"] != "connected":
         _note_detail_failure(key, "details 设备标识或通路不匹配")
@@ -469,7 +448,6 @@ def _enrich_tunnel_once(link, key, deadline):
 
 
 def describe_device(udid: str) -> dict[str, Any] | None:
-    """Fresh link info for one udid (core id or hardware udid)."""
     wanted = str(udid or "").strip().lower()
     if not wanted:
         return None
@@ -516,13 +494,6 @@ def _row_to_link(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _device_state(conn: dict[str, Any]) -> str:
-    """能不能被 devicectl 驱动。
-
-    - 必须已配对；
-    - 必须有当前通路（`transportType`：wired / localNetwork / …）；
-    - `tunnelState=unavailable` 表示 CoreDevice 已找不到这台机，不可控；
-    - 空闲时 `tunnelState=disconnected` 很常见（命令下发时才建隧道），不算离线。
-    """
     paired = str(conn.get("pairingState") or "").strip().lower()
     if paired not in _ATTACHED:
         return "disconnected"
@@ -613,7 +584,6 @@ def _devicectl_devices() -> list[dict[str, Any]]:
 
 
 def device_online(udid: str) -> tuple[bool, str]:
-    """这台 udid 现在能不能被 devicectl 驱动。装包前用它，不看 WDA。"""
     devices = list_attached_devices(enrich=False)
     if not devices:
         return False, "devicectl 没有列出任何 iOS 设备"
@@ -626,7 +596,6 @@ def device_online(udid: str) -> tuple[bool, str]:
 
 
 def install_app(udid: str, bundle_path: str, *, timeout_sec: float = 600.0) -> dict[str, Any]:
-    """`devicectl` 自己解包：`.ipa` 和 `.app` 都直传，不需要先解压。"""
     payload = _devicectl_device(udid, ["install", "app", str(bundle_path)], timeout_sec=timeout_sec,
                                 timeout_flag=True)
     result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
@@ -657,10 +626,6 @@ def _join(*parts: Any) -> str:
 
 
 def _devicectl_device(udid: str, args: list[str], *, timeout_sec: float, timeout_flag: bool = False) -> dict[str, Any]:
-    """跑一条 `devicectl device ...`，按 JSON 判定成败。
-
-    退出码不可靠（实测装包失败仍可能返 0），所以只看 `info.outcome` 与 `error`。
-    """
     if not udid:
         raise WdaError("缺少设备 udid")
     command = ["xcrun", "devicectl", "device", *args, "--device", udid, "--json-output", "-"]
@@ -706,12 +671,6 @@ def _parse_devicectl(raw: str) -> dict[str, Any]:
 
 
 def _devicectl_error(error: dict[str, Any]) -> str:
-    """把 devicectl 的嵌套错误摊平成一句能看的原文。
-
-    `NSLocalizedDescription` 顶层往往只有「Failed to install the app on the device.」，
-    真正原因在 `NSUnderlyingError>…>NSLocalizedRecoverySuggestion` 里
-    （例如 Beta 描述文件缺 entitlement、签名不匹配）。
-    """
     parts: list[str] = []
     node: Any = error
     for _ in range(6):
@@ -724,7 +683,6 @@ def _devicectl_error(error: dict[str, Any]) -> str:
                 value = value.get("string")
             text = str(value or "").strip()
             if text and text not in parts:
-                # 顶层那句「Failed to install…」没有信息量，单独出现的放最后
                 if len(text) > 40 or key != "NSLocalizedDescription" or not parts:
                     parts.append(text)
         node = info.get("NSUnderlyingError")

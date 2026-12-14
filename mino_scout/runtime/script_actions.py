@@ -1,4 +1,3 @@
-"""One application action: admission, one dispatch, then result recording before propagation."""
 from __future__ import annotations
 
 import time
@@ -42,7 +41,6 @@ _WEB_DEVICE_CAPABILITIES = {
 
 
 def guard_record_write(core, check, script_deadline=0):
-    """Pause at a pre-write boundary until the parent validates the current lease."""
     from mino_scout.server_comm.nexus_link import NexusCallbackError
 
     connection = getattr(core, "_record_connection", None)
@@ -147,7 +145,6 @@ def execute(app, capability: str, params: dict[str, Any], extra: dict[str, Any] 
         raise ScriptAbort(f"{app._platform} 渠道不支持 {capability}", reason_code="declined")
     if ui_write(capability):
         app._guard_write_connection()
-    # A build check in _begin_action can perform nested reads; revalidate before recording the intent.
     app._begin_action(capability, params)
     params.pop('_business_control', None)
     if ui_write(capability):
@@ -164,7 +161,6 @@ def execute(app, capability: str, params: dict[str, Any], extra: dict[str, Any] 
 
 
 def _write_stopped(app) -> bool:
-    # A lease can change between admission and the executor's last pre-write check.
     if app._case._latched_error or app._case._debug_write_error:
         return True
     changed = getattr(app.core, "_record_connection_changed", None)
@@ -195,7 +191,6 @@ def _finish(app, capability, result, elapsed, extra, *, allow_failed):
                      "target": raw.get("target"), "capture_scope": "window"}
     action = ActionResult(ok=status == "pass", summary=str(result.summary or ""), status=status, data=_public(raw))
     control = raw.get("execution_control") if isinstance(raw.get("execution_control"), dict) else {}
-    # Latch before persisting so a report error cannot erase an unknown write.
     if not action.ok and (not allow_failed or control.get("stop_run")):
         execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
         reason = str(raw.get("reason_code") or execution.get("reason_code") or "action_failed")

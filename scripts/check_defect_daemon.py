@@ -1,4 +1,3 @@
-"""Start the authenticated Scout outbox worker over an isolated persisted record root."""
 import argparse
 import json
 import sys
@@ -27,7 +26,6 @@ def main():
         while time.monotonic()<deadline:
             rows=DefectOutbox(args.owner).list(args.task)
             if len(rows)==args.count and all(row['state']=='synced' for row in rows):
-                # Wait for the running flush to release its OS lock before shutdown.
                 with DefectOutbox(args.owner).db() as db: assert db.execute('SELECT COUNT(*) FROM jobs WHERE state != "synced"').fetchone()[0]==0
                 print(json.dumps({'ok':True,'daemon':'ScriptRecords._postrun_loop','synced':len(rows)})); return
             time.sleep(.05)

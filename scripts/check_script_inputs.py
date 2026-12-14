@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise offline script inputs in a disposable repository; no devices or provider calls."""
 from __future__ import annotations
 
 import sys

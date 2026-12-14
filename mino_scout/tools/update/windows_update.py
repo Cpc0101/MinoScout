@@ -1,4 +1,3 @@
-"""Stage verified Windows payloads and install only after Scout exits."""
 from __future__ import annotations
 
 import json
@@ -79,7 +78,6 @@ try {
 
 @contextmanager
 def _update_lock(home: Path):
-    # Kernel releases the lock even if the updater crashes; retain the harmless lock file.
     home.mkdir(parents=True, exist_ok=True)
     with (home / ".scout-update.lock").open("a+b") as handle:
         if handle.tell() == 0:

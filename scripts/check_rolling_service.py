@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline wire compatibility and managed update/restart handoff contracts."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -159,8 +158,6 @@ def verify_build():
 
 
 def remote_verdict_at_deadline():
-    # The candidate's real status path confirms its build between the helper's
-    # last local observation and its timeout decision.
     pid = os.getpid()
     created = F.psutil.Process(pid).create_time()
     baseline = {"build_id": "baseline", "source_commit": "a" * 40, "dirty": False}
@@ -207,7 +204,6 @@ def stop_wins_and_wait_recovers():
         assert outcome == ("awaiting_control_plane" if healthy else False)
         answer = F.status(opid, identity)
         if healthy:
-            # Package verifier consumes the actual rollback phase after reconnect.
             assert answer["state"] == "rolled_back" and answer["phase"] == "rolling_back" and not answer.get("reason")
         else:
             assert answer["state"] == "installing" and answer["phase"] == "stopping_unverified"

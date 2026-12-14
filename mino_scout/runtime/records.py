@@ -1,8 +1,3 @@
-"""Durable execution evidence. Only summaries leave Scout without a record read request.
-
-Each account has a records root; task ids are directory names, never caller paths.
-SQLite transactions atomically publish events, status and the summary outbox.
-"""
 from __future__ import annotations
 
 import base64
@@ -45,7 +40,6 @@ def identifier(value: Any) -> str:
 
 
 def handoff_folders(*roots: Path | None):
-    """A handoff cannot discard a shard just because it is shadowed during ordinary lookups."""
     seen = set()
     for root in roots:
         if root is None or not root.exists():
@@ -62,7 +56,6 @@ def handoff_folders(*roots: Path | None):
             yield key, folder
 
 
-# Quarantined and temporarily unindexed versions are not durable ACKs.
 UNCONFIRMED_RECORDS = "SELECT attempt_id FROM outbox UNION SELECT attempt_id FROM attempts WHERE acked_version < summary_version"
 
 
@@ -85,7 +78,6 @@ def scrub(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return [scrub(item) for item in value]
     if isinstance(value, str):
-        # Git/HTTP URLs must never archive embedded credentials or token queries.
         value = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", value)
         value = re.sub(r"(?i)([?&](?:token|access_token|api_key|password|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\s]+", r"\1[REDACTED]", value)
         return sanitize(value)
@@ -124,7 +116,6 @@ class RecordStore:
         self._pending_seed_retry = deque()
 
     def _folder(self, task_id: str) -> Path:
-        # Keep wire ids opaque; ':' in legacy session/task ids is not a Windows path character.
         folder = self.root / quote(identifier(task_id), safe="-_.")
         if not folder.exists() and self.legacy_root is not None:
             legacy = self.legacy_root / folder.name
@@ -156,7 +147,6 @@ class RecordStore:
         db.row_factory = sqlite3.Row
         try:
             if query_only:
-                # A reader must not checkpoint an abandoned writer's WAL when it closes.
                 flag = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
                 if flag is None:
                     raise RuntimeError("record_query_only_unavailable")
@@ -214,7 +204,6 @@ class RecordStore:
             return db.execute("SELECT store_id FROM record_store_identity WHERE singleton=1").fetchone()[0]
 
     def existing(self, task_id: str, attempt_id: str, payload_hash: str, *, expected_store_id: str = ""):
-        """Return a durable receipt before revalidating mutable external inputs."""
         try:
             with self._db(task_id, expected_store_id=expected_store_id) as db:
                 row = self._row(db, attempt_id)
@@ -353,7 +342,6 @@ class RecordStore:
         if not db.in_transaction:
             raise RuntimeError("record_publish_requires_transaction")
         summary = self._summary(db, task_id, self._row(db, attempt_id))
-        # The shard transaction already owns its write lock. Commit the wakeup before the shard can commit.
         self._pending_index.mark(task_id, attempt_id)
         db.execute("INSERT INTO outbox VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET version=excluded.version,payload=excluded.payload",
                    (attempt_id, summary["summary_version"], _json(summary)))
@@ -397,7 +385,6 @@ class RecordStore:
                 return {**result, "changed": changed, "wait_timed_out": not ready,
                         "next_version": result["summary_version"],
                         **({"terminal_only": True} if terminal_only else {})}
-            # Reads close their SQLite snapshot before waiting for the next commit.
             time.sleep(min(0.1, max(0, end - time.monotonic())))
 
     def metadata(self, task_id, attempt_id, *, expected_store_id=""):
@@ -406,7 +393,6 @@ class RecordStore:
 
     def script_workspace_gc_safe(self, task_id, attempt_id, owner_user_id, record_store_id, *,
                                  workspace_id=None, checkout_only=False) -> bool:
-        """Read-only authority check for deleting one owned source scratch tree."""
         try:
             task_id, attempt_id = identifier(task_id), identifier(attempt_id)
             if (not isinstance(owner_user_id, str) or not owner_user_id
@@ -433,8 +419,6 @@ class RecordStore:
                     and not db.execute("SELECT 1 FROM events WHERE attempt_id=? AND type IN "
                                        "('tool/call','tool/result','external/callback_intent') LIMIT 1",
                                        (attempt_id,)).fetchone())
-                # A preparation crash predates script execution. Only source
-                # scratch is disposable; the isolated attempt and its DB stay.
                 if not preparation_orphan:
                     from mino_scout.runtime.worker_stop import stopped
                     if (row["resource_isolated"] or metadata.get("execution_started") not in {"no", "yes"}
@@ -530,7 +514,6 @@ class RecordStore:
                 from mino_scout.runtime.defect_writeback import enqueue_attempt
                 enqueue_attempt(self, summary["owner_user_id"], task_id, attempt_id)
             except Exception as exc:
-                # The authenticated daemon recovers enqueue failures from sealed records.
                 from mino_scout.runtime.postrun_errors import save
                 save(summary["owner_user_id"], task_id, attempt_id, "defect_enqueue", type(exc).__name__)
         return summary
@@ -761,11 +744,9 @@ class RecordStore:
                 if db.execute("SELECT 1 FROM outbox WHERE attempt_id=?", (attempt_id,)).fetchone() is None:
                     self._pending_index.remove(task_id, attempt_id)
         except (OSError, ValueError, sqlite3.Error):
-            # A missing/locked shard or index is not evidence that the wakeup is stale.
             pass
 
     def handoff_blockers(self) -> tuple[int, int]:
-        """Read authoritative shards; wakeup indexes and an empty worker map cannot certify a handoff."""
         pending = unfinished = 0
         terminal = sorted(TERMINAL)
         states = ",".join("?" for _ in terminal)
@@ -778,7 +759,6 @@ class RecordStore:
         return pending, unfinished
 
     def pending_page(self, limit=32, after=None, *, owner=None):
-        """Page over committed wakeups; advance past inaccessible shards without dropping them."""
         self._seed_pending()
         limit = max(1, min(int(limit), 256))
         items, cursor = [], tuple(after) if after else None
@@ -808,7 +788,6 @@ class RecordStore:
                 raise ValueError("summary_ack_invalid")
             db.execute("UPDATE attempts SET acked_version=MAX(acked_version,?) WHERE attempt_id=?", (version, attempt_id))
             db.execute("DELETE FROM outbox WHERE attempt_id=? AND version<=?", (attempt_id, version))
-        # A marker can only disappear after the ACK commits and a new shard write lock proves emptiness.
         self._prune_pending(task_id, attempt_id, expected_store_id=expected_store_id)
 
     def recover(self):
@@ -828,7 +807,6 @@ class RecordStore:
             pending = [row[0] for row in db.execute("SELECT attempt_id FROM outbox")]
         self._pending_index.seed(task_id, pending)
         for attempt_id in ids:
-            # An in-flight write cannot be proved to have stopped after a crash.
             with self._db(task_id) as db:
                 calls = db.execute("SELECT type,data FROM events WHERE attempt_id=? AND type IN ('tool/call','tool/result') ORDER BY seq", (attempt_id,)).fetchall()
             active = set()

@@ -1,4 +1,3 @@
-"""Bind script actions to Scout drivers, without importing Case, App or the script engine."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -13,7 +12,6 @@ _ITEM = {"android": "adb", "ios": "appium", "web": "chromium", "mac": "mac", "wi
 
 
 class ScriptDevice:
-    """The driver registry and router belong to the live core, not to the script SDK."""
 
     def __init__(self, core):
         self._core = core
@@ -53,7 +51,6 @@ class ScriptDevice:
     @staticmethod
     def network_maintenance(executor: Executor, resolve_device: Callable[[], DeviceRef],
                             run_id: str, capability: str, params: dict) -> EventResult:
-        # SDK refresh/restore is outside script action numbering, even when the script is stopped.
         event = PlanEvent(seq=0, capability_id=capability, params=params)
         return executor.execute(event, ExecutorContext(device=resolve_device(), run_id=run_id))
 

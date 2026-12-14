@@ -1,4 +1,3 @@
-"""Real Chromium DOM capture, exact selector readback and local page-asset recovery."""
 import http.server
 import json
 import os

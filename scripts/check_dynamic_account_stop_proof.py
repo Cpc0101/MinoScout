@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Sealed local receipts distinguish read-only misses from possible writes."""
 import sys
 import tempfile
 from pathlib import Path

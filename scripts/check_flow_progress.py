@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable record/phase/cache contracts; no business task or target UI."""
 import json
 import os
 from pathlib import Path
@@ -108,7 +107,6 @@ def main():
         with retry.flow.phase('generate') as phase: assert phase.previous is None
         assert case.flow.probe(lambda: case._recipe_inspecting) is True
         assert case._recipe_inspecting is False
-        # Concurrent workers share only the observed blocker, never a successful probe.
         workers = [make('shared', 'w'+str(i)) for i in range(4)]
         calls, failures, lock = [], [], threading.Lock()
         def probe():

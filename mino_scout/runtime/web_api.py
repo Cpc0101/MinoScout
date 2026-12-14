@@ -1,4 +1,3 @@
-"""Stable Web script API layered over the existing Playwright capabilities."""
 from __future__ import annotations
 
 import hashlib
@@ -59,13 +58,6 @@ def _text_evidence(value: str) -> dict[str, Any]:
 
 
 def _url_match(actual: str, expected: str, *, exact: bool) -> bool:
-    """Compare a Web location without treating path prefixes as equal.
-
-    An absolute expectation must retain scheme, host, port, path, query and
-    fragment. A root-relative expectation compares those latter three parts
-    against the actual location. Non-exact matching only tolerates one trailing
-    slash on a non-root path; query and fragment differences stay observable.
-    """
     if exact:
         return actual == expected
     try:
@@ -398,7 +390,6 @@ class _Clipboard:
 
 
 class _Expectation:
-    """Callable compatibility facade plus deterministic Web assertions."""
 
     def __init__(self, app):
         self.app = app

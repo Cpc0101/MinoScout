@@ -1,4 +1,3 @@
-"""Page assets are derived from Scout observations, not hand-entered UI positions."""
 from __future__ import annotations
 import hashlib
 import json
@@ -100,7 +99,6 @@ def capture(assets, app, page_key):
     app._pages[page_key] = page
     try:
         app.on_page(page_key)
-        # Read each generated selector through the same Scout channel used by a test.
         for control in page['controls']:
             signal = app.observe(page_key + '.' + control['id'], field='count')
             if not signal.data.get('known') or signal.data.get('value') != 1:

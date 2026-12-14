@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline native-CLI document paging, hash binding and rate-limit smoke."""
 import hashlib
 import json
 from pathlib import Path

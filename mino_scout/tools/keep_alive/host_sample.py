@@ -1,4 +1,3 @@
-"""心跳附带的本机功耗采样。不启额外进程，不用需要 root 的 powermetrics。"""
 from __future__ import annotations
 
 import os
@@ -10,7 +9,6 @@ _PERCENT_RE = re.compile(r"(\d+)\s*%")
 
 
 def sample_host(*, mode: str = "running") -> dict:
-    """给 HEARTBEAT.host。采样失败留空字段，不抛。"""
     host: dict = {
         "mode": "asleep" if str(mode or "") == "asleep" else "running",
         "power_source": "",

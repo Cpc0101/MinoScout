@@ -1,4 +1,3 @@
-"""Atomic request identity and run stop latch. Payloads stay in memory only."""
 from __future__ import annotations
 
 import copy
@@ -71,8 +70,6 @@ class RequestGuard:
         self._active: dict[str, set[tuple]] = {}
         self._ttl, self._clock = ttl, clock
         self._expiry = deque()
-        # Process-lifetime, automatically unlinked SQLite file. Archive only action
-        # identities and stop evidence; parameters/results never leave memory.
         self._archive = None
         self._archive_full = False
         self._latches_unavailable = False
@@ -105,7 +102,6 @@ class RequestGuard:
             entry.get("completion_boundary", "unknown")))
 
     def begin(self, req, *, numbered_auxiliary=False) -> tuple[str, Any]:
-        """Numbered device steps are positive, with separate opt-in for wire auxiliaries."""
         key = _key(req, numbered_auxiliary=numbered_auxiliary)
         if key is None:
             return "request_index_invalid", None
@@ -149,24 +145,19 @@ class RequestGuard:
             if entry is None or entry.get("ticket") is not ticket or entry["worker_active"]:
                 continue
             if key[2] is not None:
-                # Unnumbered legacy scopes can only ever run allowlisted reads.
                 self.requests.pop(key)
                 continue
-            # An expired numbered identity is still reserved. Never let TTL
-            # turn the absence of a receipt into permission to replay a write.
             try:
                 if self._archive_full:
                     raise sqlite3.OperationalError("archive capacity")
                 self._archive_entry(key, entry)
                 del self.requests[key]
             except sqlite3.Error:
-                # Deny new numbered work rather than replaying an unarchived write.
                 self._archive_full = True
                 proof = {k: entry[k] for k in ("sn", "device_write", "completion_proven", "completion_boundary") if k in entry}
                 self.requests[key] = {"expired": True, "done": True, "worker_active": False, **proof}
 
     def active_requests(self, run_id: str) -> list[dict]:
-        """Bounded admission evidence, never request parameters or credentials."""
         with self.lock:
             return [{"action_ref": {"run_id": key[0], "step_idx": key[1]},
                      "capability_id": entry["capability_id"],
@@ -185,8 +176,6 @@ class RequestGuard:
         with self.lock:
             key = _key(req, numbered_auxiliary=numbered_auxiliary)
             entry = self.requests.get(key)
-            # A timed-out or already replaced read's late completion cannot
-            # publish on the new use of the same refreshable key.
             if entry is None or entry.get("ticket") is not ticket:
                 return
             if worker_done:
@@ -204,7 +193,6 @@ class RequestGuard:
                     entry["expiry_scheduled"] = True
                     self._expiry.append((self._clock() + self._ttl, key, ticket))
             if entry.get("sealed"):
-                # 晚结果只证明 worker 已返回，不能替换已返回的超时结论。
                 entry["late_status"] = str(getattr(result.status, "value", result.status))
                 return
             entry.update(done=True, result=None if entry["refresh"] else copy.deepcopy(result), sealed=seal)
@@ -226,7 +214,6 @@ class RequestGuard:
                     self._history().execute("INSERT OR REPLACE INTO latches VALUES (?,?)",
                                             (oldest, json.dumps(self.runs[oldest])))
                 except sqlite3.Error:
-                    # No future write may rely on the absence of a stop latch we could not preserve.
                     self._latches_unavailable = self._archive_full = True
                 del self.runs[oldest]
             self.runs[run_id] = state
@@ -253,7 +240,6 @@ class RequestGuard:
             return type(step_idx) is int and step_idx > 0 and ((run_id, step_idx, None) in self.requests or self._archived((run_id, step_idx, None)) is not None)
 
     def stop_evidence(self, run_id, step_idx, sn):
-        """Seal the old run; never reset its verdict, identity cache or stop latch."""
         with self.lock:
             key = (run_id, step_idx, None)
             entry = (self.requests.get(key) or self._archived(key)) if type(step_idx) is int and step_idx > 0 else None

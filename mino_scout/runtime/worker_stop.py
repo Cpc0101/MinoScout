@@ -1,4 +1,3 @@
-"""Attempt-scoped process identities and independently verified forced shutdown."""
 from __future__ import annotations
 
 import math
@@ -42,7 +41,6 @@ def _finite_positive(value):
 
 
 def stopped(proof):
-    """Recheck recorded identities without killing anything or changing the verdict."""
     if not isinstance(proof, dict) or proof.get('contract') != 'worker_process_tree.v1':
         return False
     if os.name == 'nt' and proof.get('windows_job_stopped') is not True:
@@ -105,9 +103,6 @@ class WorkerTree:
                 self._remember(root)
                 if os.name != 'nt' and os.getpgid(self.pid) == self.pid:
                     self.group = self.pid
-            # A recursive scan already includes every reachable descendant.
-            # Reparented survivors remain roots; forced shutdown rescans each
-            # remembered parent while writers are being frozen.
             covered = set()
             for identity in list(self.identities.values()):
                 if not include_group and identity['pid'] in covered:
@@ -125,7 +120,6 @@ class WorkerTree:
                     continue
                 except (psutil.Error, OSError):
                     self.complete = False
-            # Do not adopt a new process tree when the old group ID is reused.
             if self.group is not None and root_identity:
                 try:
                     leader = psutil.Process(self.group)
@@ -145,12 +139,9 @@ class WorkerTree:
             self.complete = False
 
     def terminate(self, process):
-        """Freeze writers before enumerating and killing their known process tree."""
         self.capture(include_group=True)
         suspended = []
         try:
-            # Suspend each identity on both platforms and
-            # recapture until it cannot create another untracked descendant.
             for _ in range(8):
                 before = len(self.identities)
                 for identity in list(self.identities.values()):
@@ -181,14 +172,10 @@ class WorkerTree:
                     self.complete = False
             if self.job is not None:
                 self.job_stopped = self.job.terminate()
-            # Signal only identity-checked processes, never a reusable raw PGID.
-            # multiprocessing alone reaps its worker; psutil.wait() would consume
-            # that exit status and leave Process.is_alive() permanently unknown.
             psutil.wait_procs([target for target in targets if target.pid != self.pid], timeout=2)
         except (psutil.Error, OSError):
             self.complete = False
         finally:
-            # Never leave a partially inspected descendant indefinitely frozen.
             for pid in suspended:
                 try:
                     target = _live(self.identities[pid])

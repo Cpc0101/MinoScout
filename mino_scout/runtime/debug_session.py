@@ -1,4 +1,3 @@
-"""One Scout worker, one retained device context, many recorded fragments."""
 from __future__ import annotations
 
 import ast
@@ -33,7 +32,6 @@ def _idle_timeout_sec(platform: str) -> float:
 
 
 class SnapshotImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Compile the captured local bytes, with their original workspace filenames."""
     def __init__(self, root, files):
         self.root, self.files = root, files
 
@@ -47,7 +45,6 @@ class SnapshotImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             spec = importlib.machinery.ModuleSpec(fullname, loader=None, is_package=True)
             spec.submodule_search_locations = [str(self.root / stem)]
             return spec
-        # Namespace packages must not fall through to newly edited local bytes.
         fallback = importlib.machinery.PathFinder.find_spec(fullname, path)
         locations = ([fallback.origin] if fallback and fallback.origin else [])
         if fallback and fallback.submodule_search_locations:
@@ -203,7 +200,6 @@ def run(core, payload, store, stop):
                 case._obligations, case._obligations_covered = {}, set()
                 case._knowledge_mapping, case._knowledge_used = {}, set()
             code_hash = hashlib.sha256(code.encode()).hexdigest()
-            # Every local import uses this fragment's captured bytes, never stale pyc.
             local = {name: module for name, module in list(sys.modules.items())
                      if getattr(module, "__file__", None) and Path(module.__file__).resolve().is_relative_to(root)}
             for name in local:
@@ -217,7 +213,7 @@ def run(core, payload, store, stop):
                 elif getattr(value, "__name__", "") in local:
                     namespace[name] = importlib.import_module(value.__name__)
                 elif type(value).__module__ in local:
-                    del namespace[name]  # Instances retain old class code; require explicit reconstruction.
+                    del namespace[name]
             from mino_scout.runtime.model_policy import ModelGate
             case._model_gate = ModelGate(case, root / path, source=code)
             case._flow_version = workspace_hash + code_hash
@@ -240,7 +236,6 @@ def run(core, payload, store, stop):
             outcome["phase"] = "execution"
             outcome["execution_started"] = "yes"
             if command["kind"] == "reset":
-                # Reset is a recorded device operation, not a way around unknown writes.
                 case._otp_requests.clear()
                 app = namespace["app"]
                 app.close()

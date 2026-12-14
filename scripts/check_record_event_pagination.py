@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable Scout event pagination checks; no target or live record access."""
 from pathlib import Path
 import sys
 import tempfile

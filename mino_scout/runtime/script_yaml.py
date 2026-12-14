@@ -1,4 +1,3 @@
-"""The script repository YAML subset shared by static checks, debug and execution."""
 from __future__ import annotations
 
 from typing import Any

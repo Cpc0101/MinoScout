@@ -1,4 +1,3 @@
-"""本机拉 GitHub manifest/zip 并执行 install.sh（bootstrap / update 共用）。"""
 from __future__ import annotations
 
 import hashlib
@@ -75,7 +74,6 @@ def manifest_url_from_config() -> str:
 
 
 def check_update(*, manifest_url: str = "") -> dict[str, Any]:
-    """只读比较本机安装与发布 manifest，不下载、不安装、不写配置。"""
     from mino_scout.tools.update.app_version import read_app_semver
 
     prefix = config_dir()
@@ -133,8 +131,6 @@ def _verify_sha256(path: Path, expected: str) -> None:
 def _install_env(*, inplace: bool) -> dict[str, str]:
     from mino_scout.config import config_dir
     env = os.environ.copy()
-    # install.sh / install.ps1 only honor MINO_SCOUT_HOME. The running process's
-    # config_dir() is the root, including a source Scout under ~/.mino-dev/scout.
     env["MINO_SCOUT_HOME"] = str(config_dir())
     if inplace:
         env["MINO_SCOUT_UPDATING"] = "1"

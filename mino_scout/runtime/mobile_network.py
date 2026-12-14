@@ -1,4 +1,3 @@
-"""Read-only mobile assertions over test-build instrumentation and expiring transport controls."""
 from __future__ import annotations
 import hashlib
 import json
@@ -236,7 +235,6 @@ class NativeNetwork:
                        'control_id': 'control_' + uuid.uuid4().hex, 'session_id': self.session, 'challenge': self.challenge,
                        'lease_seq': 0, 'lease_ms': 10000, 'conditions': conditions(values), 'capture_fields': self._fields, 'disabled': disabled}
             control(payload, self.app._package)
-            # Keep attempted controls even when the write/ACK is lost, so finish must restore or isolate.
             self._payload = deepcopy(payload)
             if cleanup:
                 self._invoke('mobile_network_control', {'control': payload})

@@ -1,4 +1,3 @@
-"""Offline smoke: block real discovery workers without touching real devices."""
 from __future__ import annotations
 
 import asyncio
@@ -66,7 +65,7 @@ async def main() -> None:
     transport._send_heartbeat = send
     transport._emit_device_delta = emit
     transport._device_probe_timeout = lambda: 0.1
-    transport._device_probe_watchdog = lambda: 0.0  # age is irrelevant after the wait ends
+    transport._device_probe_watchdog = lambda: 0.0
     pool = transport._device_pool
 
     async def tick():
@@ -114,7 +113,7 @@ async def main() -> None:
             release[1].set()
             await complete_probe(spare)
             assert transport._overdue_device_probe is None
-            del spare  # No waiter should have to retrieve the late exception.
+            del spare
             await tick()
             await asyncio.wait_for(transport._device_refresh_task, timeout=1.0)
             assert len(workers) == 4 and len(set(workers)) == 2

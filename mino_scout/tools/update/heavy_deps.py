@@ -1,4 +1,3 @@
-"""runtime+app 装完后的后台依赖：Chromium 层 + ADB Keyboard。"""
 from __future__ import annotations
 
 import threading
@@ -82,7 +81,6 @@ def install_heavy_deps(*, manifest_url: str = "", adb_hook=None) -> dict[str, An
 
 
 def schedule_heavy_deps(*, manifest_url: str = "", adb_hook=None) -> None:
-    """进程内只跑一轮，不阻塞 REGISTER。"""
     global _running, _last_result
     with _lock:
         if _running:

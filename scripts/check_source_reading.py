@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Isolated source-adapter smoke: real CLI child, simulated Figma HTTPS, no target UI."""
 from copy import deepcopy
 import json
 import hashlib

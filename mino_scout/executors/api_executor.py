@@ -1,4 +1,3 @@
-"""HTTP script target; no screen, browser, or device action surface."""
 from __future__ import annotations
 
 from mino_scout.executors.base import make_event_result, now_iso
@@ -8,8 +7,6 @@ from mino_scout.server_comm.protocol import DeviceManifest
 
 class ApiExecutor:
     id = "api"
-    # HTTP/assertions run through case.api, not the EXECUTE action router.
-    # Discovery consumes runtime_capabilities[api.testing], not action provides.
     provides = ()
 
     def probe(self):

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline SDK identity smoke using a deterministic callback stub."""
 import inspect
 import sys
 from pathlib import Path

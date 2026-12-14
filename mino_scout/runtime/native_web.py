@@ -1,5 +1,3 @@
-"""One reviewed, anonymous Playwright Test per durable Scout attempt."""
-
 import csv
 import hashlib
 import http.client
@@ -315,7 +313,6 @@ def _execute(
     state = result["status"]
     if state == "passed" and (proc.returncode or report["status"] != "passed"):
         result["status"] = state = "interrupted"
-    # No formal evidence contract in this lane. Even a green runner is not a Mino PASS.
     return {
         "status": "fail"
         if state == "failed"

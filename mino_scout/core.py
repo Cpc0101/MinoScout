@@ -1,16 +1,3 @@
-"""ScoutCore：纯本地、零网络、可单测。
-
-`transport/` 负责收发协议消息，把载荷交给这里；`core` 只认
-`Execute → EventResult`，**内部不出现任何连接形态的分支**
-（CLAUDE.md §2.2）。
-
-统一入口：`execute(Execute)` 是能力调用与框架指令的唯一 dispatch。
-截图 / 探活 / 节点 stop·restart·update / 取消 run 都走这里。
-`observe()` 是给本地测试用的薄包装，内部仍构造 Execute。
-
-幂等（协议 §4.4 / CONVENTIONS.md §5）也在这一层：`(run_id, step_idx)` 是唯一键，
-重复的已编号 EXECUTE 不重新操作设备。遗留的未编号读取独立隔离。
-"""
 from __future__ import annotations
 
 import os
@@ -43,18 +30,13 @@ def _configured_playwright_lanes() -> int:
     return configured_lanes()
 
 
-# Compatibility export of the configured ceiling, before memory admission.
 PLAYWRIGHT_PARALLEL_LANES = _configured_playwright_lanes()
 
-# 活动运行和取消提示的保留窗口；回执过期由 RequestGuard 独立维护。
 _IDEMPOTENT_TTL_SEC = 600.0
 _IDLE_RUN_SEC = 90.0
 
-# adb 已连接但默认输入法被改回系统键盘时，心跳里复检（手机重启后常见）。
 _ADB_IME_DRIFT_CHECK_SEC = 300.0
 
-# `adb devices` 瞬时失败（daemon 重启、USB 抖动）不能把整张 Android 设备表清空，
-# 否则 Nexus 会把正在跑任务的手机标成 disconnected。保留上一轮结果一小段时间。
 _ADB_LIST_STALE_TTL_SEC = 30.0
 _ADB_LIST_LOCK = threading.Lock()
 _ADB_LIST_SNAPSHOT: list[P.DeviceManifest] = []
@@ -85,10 +67,6 @@ _NODE_COMMANDS = {
 
 
 def register_node_command(capability_id: str, action: str) -> None:
-    """新增节点指令从这里登记，不必改 `_dispatch` 的判定链。
-
-    Nexus 侧不再维护指令白名单：它转发什么这里查什么，查不到就回 FAIL。
-    """
     cap = str(capability_id or "").strip()
     name = str(action or "").strip()
     if not cap.startswith("node.") or not name:
@@ -98,7 +76,6 @@ def register_node_command(capability_id: str, action: str) -> None:
 
 def known_node_commands() -> tuple[str, ...]:
     return tuple(sorted(_NODE_COMMANDS))
-
 
 
 def _adb_channel_state(dev: P.DeviceManifest) -> str:
@@ -123,7 +100,6 @@ def serials_adb_just_connected(
     prev: dict[str, P.DeviceManifest],
     now: list[P.DeviceManifest],
 ) -> list[str]:
-    """adb 从非 connected → connected（含重连后出现的新 serial）。"""
     current = {d.sn: d for d in now if str(d.sn or "").strip()}
     serials: list[str] = []
     for sn, dev in current.items():
@@ -141,7 +117,6 @@ class ScoutCore:
     def __init__(self, executors: dict[str, Executor], *, node_id: str = ""):
         from mino_scout.config import resolve_scout_id
 
-        # scout_id == Register.node_id. One alphanumeric id; do not add a second.
         self.node_id = resolve_scout_id(override=node_id)
         self.scout_id = self.node_id
         self.executors = executors
@@ -160,10 +135,7 @@ class ScoutCore:
         self._sleep_transition = False
         self._shutting_down = False
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scout-exec")
-        # 已取消的 run。随后到的截图不能再把它写回在途名单，否则休眠会误判还有任务。
         self._cancelled_runs: dict[str, float] = {}
-        # Playwright sync API binds to its thread. One shared Web lane maps to
-        # exactly one single-worker shard; run/debug/script/v5 never get extra pools.
         from mino_scout.platform.web.web_v5 import WebV5Runtime
         self._web_v5 = WebV5Runtime(terminal_fence=lambda run: self._requests.stopped(run).get("state") == "terminal",
                                     retain_terminal=lambda run, reason: self._requests.stop(run, reason, {}, terminal=True))
@@ -172,9 +144,6 @@ class ScoutCore:
             ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"scout-pw-{i}")
             for i in range(self._pw_shard_count)
         ]
-        # lane index -> the external claim currently dispatched on that shard.
-        # This prevents a timed-out worker and a replacement dispatch from
-        # sharing one Playwright thread-local browser.
         self._legacy_lane_busy: dict[int, str] = {}
         self._legacy_cleanup: set[int] = set()
         self._pw_lock = threading.Lock()
@@ -187,13 +156,11 @@ class ScoutCore:
         from mino_scout.runtime.execution_binding import BindingGuard
         self.binding_guard = BindingGuard()
 
-    # ---------------- EXECUTE（唯一 dispatch） ----------------
 
     def execute(self, req: P.Execute) -> EventResult:
         if req.capability_id == "script.submit" or req.capability_id.startswith(("record.", "debug.", "report.", "testing.", "defect.")):
             from mino_scout.server_comm.script_records import dispatch
             return dispatch(self, req)
-        # Management messages have no product mode. Bound device execution does.
         if req.execution_contract_version or "execution_mode" in req.device_hint:
             try:
                 P.execution_mode(req.device_hint.get("execution_mode"))
@@ -237,7 +204,6 @@ class ScoutCore:
 
 
     def _update_busy_detail(self, tool_tasks) -> dict[str, Any] | None:
-        """Return structured busy reason when Scout cannot accept a fixed update."""
         blockers: list[dict[str, Any]] = []
         if tool_tasks.has_active():
             blockers.append({"reason_code": "tool_task_active", "reason": "插件或工具后台任务正在运行"})
@@ -347,9 +313,6 @@ class ScoutCore:
                         data = {"operation_id": opid, "state": "busy", **busy_detail}
                     else:
                         try:
-                            # Publish the admission flag before inspecting existing
-                            # jobs. Script admission checks it under the same record
-                            # lock used to enumerate active workers.
                             busy_detail = self._update_busy_detail(tool_tasks)
                             if busy_detail is not None:
                                 data = {"operation_id": opid, "state": "busy", **busy_detail}
@@ -388,7 +351,6 @@ class ScoutCore:
         register_inputs(req.params)
         register_inputs(req.device_hint)
         if req.capability_id == "write_stop_status" and type(req.step_idx) is int and req.step_idx not in {-1, 0}:
-            # Administrative recheck: no device I/O, no business result replacement.
             ref = req.params.get("action_ref") or {}
             generation = self.binding_guard.process_generation
             claimed = req.params.get("scout_process_generation")
@@ -396,7 +358,6 @@ class ScoutCore:
             if shaped and claimed == generation:
                 evidence = {**self._requests.stop_evidence(req.run_id, ref["step_idx"], req.sn), "mode": "same_process"}
                 if req.params.get("execution_mode") == "v5" and evidence.get("action_present"):
-                    # A strict write ran inside a lane worker; stop means that process tree is gone.
                     terminated = evidence.get("worker_active") is False and self._web_v5.close(req.run_id, time.monotonic() + 2)
                     evidence.update(lane_terminated=terminated, stop_confirmed=terminated,
                                     reason_code="lane_process_terminated" if terminated else "lane_quarantined")
@@ -422,8 +383,6 @@ class ScoutCore:
             self._requests.finish(req, result, ticket=ticket, numbered_auxiliary=numbered_auxiliary, **kwargs)
 
         if state != "new":
-            # Same-key retry can refer to a write already running. It is not proof
-            # that the original action never started; seal uncertainty monotonically.
             duplicate_write = state == "request_inflight" and self._requests.same_write_active(req, ticket)
             raw = {"execution": {"execution_started": "unknown" if duplicate_write or state == "request_receipt_expired" else "no",
                                   "phase": "admission", "reason_code": state},
@@ -536,13 +495,10 @@ class ScoutCore:
                 fut = pool.submit(self._execute_body, req)
             except BaseException:
                 if android_claim is not None:
-                    # ThreadPoolExecutor may have enqueued work before a thread start failed.
                     android_claim.settle(isolated=True)
                 raise
         android_write = android_claim is not None and device_write(req.capability_id)
         known_package_outcome = _canonical_cap(req.capability_id) in PACKAGE_WRITES if android_write else False
-        # Only actual worker completion releases the in-flight identity. A caller
-        # timing out does not prove that the action stopped.
         def completed(future):
             observed = False
             isolate_device = android_write and not future.cancelled()
@@ -581,7 +537,7 @@ class ScoutCore:
             caller_isolation = False
         except TimeoutError:
             if android_claim is not None and fut.cancel():
-                caller_isolation = False  # The queued action did not enter the executor.
+                caller_isolation = False
             if retired is not None:
                 retired.set()
                 self._retire_playwright_shard(req, holder.get("ident"), lane_index)
@@ -596,8 +552,6 @@ class ScoutCore:
         finally:
             if android_claim is not None:
                 android_claim.caller_finished(isolated=caller_isolation)
-        # Future.result may wake the caller before its completion callback finishes.
-        # Publish the same stop/cache state before acknowledging completion.
         if ui_write(req.capability_id) and result.status is not EventStatus.PASS and execution_started(result.raw_response) != "no":
             self._requests.stop(req.run_id, "write_outcome_unknown", {"run_id": req.run_id, "step_idx": req.step_idx})
         finish(result)
@@ -607,7 +561,6 @@ class ScoutCore:
         self, req: P.Execute, retired: threading.Event, holder: dict[str, int],
         lane_key: str = "", lane_index: int | None = None,
     ) -> EventResult:
-        """Playwright 同步 API 绑在这条线程上。超时后调用方会换一条线程，这里只关自己的浏览器。"""
         from mino_scout.platform.web.playwright_hub import get_hub
 
         holder["ident"] = threading.get_ident()
@@ -638,7 +591,6 @@ class ScoutCore:
 
     def _retire_playwright_shard(self, req: P.Execute, owner: int | None,
                                  lane_index: int | None) -> None:
-        """Invalidate the page generation without creating a second capacity lane."""
         from mino_scout.platform.web.playwright_hub import get_hub
 
         rid = str(req.run_id or "").strip()
@@ -660,7 +612,6 @@ class ScoutCore:
             return self._pw_shards[idx]
 
     def _claim_legacy_lane(self, req: P.Execute) -> tuple[str, int | None, str, str]:
-        """Claim the shared Web lane used by legacy run/debug/script execution."""
         lane_key = str(req.run_id or "").strip() or f"adhoc:{uuid.uuid4().hex}"
         claim_state = self._web_v5.claim_external_state(
             lane_key, run_id=req.run_id, kind="legacy")
@@ -677,7 +628,6 @@ class ScoutCore:
 
     def _close_legacy_lane(self, lane_key: str, lane_index: int | None, *,
                            settle_claim: bool) -> None:
-        """Close a legacy lane on its owning Playwright thread, then settle claim."""
         if not lane_key or lane_index is None:
             return
         with self._pw_lock:
@@ -858,7 +808,6 @@ class ScoutCore:
                 shutil.rmtree(root, ignore_errors=True)
 
     def _dispatch(self, req: P.Execute) -> EventResult:
-        # Recheck after the executor queue, immediately before native dispatch.
         rejected = self._binding_rejection(req)
         if rejected is not None:
             return rejected
@@ -1087,10 +1036,6 @@ class ScoutCore:
         device_id: str = "",
         platform: str = "",
     ) -> tuple[EventStatus, dict[str, Any]]:
-        """本地薄包装。内部转 Execute，未编号只读按能力和设备隔离。
-
-        `prefer` 只接受一个 executor；留空时按 sn 的平台取唯一通道。
-        """
         cap = P.OBSERVE_CAPS.get(kind, kind)
         from mino_scout.platform.web.playwright_hub import is_web_slot
         if platform:
@@ -1219,18 +1164,11 @@ class ScoutCore:
             "elapsed_ms": getattr(dump, "elapsed_ms", 0),
         }
 
-    # ---------------- PROBE / manifest ----------------
 
     def manifest(self) -> tuple[list[P.ExecutorManifest], list[P.DeviceManifest]]:
-        """探一遍本机，产出 REGISTER 要上报的东西。
-
-        **provides 由各 executor 自报**，core 不硬编码能力表 —— 加一个 executor
-        不该回来改这里（docs/EXECUTORS.md §4）。
-        """
         return self.executor_manifest(), self.discover_devices()
 
     def executor_manifest(self) -> list[P.ExecutorManifest]:
-        """Full current executor snapshot; no duplicate device discovery."""
         execs: list[P.ExecutorManifest] = []
         for ex_id, ex in sorted(self.executors.items()):
             try:
@@ -1249,11 +1187,9 @@ class ScoutCore:
         return execs
 
     def discover_devices(self) -> list[P.DeviceManifest]:
-        """只重探设备，不重跑 executor probe。心跳热插拔走这里。"""
         return _discover_devices(self.executors, scout_id=self.node_id)
 
     def ensure_android_adb_keyboard_on_startup(self) -> list[dict[str, Any]]:
-        """启动时只读检查已连接 Android 设备的默认输入法。"""
         if "adb" not in self.executors:
             return []
         serials = connected_android_adb_serials(self.discover_devices())
@@ -1279,7 +1215,6 @@ class ScoutCore:
             sid = str(serial or "").strip()
             if not sid:
                 continue
-            # A read-only probe may race admission; the repair path may not.
             with (android_ime_activity.maintain(sid) if repair_idle
                   else nullcontext(android_ime_activity.idle(sid))) as admitted:
                 if not admitted:
@@ -1320,20 +1255,13 @@ class ScoutCore:
     def ensure_adb_keyboard_drift_check(
         self, devices: list[P.DeviceManifest], *, repair_idle: bool = False,
     ) -> list[dict[str, Any]]:
-        """有节流的检查；启用修复的调用者必须拥有本地设备调度。"""
         return self.ensure_adb_keyboard_for_serials(
             connected_android_adb_serials(devices), reason="drift", repair_idle=repair_idle,
             min_interval_sec=_ADB_IME_DRIFT_CHECK_SEC,
         )
 
-    # ---------------- CANCEL ----------------
 
     def cancel_run(self, run_id: str) -> None:
-        """标记该 run 不再继续，并释放它占的资源。
-
-        协议 §4.8：语义是"不再继续"，**不是回滚** —— 已经发给设备的动作撤不回来。
-        幂等记录由 RequestGuard 持有；这里只做停止闩 + 资源释放，不替它清缓存。
-        """
         records = getattr(self, "_script_records", None)
         if records:
             records.cancel_run(run_id)
@@ -1342,10 +1270,6 @@ class ScoutCore:
         lane_index = self._web_v5.lane_index(rid) if rid else None
         lane_kind = self._web_v5.external_kind(rid) if rid else ""
         if self._requests.active(run_id):
-            # 2026-10-23：Nexus 已宣告该 run 结束，但底层请求可能仍挂在旧 future 上。
-            # 以前这里直接 return，run 会一直留在 _active_runs，节点永久 busy，
-            # 之后所有 restart/execute 都被「有活动测试」挡住（实测卡了 20 分钟以上）。
-            # 停止语义是「不再继续」，不是回滚；因此这里照旧保留资源告警，但必须摘掉在途标记。
             SLog.w(TAG, f"cancel run={run_id}：仍有底层动作运行，停止未确认，保留资源")
             with self._lock:
                 self._active_runs.discard(run_id)
@@ -1356,7 +1280,6 @@ class ScoutCore:
         if lane_kind == "legacy":
             self._close_legacy_lane(rid, lane_index, settle_claim=True)
         elif lane_kind != "script":
-            # v5 owns its process and can provide a stop receipt directly.
             self._web_v5.close(run_id, time.monotonic() + 2)
         with self._lock:
             self._active_runs.discard(run_id)
@@ -1369,11 +1292,6 @@ class ScoutCore:
         return
 
     def shutdown(self) -> None:
-        """进程退出：必须在 playwright 那条线程上停 Chromium。
-
-        Hub 用 thread-local，主线程调 shutdown_thread 关不到浏览器，
-        进程一死就会刷 TargetClosedError。
-        """
         with self._lock:
             if self._shutting_down:
                 return
@@ -1406,7 +1324,6 @@ class ScoutCore:
                     self._web_v5.release_external(key)
                 else:
                     self._web_v5.quarantine_external(key)
-            # script lanes are settled by ScriptRecords after its worker receipt.
         with self._pw_lock:
             for shard in self._pw_shards:
                 shard.shutdown(wait=False, cancel_futures=True)
@@ -1417,14 +1334,12 @@ class ScoutCore:
         from mino_scout.executors.desktop import get_desktop_runtime
         get_desktop_runtime().shutdown()
 
-    # ---------------- 状态 ----------------
 
     def host_mode(self) -> str:
         with self._lock:
             return "asleep" if self._asleep else "running"
 
     def enter_sleep(self) -> tuple[bool, str]:
-        """放开睡眠抑制并关掉 Chromium。进程和心跳留着，网页才能再唤醒。"""
         records = getattr(self, "_script_records", None)
         with records.lock if records is not None else nullcontext(), self._lock:
             if self._asleep:
@@ -1451,7 +1366,6 @@ class ScoutCore:
         return True, "已休眠"
 
     def _close_browsers_for_sleep(self) -> None:
-        """关浏览器不堵住这条指令。堵住的话网页要等关完才改状态，心跳也会显得断了。"""
         try:
             with self._pw_lock:
                 futures = [shard.submit(_stop_playwright_hub) for shard in self._pw_shards]
@@ -1465,7 +1379,6 @@ class ScoutCore:
                 self._sleep_transition = False
 
     def enter_wake(self) -> tuple[bool, str]:
-        """重新抑制睡眠。浏览器等下一次任务再开。"""
         with self._lock:
             if self._sleep_transition:
                 return False, "正在清理浏览器，请稍后唤醒"
@@ -1542,7 +1455,6 @@ class ScoutCore:
         )
 
     def _remember_run(self, run_id: str) -> None:
-        """记入在途。取消之后的指令不再记，避免休眠一直看到旧任务。"""
         rid = str(run_id or "").strip()
         if not rid:
             return
@@ -1555,28 +1467,18 @@ class ScoutCore:
             self._run_seen[rid] = now
 
     def _evict_cancelled(self, now: float | None = None) -> None:
-        """调用方已持有 self._lock。"""
         cutoff = (now if now is not None else time.time()) - _IDEMPOTENT_TTL_SEC
         for rid, ts in list(self._cancelled_runs.items()):
             if ts < cutoff:
                 self._cancelled_runs.pop(rid, None)
 
     def _evict_idle_runs(self) -> None:
-        """Nexus 不会发 RUN_DONE。超过幂等 TTL 没再来 EXECUTE 的 run 视为结束。
-
-        另外：一个 run 只要没有在途请求，安静超过 _IDLE_RUN_SEC 就不再算「活动测试」。
-        否则 UI 的截图轮询（同样带 run_id）会把已结束的 run 一直刷新成在途，
-        节点永久 busy，后续 restart/execute 全被挡。
-        """
         self._requests.expire()
         now = time.time()
         cutoff = now - _IDEMPOTENT_TTL_SEC
         idle_cutoff = now - _IDLE_RUN_SEC
         legacy_to_close: list[tuple[str, int]] = []
         records = getattr(self, "_script_records", None)
-        # Snapshot before taking the core lock. ScriptRecords.cancel_run() takes
-        # its own lock while core call paths may already hold this one, so never
-        # call back into ScriptRecords under self._lock.
         persistent_debug_runs = (
             records.active_run_ids(execution_kind="debug") if records else set()
         )
@@ -1598,25 +1500,15 @@ class ScoutCore:
                              args=(rid, idx), kwargs={"settle_claim": True},
                              daemon=True, name=f"scout-pw-close-{idx}").start()
 
-    # ---------------- 幂等 ----------------
-
-    # 幂等记录由 runtime/request_guard.py 持有：键 (run_id, step_idx)、内容比较、
-    # 在途拒绝与缓存结果都在那里。这里不再维护第二份缓存。
-
-
-# ---------------- 载荷 ↔ 内部模型 ----------------
-
 
 _CAP_ALIASES = {
     "script.run": "script_run",
-    # 协议 §4.5 的短别名（docs/PROTOCOL.md 节点指令表）
     "stop": "node.stop",
     "restart": "node.restart",
 }
 
 
 def _canonical_cap(capability_id: str) -> str:
-    """能力名归一。Nexus 按协议 docs/PROTOCOL.md 发 script.run，Scout 内部分支叫 script_run。"""
     text = str(capability_id or "").strip()
     return _CAP_ALIASES.get(text, text)
 
@@ -1646,7 +1538,6 @@ def _android_execute_serial(req: P.Execute, *, node_id: str) -> str:
     try:
         return _device_from_execute(req, node_id=node_id).adb_serial.strip()
     except ValueError:
-        # The dispatcher returns the original platform/identity rejection.
         return ""
 
 
@@ -1686,9 +1577,6 @@ def _device_from_execute(req: P.Execute, *, node_id: str = "") -> DeviceRef:
         model=str(hint.get("model") or ""),
         extra=extra,
     )
-
-
-
 
 
 def _timeout_result(req: P.Execute, timeout: float, *, lane_reset: bool = False) -> EventResult:
@@ -1741,29 +1629,19 @@ def _event_result_to_observe_fields(ev: EventResult) -> dict[str, Any]:
     }
 
 
-# ---------------- 小工具 ----------------
-
-
 def _stop_playwright_hub() -> bool:
     from mino_scout.platform.web.playwright_hub import get_hub
 
     return get_hub().shutdown_thread()
 
 
-
-
-
 def _adb_serial_guess(sn: str) -> str:
-    """web 槽不是设备；其余 sn 在没带 device_hint.adb_serial 时按 serial 用。"""
     from mino_scout.platform.web.playwright_hub import is_web_slot
     from mino_scout.runtime.slot import resolve_adb_serial
 
     if not sn or is_web_slot(sn):
         return ""
     return resolve_adb_serial(sn)
-
-
-
 
 
 def _use_playwright_thread(req: P.Execute) -> bool:
@@ -1781,15 +1659,6 @@ def _use_playwright_thread(req: P.Execute) -> bool:
 
 
 def _probe_executor(ex_id: str, ex: Executor) -> tuple[bool, list[str], str]:
-    """连通性探测 + provides 上报。
-
-    每个 executor 自己声明 `provides` 与 `probe()`；没声明的按"可用但不报能力"处理
-    并记 warn。显式空 provides 合法：API 的脚本能力通过 runtime_capabilities 上报，
-    不代表它支持 EXECUTE 动作。
-
-    **先 probe 再读 provides**：provides 可以是随探测结果收窄的属性（例如 iOS 通道
-    WDA 没起来时只报不依赖 WDA 的装包能力），先读常量会把收窄结果盖掉。
-    """
     probe = getattr(ex, "probe", None)
     if callable(probe):
         ok, reason = probe()
@@ -1803,7 +1672,6 @@ def _probe_executor(ex_id: str, ex: Executor) -> tuple[bool, list[str], str]:
 
 
 def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[P.DeviceManifest]:
-    """发现本机可执行的设备：桌面宿主、adb 设备、iOS 设备、Web 虚拟槽。"""
     from mino_scout.executors.desktop import get_desktop_runtime
     native = get_desktop_runtime().manifest(scout_id) if any(k in executors for k in ("mac", "win")) else None
     out: list[P.DeviceManifest] = [native] if native is not None else []
@@ -1813,7 +1681,6 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
         from mino_scout.platform.ios.wda_session import list_attached_devices
 
         for row in list_attached_devices(enrich=False):
-            # 只上报当前可控的 iOS；历史配对残留不进设备表，避免假在线被派单。
             if str(row.get("state") or "") != "connected":
                 continue
             out.append(P.DeviceManifest(
@@ -1826,8 +1693,6 @@ def _discover_devices(executors: dict[str, Executor], *, scout_id: str) -> list[
     if "playwright" in executors:
         from mino_scout.platform.web.playwright_hub import PROBE_OK_STATE, probe_playwright, web_slot_sn
 
-        # probe_playwright() 的成功态是 "available"（见 playwright_hub），
-        # 映射到协议的 channels 取值 connected/disconnected。
         state, _detail = probe_playwright()
         out.append(
             P.DeviceManifest(
@@ -1848,7 +1713,6 @@ def _parse_adb_device_list(stdout: str) -> list[P.DeviceManifest]:
     header = next((i for i, line in enumerate(lines) if line.strip() == "List of devices attached"), None)
     if header is None:
         raise ValueError("输出缺少设备表头")
-    # ADB emits a blank line after a genuinely empty table; the header alone is insufficient.
     if not stdout.endswith("\n") or header + 1 == len(lines):
         raise ValueError("设备表输出未结束")
     out, serials = [], set()
@@ -1859,7 +1723,6 @@ def _parse_adb_device_list(stdout: str) -> list[P.DeviceManifest]:
         if parts[-1].startswith("transport_id:") and lines[-1].strip():
             raise ValueError("设备表缺少结束空行")
         if parts[:3] == ["(no", "serial", "number)"] and len(parts) > 3:
-            # ADB's display placeholder cannot be used with adb -s.
             continue
         if len(parts) < 2:
             raise ValueError("设备行缺少状态")

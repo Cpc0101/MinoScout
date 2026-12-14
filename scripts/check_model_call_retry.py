@@ -1,4 +1,3 @@
-"""Offline model retry and deadline checks; no provider configuration or network."""
 from __future__ import annotations
 
 import asyncio
@@ -350,7 +349,6 @@ def check_shared_fifo(ctx, root):
         first, second = _direct(root, model), _direct(root, model)
         assert first[2] == second[2] == "pass"
         assert second[3][0] - first[3][0] < 1
-        # Keep all three workers pending long enough to observe the FIFO order.
         _pause(root, model, 1)
         for index, child in enumerate(children[:3]):
             child.ready.set()
@@ -379,7 +377,7 @@ def check_shared_penalty(ctx, root):
         fail.ready.set()
         limited = _collect(fail)
         assert limited[2] == "model_budget_exceeded" and len(limited[3]) == 1
-        _pause(root, model, .02, rate=rate)  # A short later hint cannot shorten the saved penalty.
+        _pause(root, model, .02, rate=rate)
         peer.ready.set()
         independent.ready.set()
         parallel = _collect(independent)
@@ -390,7 +388,6 @@ def check_shared_penalty(ctx, root):
     finally:
         _cleanup(peers)
 
-    # Last response is still published to a later process, even though there will be no retry.
     third = "fixture-terminal-model"
     finished = _direct(root, third, ((500, "0"), (502, "0"), (503, "2")), rate=rate, timeout=2600)
     assert finished[2] == "model_empty" and len(finished[3]) == 3
@@ -473,7 +470,6 @@ def check_epoch_and_capacity(ctx, root):
     time.sleep(max(0, before - time.monotonic()) + .03)
     assert _direct(root, model, rate=rate)[2] == "pass"
 
-    # Fill the bounded queue with fixture tickets while a connection is in cooldown.
     _pause(root, model, 2.0, rate=rate)
     with sqlite3.connect(Path(root) / "quota.sqlite3") as con:
         expiry = time.monotonic() + 1.3

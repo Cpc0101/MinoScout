@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline feedback regression contracts; disposable records and fake Web nodes only."""
 from __future__ import annotations
 
 import ast
